@@ -2554,19 +2554,15 @@ func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessag
 		if inputMime == "" || inputMime == "application/octet-stream" {
 			inputMime = "audio/x-caf"
 		}
-		ogg, err := ffmpeg.ConvertBytes(context.TODO(), data, ".ogg", []string{}, []string{"-c:a", "libopus"}, inputMime)
+		ogg, durationMs, waveform, err := convertVoiceToOggWithMetadata(context.Background(), data, inputMime)
 		if err == nil {
 			audioMeta := map[string]interface{}{}
-			if durationMs, waveform, metaErr := extractVoiceMetadata(context.TODO(), ogg); metaErr == nil {
-				if durationMs > 0 {
-					audioMeta["duration"] = durationMs
-					audioDuration = durationMs
-				}
-				if len(waveform) > 0 {
-					audioMeta["waveform"] = waveform
-				}
-			} else {
-				portal.log.Warnfln("Failed to extract voice metadata for %s: %v", msg.GUID, metaErr)
+			if durationMs > 0 {
+				audioMeta["duration"] = durationMs
+				audioDuration = durationMs
+			}
+			if len(waveform) > 0 {
+				audioMeta["waveform"] = waveform
 			}
 			extraContent["org.matrix.msc1767.audio"] = audioMeta
 			extraContent["org.matrix.msc3245.voice"] = map[string]interface{}{}
