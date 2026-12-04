@@ -219,6 +219,10 @@ func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
 		cfg.BlueBubblesPassword = os.Getenv("BLUEBUBBLES_PASSWORD")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	// BlueBubbles closes idle keep-alive connections after 5s; drop them sooner so a
+	// POST never goes out on a connection the server is closing (net/http won't retry it).
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = 3 * time.Second
 	bb := &blueBubbles{
 		bridge: bridge,
 		log:    bridge.GetZLog().With().Str("component", "bluebubbles").Logger(),
@@ -239,10 +243,10 @@ func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
 		pendingEdits:           make(map[string]pendingEdit),
 		pendingGroupNames:      make(map[string]pendingGroupName),
 
-		httpClient:      &http.Client{Timeout: defaultHTTPTimeout},
-		probeHTTPClient: &http.Client{Timeout: defaultProbeHTTPTimeout},
-		sendHTTPClient:  &http.Client{Timeout: defaultSendHTTPTimeout},
-		mediaHTTPClient: &http.Client{Timeout: defaultMediaHTTPTimeout},
+		httpClient:      &http.Client{Timeout: defaultHTTPTimeout, Transport: transport},
+		probeHTTPClient: &http.Client{Timeout: defaultProbeHTTPTimeout, Transport: transport},
+		sendHTTPClient:  &http.Client{Timeout: defaultSendHTTPTimeout, Transport: transport},
+		mediaHTTPClient: &http.Client{Timeout: defaultMediaHTTPTimeout, Transport: transport},
 
 		readReceiptTimeout:     defaultReadReceiptTimeout,
 		readReceiptMaxQueueAge: defaultReadReceiptMaxQueueAge,
