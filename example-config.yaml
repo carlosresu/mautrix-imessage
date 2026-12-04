@@ -61,6 +61,7 @@ appservice:
 imessage:
     # URL and password of the BlueBubbles server.
     bluebubbles_url: http://localhost:1234
+    # Leave empty to read the password from the BLUEBUBBLES_PASSWORD environment variable instead.
     bluebubbles_password:
     # Enable outbound custom emoji reactions for BlueBubbles servers/forks whose
     # /api/v1/message/react validator accepts custom emoji (upstream currently only
