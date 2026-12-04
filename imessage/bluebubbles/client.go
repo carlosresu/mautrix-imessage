@@ -120,6 +120,10 @@ type blueBubbles struct {
 }
 
 func New(bridge imessage.Bridge) imessage.API {
+	// Let the password come from the environment (for example a secret store) instead of the config file.
+	if cfg := bridge.GetConnectorConfig(); cfg.BlueBubblesPassword == "" {
+		cfg.BlueBubblesPassword = os.Getenv("BLUEBUBBLES_PASSWORD")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	transport := newHTTPTransport()
 	bb := &blueBubbles{
