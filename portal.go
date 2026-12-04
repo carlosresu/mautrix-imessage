@@ -34,7 +34,6 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
-	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/jsontime"
 	log "maunium.net/go/maulogger/v2"
 	"maunium.net/go/maulogger/v2/maulogadapt"
@@ -2324,19 +2323,15 @@ func (portal *Portal) convertIMAttachment(guid string, att imessage.Attachment, 
 		if inputMime == "" || inputMime == "application/octet-stream" {
 			inputMime = "audio/x-caf"
 		}
-		ogg, err := ffmpeg.ConvertBytes(context.TODO(), data, ".ogg", []string{}, []string{"-c:a", "libopus"}, inputMime)
+		ogg, durationMs, waveform, err := portal.convertVoiceToOgg(data, inputMime)
 		if err == nil {
 			audioMeta := map[string]interface{}{}
-			if durationMs, waveform, metaErr := extractVoiceMetadata(context.TODO(), ogg); metaErr == nil {
-				if durationMs > 0 {
-					audioMeta["duration"] = durationMs
-					audioDuration = durationMs
-				}
-				if len(waveform) > 0 {
-					audioMeta["waveform"] = waveform
-				}
-			} else {
-				portal.log.Warnfln("Failed to extract voice metadata for %s: %v", guid, metaErr)
+			if durationMs > 0 {
+				audioMeta["duration"] = durationMs
+				audioDuration = durationMs
+			}
+			if len(waveform) > 0 {
+				audioMeta["waveform"] = waveform
 			}
 			extraContent["org.matrix.msc1767.audio"] = audioMeta
 			extraContent["org.matrix.msc3245.voice"] = map[string]interface{}{}
