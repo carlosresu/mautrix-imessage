@@ -4584,3 +4584,23 @@ func TestEvictedEditAckAfterRetractionDoesNotRepersistEdit(t *testing.T) {
 		t.Fatalf("expected tombstones bounded at cap 2 keeping newest, got len=%d hasNewest=%v", tombLen, hasNewest)
 	}
 }
+
+// BlueBubbles (Node) closes idle keep-alive connections after 5s. A POST sent on a
+// pooled connection just as the server closes it fails with "connection reset by
+// peer" and net/http does not retry it, so idle connections must expire sooner.
+func TestHTTPClientsExpireIdleConnsBeforeServerKeepAlive(t *testing.T) {
+	api, err := NewBlueBubblesConnector(newFakeBridge("http://localhost:1234", "secret"))
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+	for _, kind := range []httpClientKind{clientDefault, clientProbe, clientSend, clientMedia} {
+		tr, ok := bb.getHTTPClient(kind).Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("client %d: Transport is %T, want *http.Transport", kind, bb.getHTTPClient(kind).Transport)
+		}
+		if tr.IdleConnTimeout <= 0 || tr.IdleConnTimeout >= 5*time.Second {
+			t.Errorf("client %d: IdleConnTimeout = %v, want > 0 and < 5s", kind, tr.IdleConnTimeout)
+		}
+	}
+}
