@@ -123,6 +123,7 @@ type roomFeaturesHarness struct {
 	sent   []map[string]any // bodies of com.beeper.room_features PUTs
 	keys   []string         // their state keys
 	block  func()           // called before recording each PUT
+	reject map[string]bool  // state keys whose PUT fails (after being recorded)
 }
 
 func newRoomFeaturesHarness(t *testing.T, caps imessage.Capabilities) *roomFeaturesHarness {
@@ -138,8 +139,15 @@ func newRoomFeaturesHarness(t *testing.T, caps imessage.Capabilities) *roomFeatu
 			_, key, _ := strings.Cut(r.URL.Path, "/state/com.beeper.room_features")
 			h.mu.Lock()
 			h.sent = append(h.sent, body)
-			h.keys = append(h.keys, strings.TrimPrefix(key, "/"))
+			key = strings.TrimPrefix(key, "/")
+			h.keys = append(h.keys, key)
+			rejected := h.reject[key]
 			h.mu.Unlock()
+			if rejected {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"rejected"}`))
+				return
+			}
 		}
 		_, _ = w.Write([]byte(`{"event_id":"$evt"}`))
 	}))
@@ -277,5 +285,32 @@ func TestRoomFeaturesCoalescedRefreshConverges(t *testing.T) {
 	sent, _ := h.take()
 	if last := sent[len(sent)-1]; last["edit"] != float64(supported) {
 		t.Fatalf("final published features must reflect latest capabilities, got %+v", last)
+	}
+}
+
+func TestRoomFeaturesWritesEveryKeyAndRetriesFailures(t *testing.T) {
+	h := newRoomFeaturesHarness(t, customEmoji)
+	bridgeKey := h.portal.getBridgeInfoStateKey()
+	h.mu.Lock()
+	h.reject = map[string]bool{bridgeKey: true}
+	h.mu.Unlock()
+
+	// The m.bridge key fails; the empty key Beeper Android reads must still be written.
+	h.portal.UpdateRoomFeatures()
+	if _, keys := h.take(); len(keys) != 2 || keys[0] != bridgeKey || keys[1] != "" {
+		t.Fatalf("expected attempts under both keys, got %q", keys)
+	}
+
+	// A partial failure must not be cached: the next update retries both keys.
+	h.mu.Lock()
+	h.reject = nil
+	h.mu.Unlock()
+	h.portal.UpdateRoomFeatures()
+	if _, keys := h.take(); len(keys) != 2 {
+		t.Fatalf("expected retry of both keys after partial failure, got %q", keys)
+	}
+	h.portal.UpdateRoomFeatures()
+	if _, keys := h.take(); len(keys) != 0 {
+		t.Fatalf("expected cached no-op after both writes succeeded, got %q", keys)
 	}
 }

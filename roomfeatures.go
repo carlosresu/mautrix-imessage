@@ -162,14 +162,19 @@ func (portal *Portal) UpdateRoomFeatures() {
 	if portal.bridge.DB.KV.Get(portal.roomFeaturesCacheKey()) == token {
 		return
 	}
+	// Attempt every key even if one fails (the empty key is what Beeper Android
+	// reads), and cache only once all writes succeeded so failures are retried.
 	intent := portal.roomFeaturesIntent()
+	allSent := true
 	for _, key := range roomFeatureStateKeys(bridgeInfoStateKey) {
 		if _, err := intent.SendStateEvent(portal.MXID, roomFeaturesEvent, key, features); err != nil {
-			portal.log.Warnln("Failed to update Beeper room features:", err)
-			return
+			portal.log.Warnfln("Failed to update Beeper room features under state key %q: %v", key, err)
+			allSent = false
 		}
 	}
-	portal.bridge.DB.KV.Set(portal.roomFeaturesCacheKey(), token)
+	if allSent {
+		portal.bridge.DB.KV.Set(portal.roomFeaturesCacheKey(), token)
+	}
 }
 
 // OnCapabilitiesChanged republishes room features. Calls that arrive while a

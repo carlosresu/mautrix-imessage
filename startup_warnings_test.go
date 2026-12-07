@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
@@ -57,6 +58,22 @@ func TestLogStartupConfigWarnings(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%+v: warned about %v, want %v", tc, got, tc.want)
+		}
+	}
+}
+
+func TestDaysToDurationKeepsFractions(t *testing.T) {
+	for _, tc := range []struct {
+		days float64
+		want time.Duration
+	}{
+		{0.02, 28*time.Minute + 48*time.Second},
+		{0.5, 12 * time.Hour},
+		{7, 7 * 24 * time.Hour},
+		{0, 0},
+	} {
+		if got := daysToDuration(tc.days); got != tc.want {
+			t.Errorf("daysToDuration(%v) = %v, want %v", tc.days, got, tc.want)
 		}
 	}
 }

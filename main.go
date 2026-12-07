@@ -349,8 +349,7 @@ func (br *IMBridge) StartupSync() {
 			br.ZLog.Warn().Msg("Failed to update bridge info in some rooms, will retry on next start")
 		}
 	}
-	syncChatMaxAge := time.Duration(br.Config.Bridge.Backfill.InitialSyncMaxAge*24) * time.Hour
-	chats, err := br.IM.GetChatsWithMessagesAfter(time.Now().Add(-syncChatMaxAge))
+	chats, err := br.IM.GetChatsWithMessagesAfter(time.Now().Add(-daysToDuration(br.Config.Bridge.Backfill.InitialSyncMaxAge)))
 	if err != nil {
 		br.ZLog.Error().Err(err).Msg("Failed to get chat list to backfill")
 		return
@@ -464,4 +463,10 @@ func main() {
 	}
 	br.InitVersion(Tag, Commit, BuildTime)
 	br.Main()
+}
+
+// daysToDuration converts a fractional day count from the config (such as
+// initial_sync_max_age: 0.02) without truncating it to whole hours.
+func daysToDuration(days float64) time.Duration {
+	return time.Duration(days * float64(24*time.Hour))
 }
