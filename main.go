@@ -79,8 +79,11 @@ type IMBridge struct {
 	puppetsLock   sync.Mutex
 	latestState   atomic.Pointer[imessage.BridgeStatus]
 	// background tracks puppet profile updates spreading to portals, so Stop
-	// can wait for them before the database closes.
-	background sync.WaitGroup
+	// can wait for them before the database closes. backgroundStopped, under
+	// backgroundMu, refuses new ones once Stop starts draining.
+	background        sync.WaitGroup
+	backgroundMu      sync.Mutex
+	backgroundStopped bool
 
 	userIDRegex     *regexp.Regexp
 	userIDRegexOnce sync.Once
@@ -456,6 +459,24 @@ func (br *IMBridge) Stop() {
 	br.stopOnce.Do(func() { close(br.stop) })
 	br.IM.Stop()
 	br.IMHandler.Stop()
+	br.stopBackground()
+}
+
+// goBackground runs fn so that Stop waits for it, unless Stop has already
+// started, in which case fn is skipped: the database may be closing.
+func (br *IMBridge) goBackground(fn func()) {
+	br.backgroundMu.Lock()
+	defer br.backgroundMu.Unlock()
+	if !br.backgroundStopped {
+		br.background.Go(fn)
+	}
+}
+
+// stopBackground refuses new background jobs and waits for running ones.
+func (br *IMBridge) stopBackground() {
+	br.backgroundMu.Lock()
+	br.backgroundStopped = true
+	br.backgroundMu.Unlock()
 	br.background.Wait()
 }
 

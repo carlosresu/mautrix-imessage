@@ -325,3 +325,23 @@ func TestConvertBackfillIndexesAndPendingReplies(t *testing.T) {
 		t.Fatalf("unexpected indexes %v", indexes)
 	}
 }
+
+// A batch send that returns fewer event IDs than messages saves nothing and
+// leaves no transaction open (stage 1 review).
+func TestShortBatchResponseSavesNothing(t *testing.T) {
+	t.Parallel()
+	br, _, _ := newTestBridge(t)
+	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
+	br.DB.RawDB.SetMaxOpenConns(1)
+	metas := []messageWithIndex{
+		{MessageHeader: &imessage.MessageHeader{GUID: "short-1", ChatGUID: portal.GUID, Time: time.Now()}},
+		{MessageHeader: &imessage.MessageHeader{GUID: "short-2", ChatGUID: portal.GUID, Time: time.Now()}},
+	}
+	portal.addBackfillToDB(metas, []id.EventID{"$only-one"})
+	// A leaked transaction would hold the only connection and block here.
+	for _, guid := range []string{"short-1", "short-2"} {
+		if row := br.DB.Message.GetByGUID(portal.GUID, guid, 0); row != nil {
+			t.Fatalf("expected %s not saved, got %+v", guid, row)
+		}
+	}
+}

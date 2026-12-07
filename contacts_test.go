@@ -350,3 +350,26 @@ func isPut(r hsRequest) bool { return r.Method == http.MethodPut }
 type errorString string
 
 func (e errorString) Error() string { return string(e) }
+
+// A profile update still in flight when Stop drains the background jobs must
+// not start a portal update afterwards: the database may already be closed
+// (PR #41 review).
+func TestProfileUpdateAfterStopSkipsPortals(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t, withPortalMetaAlways)
+	puppet := seedPuppet(br, "+15552224444", "", id.ContentURI{})
+	seedPortal(t, br, "iMessage;-;+15552224444", room)
+	entered, release := hs.gate(func(r hsRequest) bool { return on("profile", "displayname")(r) && isPut(r) })
+	done := make(chan bool)
+	go func() { done <- puppet.UpdateNameDirect("Carol") }()
+	<-entered
+	br.stopBackground()
+	release()
+	if !<-done {
+		t.Fatal("expected the profile itself to be updated")
+	}
+	br.background.Wait() // a job started after the drain would run here
+	if n := hs.count(on("state", "m.room.name")); n != 0 {
+		t.Fatalf("expected no portal rename after Stop, got %d", n)
+	}
+}

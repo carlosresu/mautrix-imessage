@@ -466,7 +466,7 @@ func buildTestBridge(t *testing.T, db *database.Database, im *fakeIM, hs *fakeHS
 func stopTestBridge(t *testing.T, br *IMBridge) {
 	t.Helper()
 	br.stopOnce.Do(func() { close(br.stop) })
-	br.background.Wait()
+	br.stopBackground()
 	br.portalsLock.Lock()
 	portals := make(map[*Portal]struct{})
 	for _, portal := range br.portalsByGUID {

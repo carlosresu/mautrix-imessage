@@ -105,7 +105,7 @@ func TestUnsendOfMultipartMessageRetriesFailedParts(t *testing.T) {
 
 	// If the mapping can't be read, nothing is redacted.
 	seedParts(br, portal, "unreadable", "$unreadable")
-	br.background.Wait()
+	br.stopBackground()
 	if err := br.DB.Close(); err != nil {
 		t.Fatal(err)
 	}

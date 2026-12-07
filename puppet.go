@@ -187,7 +187,7 @@ func (puppet *Puppet) UpdateNameDirect(name string) bool {
 			return false
 		}
 		puppet.Displayname = newName
-		puppet.bridge.background.Go(func() { puppet.updatePortalNameValue(newName) })
+		puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(newName) })
 		return true
 	}
 	return false
@@ -228,7 +228,7 @@ func (puppet *Puppet) UpdateAvatarFromMXC(mxc id.ContentURI) bool {
 	}
 	puppet.AvatarURL = mxc
 	avatarHash := copyAvatarHash(puppet.AvatarHash)
-	puppet.bridge.background.Go(func() { puppet.updatePortalAvatarValue(mxc, avatarHash) })
+	puppet.bridge.goBackground(func() { puppet.updatePortalAvatarValue(mxc, avatarHash) })
 	return true
 }
 
@@ -347,7 +347,7 @@ func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
 	mxc, err := id.ParseContentURI(rawURL)
 	if err != nil {
-		puppet.bridge.background.Go(func() { puppet.backgroundAvatarUpdate(rawURL) })
+		puppet.bridge.goBackground(func() { puppet.backgroundAvatarUpdate(rawURL) })
 		return
 	}
 	puppet.UpdateAvatarFromMXC(mxc)
