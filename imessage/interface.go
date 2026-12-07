@@ -76,7 +76,9 @@ type API interface {
 	SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool) (*SendResponse, error)
 	SendTapback(chatID, targetGUID string, targetPart int, tapback TapbackType, remove bool) (*SendResponse, error)
 	SendCustomEmojiTapback(chatID, targetGUID string, targetPart int, emoji string, remove bool) (*SendResponse, error)
-	UnsendMessage(chatID, targetGUID string, targetPart int) (*SendResponse, error)
+	// UnsendMessage unsends one part of a message. wholeMessage reports
+	// whether it is the last part left, so the message is gone afterwards.
+	UnsendMessage(chatID, targetGUID string, targetPart int, wholeMessage bool) (*SendResponse, error)
 	EditMessage(chatID, targetGUID string, newText string, targetPart int) (*SendResponse, error)
 	SendReadReceipt(chatID, readUpTo string) error
 	SendTypingNotification(chatID string, typing bool) error

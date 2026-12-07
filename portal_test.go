@@ -4664,11 +4664,14 @@ func TestHandleiMessagePartialEditFailuresAreRetried(t *testing.T) {
 	rec.mu.Lock()
 	rec.failBody = "caption"
 	rec.mu.Unlock()
-	portal.HandleiMessage(&imessage.Text{
-		MessageHeader:  imessage.MessageHeader{GUID: "msg-partial", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
-		MessageContent: imessage.MessageContent{Body: "caption", Attachments: failed()},
-		EditedAt:       7000,
-	})
+	snapshot := func() *imessage.Text {
+		return &imessage.Text{
+			MessageHeader:  imessage.MessageHeader{GUID: "msg-partial", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+			MessageContent: imessage.MessageContent{Body: "caption", Attachments: failed()},
+			EditedAt:       7000,
+		}
+	}
+	portal.HandleiMessage(snapshot())
 	rec.mu.Lock()
 	rec.failBody = ""
 	rec.mu.Unlock()
@@ -4677,6 +4680,20 @@ func TestHandleiMessagePartialEditFailuresAreRetried(t *testing.T) {
 	}
 	if got := portal.lastBridgedEdit("msg-partial"); got != 0 {
 		t.Fatalf("expected a partly sent edited message not to record its edit, got %d", got)
+	}
+
+	// A replay sends only the missing caption, then records the edit; a
+	// further replay sends nothing.
+	portal.HandleiMessage(snapshot())
+	portal.HandleiMessage(snapshot())
+	if msgs, edits, _ := rec.counts(); msgs != 2 || edits != 0 {
+		t.Fatalf("expected the replay to send just the caption, got %d messages and %d edits", msgs, edits)
+	}
+	if caption := br.DB.Message.GetByGUID(portal.GUID, "msg-partial", 1); caption == nil || caption.MXID == "" {
+		t.Fatalf("expected the caption to be stored as part 1, got %+v", caption)
+	}
+	if got := portal.lastBridgedEdit("msg-partial"); got != 7000 {
+		t.Fatalf("expected the edit to be recorded once every part is on Matrix, got %d", got)
 	}
 
 	// 2. With caption_in_message, editing a single-attachment message
@@ -4698,6 +4715,57 @@ func TestHandleiMessagePartialEditFailuresAreRetried(t *testing.T) {
 	}
 	if got := portal.lastBridgedEdit("msg-combined"); got != 0 {
 		t.Fatalf("expected an edit whose attachment failed not to be recorded, got %d", got)
+	}
+}
+
+type unsendProbeIMAPI struct {
+	*redirectTestIMAPI
+	mu    sync.Mutex
+	whole []bool
+}
+
+func (f *unsendProbeIMAPI) UnsendMessage(chatID, targetGUID string, targetPart int, wholeMessage bool) (*imessage.SendResponse, error) {
+	f.mu.Lock()
+	f.whole = append(f.whole, wholeMessage)
+	f.mu.Unlock()
+	return &imessage.SendResponse{GUID: targetGUID, ChatGUID: chatID}, nil
+}
+
+// Only the redaction of a message's last part on Matrix unsends the whole
+// message; the connector suppresses echoes only for that.
+func TestMatrixRedactionReportsWholeMessageUnsend(t *testing.T) {
+	roomID := id.RoomID("!redact-parts:example.com")
+	br, im, _, makeIntent := newRedirectTestBridge(t, "redact_parts_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100012")
+	probe := &unsendProbeIMAPI{redirectTestIMAPI: im}
+	br.IM = probe
+	portal := br.GetPortalByGUID("iMessage;-;+15557100012")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	for part, mxid := range []id.EventID{"$album-photo", "$album-caption"} {
+		row := br.DB.Message.New()
+		row.PortalGUID = portal.GUID
+		row.GUID = "msg-album"
+		row.Part = part
+		row.MXID = mxid
+		row.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+		row.Insert(nil)
+	}
+	for _, target := range []id.EventID{"$album-photo", "$album-caption"} {
+		portal.HandleMatrixRedaction(&event.Event{
+			ID:      id.EventID("$redact" + target),
+			RoomID:  roomID,
+			Sender:  "@me:example.com",
+			Type:    event.EventRedaction,
+			Redacts: target,
+		})
+	}
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if !slices.Equal(probe.whole, []bool{false, true}) {
+		t.Fatalf("expected a part unsend, then a whole-message unsend, got %v", probe.whole)
 	}
 }
 

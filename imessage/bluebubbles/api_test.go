@@ -3818,7 +3818,7 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 	triggerEarlyEcho.Store(true)
 
 	// Case 1: HTTP response carries empty edit + dateEdited; follow-up WS event is suppressed.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-resp", 0); err != nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-resp", 0, true); err != nil {
 		t.Fatalf("UnsendMessage resp failed: %v", err)
 	}
 	echo1 := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-resp","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"dateDelivered":%d,"chats":[{"guid":%q}]}`, baseMs, unsend1TS, baseMs+1000, chatGUID))
@@ -3827,12 +3827,12 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 	}
 
 	// Case 2: WS empty edit arrives before HTTP response completes; suppressed and persisted.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-early", 0); err != nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-early", 0, true); err != nil {
 		t.Fatalf("UnsendMessage early failed: %v", err)
 	}
 
 	// Case 3: HTTP response still has non-empty text; follow-up empty-edit WS event consumes echo.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-stale-resp", 0); err != nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-stale-resp", 0, true); err != nil {
 		t.Fatalf("UnsendMessage stale-resp failed: %v", err)
 	}
 	echo3 := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-stale-resp","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":%q}]}`, baseMs, unsend3TS, chatGUID))
@@ -3841,7 +3841,7 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 	}
 
 	// Case 3b: a retraction echo that arrives before the HTTP response.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-retract-early", 0); err != nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-retract-early", 0, true); err != nil {
 		t.Fatalf("UnsendMessage retract-early failed: %v", err)
 	}
 
@@ -3881,7 +3881,7 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 	}
 
 	// Case 4: Failed UnsendMessage must forget the pending echo so a later unsend is not swallowed.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-fail", 0); err == nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-fail", 0, true); err == nil {
 		t.Fatal("expected failed UnsendMessage to return error")
 	}
 	laterUnsend := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-fail","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":%q}]}`, baseMs, unsend4TS, chatGUID))
@@ -3993,11 +3993,10 @@ func TestPartUnsendFromMatrixDoesNotSuppressLaterUnsend(t *testing.T) {
 	bb, _ := newTestConnector(t, srv.URL)
 	bb.usingPrivateAPI.Store(true)
 
-	if _, err := bb.UnsendMessage(chatGUID, "msg-album", 1); err != nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-album", 1, false); err != nil {
 		t.Fatalf("UnsendMessage failed: %v", err)
 	}
-	// Later, after any pending echo expired, the rest is unsent from iMessage.
-	bb.echoes.forget("unsend:msg-album", "")
+	// Right after the response, the rest is unsent from iMessage.
 	retraction := json.RawMessage(fmt.Sprintf(`{"guid":"msg-album","isFromMe":true,"text":"","dateCreated":%d,"dateRetracted":%d,"chats":[{"guid":%q}]}`, baseMs, baseMs+60000, chatGUID))
 	if err := bb.handleEvent(MessageUpdated, retraction); err != nil {
 		t.Fatalf("handleEvent failed: %v", err)

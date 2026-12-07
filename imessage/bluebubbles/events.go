@@ -265,7 +265,8 @@ func (bb *blueBubbles) noteOwnUnsend(guid string) {
 // isOwnUnsend reports whether unsend raw echoes an unsend made from Matrix.
 func (bb *blueBubbles) isOwnUnsend(raw Message) bool {
 	if bb.echoes.consume("unsend:"+raw.GUID, "") {
-		// raw shows the whole message unsent.
+		// Record it now: a repeat of this echo may also arrive before the
+		// HTTP response.
 		bb.noteOwnUnsend(raw.GUID)
 		return true
 	}

@@ -104,7 +104,7 @@ func (bb *blueBubbles) SendMessage(chatID, text string, replyTo string, replyToP
 	return buildSendResponse(chatID, msg), nil
 }
 
-func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int) (*imessage.SendResponse, error) {
+func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int, wholeMessage bool) (*imessage.SendResponse, error) {
 	bb.log.Trace().Str("chatID", chatID).Str("targetGUID", targetGUID).Int("targetPart", targetPart).Msg("UnsendMessage")
 	if err := bb.requirePrivateAPI("unsend"); err != nil {
 		return nil, err
@@ -113,27 +113,28 @@ func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int) 
 		return nil, errors.New("unsend target GUID is empty")
 	}
 
-	// Expect the echo (a retraction, or an empty edit on some macOS versions)
-	// before the POST: the updated-message event can arrive before the HTTP
-	// response.
-	bb.echoes.expect("unsend:"+targetGUID, "")
+	// Only unsending the whole message echoes as an unsend (a retraction, or
+	// an empty edit on some macOS versions). After a part unsend the message
+	// remains, and a later unsend of it from iMessage must be bridged, so
+	// nothing is suppressed.
+	if wholeMessage {
+		// Expect the echo before the POST: it can arrive before the response.
+		bb.echoes.expect("unsend:"+targetGUID, "")
+	}
 	msg, err := bb.postSend("unsend message", apiRequest{
 		path: "/api/v1/message/" + targetGUID + "/unsend",
 		body: UnsendMessage{PartIndex: targetPart},
 	})
-	if err != nil {
+	if wholeMessage {
+		if err == nil {
+			// Record before forgetting, so no echo slips between the two.
+			// The record suppresses every later echo, even after a restart.
+			bb.noteOwnUnsend(targetGUID)
+		}
 		bb.echoes.forget("unsend:"+targetGUID, "")
-		return nil, err
 	}
-	// Only an unsend of the whole message is recorded for good: after a part
-	// unsend the message remains, and a later unsend of it from iMessage must
-	// still be bridged. If the response doesn't show the message unsent (it
-	// may be stale, or only a part went), the echo stays expected; an unsend
-	// echo confirms it (isOwnUnsend).
-	if isUnsend(msg) {
-		// Record before forgetting, so no echo slips between the two.
-		bb.noteOwnUnsend(targetGUID)
-		bb.echoes.forget("unsend:"+targetGUID, "")
+	if err != nil {
+		return nil, err
 	}
 	return buildSendResponse(chatID, msg), nil
 }

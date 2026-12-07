@@ -2145,20 +2145,40 @@ func (portal *Portal) HandleMatrixRedaction(evt *event.Event) {
 		}
 		portal.log.Debugln("Starting handling of Matrix redaction of text", evt.ID)
 
-		var err error
-		_, err = portal.bridge.IM.UnsendMessage(portal.GUID, redactedText.GUID, redactedText.Part)
+		_, err := portal.bridge.IM.UnsendMessage(portal.GUID, redactedText.GUID, redactedText.Part, portal.isLastBridgedPart(redactedText))
 
 		if err != nil {
 			portal.log.Errorfln("Failed to send unsend of message %s/%d: %v", redactedText.GUID, redactedText.Part, err)
 			portal.bridge.SendMessageErrorCheckpoint(evt, status.MsgStepRemote, err, true, 0)
 		} else {
-			redactedText.Delete()
+			// Delete only this part: the message's other parts stay on Matrix.
+			if err := redactedText.DeletePart(); err != nil {
+				// DeletePart logged it. The stale row only makes a later
+				// redaction of this event unsend the part again.
+				portal.log.Debugfln("Keeping mapping of redacted part %s/%d", redactedText.GUID, redactedText.Part)
+			}
 			portal.log.Debugfln("Handled Matrix redaction %s of iMessage message %s/%d", evt.ID, redactedText.GUID, redactedText.Part)
 			portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
 		}
 		return
 	}
 	portal.sendUnsupportedCheckpoint(evt, status.MsgStepRemote, fmt.Errorf("can't redact unknown event"))
+}
+
+// isLastBridgedPart reports whether part is the only part of its message
+// left on Matrix. If the parts can't be read, it reports false.
+func (portal *Portal) isLastBridgedPart(part *database.Message) bool {
+	parts, err := portal.bridge.DB.Message.GetAllByGUID(portal.GUID, part.GUID)
+	if err != nil {
+		portal.log.Warnfln("Failed to get parts of %s: %v", part.GUID, err)
+		return false
+	}
+	for _, other := range parts {
+		if other.Part != part.Part && other.MXID != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (portal *Portal) UpdateAvatar(file *imessage.LocalFile, intent *appservice.IntentAPI) *id.EventID {
@@ -2573,11 +2593,15 @@ func (portal *Portal) convertEditediMessage(msg *imessage.Edit, dbMessage *datab
 	return nil, nil
 }
 
-// sendParts sends converted parts of message guid. If dbMessage is set, it
-// stores each sent part as a new message. It reports whether all parts sent.
+// sendParts sends converted parts of message guid, skipping nil ones. If
+// dbMessage is set, it stores each sent part as a new message. It reports
+// whether all parts sent.
 func (portal *Portal) sendParts(guid string, parts []*ConvertedMessage, intent *appservice.IntentAPI, ts int64, dbMessage *database.Message) bool {
 	allSucceeded := true
 	for index, converted := range parts {
+		if converted == nil {
+			continue
+		}
 		portal.log.Debugfln("Sending iMessage attachment %s.%d", guid, index)
 		resp, err := portal.sendMessage(intent, converted.Type, converted.Content, converted.Extra, ts)
 		if err != nil {
@@ -2700,8 +2724,13 @@ func (portal *Portal) finishNewMessage(msg *imessage.MessageHeader, eventID id.E
 	}
 }
 
+// partialMessageKey marks a message only some of whose parts reached Matrix,
+// so a replay sends the rest.
+func partialMessageKey(guid string) string { return "partial_message:" + guid }
+
 func (portal *Portal) handleIMText(msg *imessage.Text) {
-	if portal.isBridged(msg.GUID) {
+	partial := portal.bridge.DB.KV.Get(partialMessageKey(msg.GUID)) != ""
+	if !partial && portal.isBridged(msg.GUID) {
 		// Catch-up sends a message edited while disconnected as an edited
 		// snapshot. If the live original got here first, apply the snapshot
 		// as an edit of it.
@@ -2712,7 +2741,7 @@ func (portal *Portal) handleIMText(msg *imessage.Text) {
 	}
 	portal.log.Debugfln("Starting handling of iMessage %s (attachments: %d, text: %d)", msg.GUID, len(msg.Attachments), len(msg.Body))
 	dbMessage := portal.newDBMessage(&msg.MessageHeader)
-	if msg.IsFromMe && portal.isDuplicate(dbMessage, msg) {
+	if !partial && msg.IsFromMe && portal.isDuplicate(dbMessage, msg) {
 		return
 	}
 	intent := portal.getIntentForMessage(&msg.MessageHeader)
@@ -2724,7 +2753,21 @@ func (portal *Portal) handleIMText(msg *imessage.Text) {
 		portal.log.Warnfln("iMessage %s doesn't contain any attachments nor text", msg.GUID)
 		return
 	}
+	if partial {
+		// Send only the parts that didn't reach Matrix before.
+		for index := range parts {
+			if stored := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, index); stored != nil && stored.MXID != "" {
+				parts[index] = nil
+			}
+		}
+	}
 	allSent := portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, dbMessage)
+	switch {
+	case !allSent:
+		portal.bridge.DB.KV.Set(partialMessageKey(msg.GUID), "1")
+	case partial:
+		portal.bridge.DB.KV.Delete(partialMessageKey(msg.GUID))
+	}
 	if dbMessage.MXID == "" {
 		portal.log.Debugfln("Unhandled message %s", msg.GUID)
 		return
@@ -2774,6 +2817,7 @@ func (portal *Portal) handleIMUnsend(msg *imessage.Unsend) {
 		return
 	}
 	portal.bridge.DB.KV.Delete(imessage.LastEditKey(msg.GUID))
+	portal.bridge.DB.KV.Delete(partialMessageKey(msg.GUID))
 	portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Revoked message")
 }
 
