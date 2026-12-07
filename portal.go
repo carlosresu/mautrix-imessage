@@ -2151,6 +2151,9 @@ func (portal *Portal) HandleMatrixRedaction(evt *event.Event) {
 			portal.log.Errorfln("Failed to send unsend of message %s/%d: %v", redactedText.GUID, redactedText.Part, err)
 			portal.bridge.SendMessageErrorCheckpoint(evt, status.MsgStepRemote, err, true, 0)
 		} else {
+			// Stop resuming a partly sent message the user is deleting, so a
+			// replay doesn't bring the redacted part back.
+			portal.bridge.DB.KV.Delete(partialMessageKey(redactedText.GUID))
 			// Delete only this part: the message's other parts stay on Matrix.
 			if err := redactedText.DeletePart(); err != nil {
 				// DeletePart logged it. The stale row only makes a later

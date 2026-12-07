@@ -4769,6 +4769,62 @@ func TestMatrixRedactionReportsWholeMessageUnsend(t *testing.T) {
 	}
 }
 
+// A part redacted on Matrix must not come back when a replay resumes a
+// partly sent message whose other parts are still on Matrix.
+func TestResumedPartialMessageSkipsRedactedParts(t *testing.T) {
+	roomID := id.RoomID("!partial-redacted:example.com")
+	br, im, rec, makeIntent := newRedirectTestBridge(t, "partial_redacted_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100013")
+	br.IM = &unsendProbeIMAPI{redirectTestIMAPI: im}
+	portal := br.GetPortalByGUID("iMessage;-;+15557100013")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	snapshot := func() *imessage.Text {
+		return &imessage.Text{
+			MessageHeader: imessage.MessageHeader{
+				GUID:     "msg-partial-redacted",
+				ChatGUID: portal.GUID,
+				Sender:   imessage.Identifier{LocalID: "+15557100013", Service: "iMessage"},
+				Time:     time.Now(),
+			},
+			MessageContent: imessage.MessageContent{
+				Body: "caption",
+				Attachments: []imessage.Attachment{
+					&imessage.FailedDownload{FileName: "photo1.jpg", Err: "timeout 1"},
+					&imessage.FailedDownload{FileName: "photo2.jpg", Err: "timeout 2"},
+				},
+			},
+		}
+	}
+	// Both attachment parts send, the caption doesn't.
+	rec.mu.Lock()
+	rec.failBody = "caption"
+	rec.mu.Unlock()
+	portal.HandleiMessage(snapshot())
+	rec.mu.Lock()
+	rec.failBody = ""
+	rec.mu.Unlock()
+	part := br.DB.Message.GetByGUID(portal.GUID, "msg-partial-redacted", 0)
+	if part == nil || part.MXID == "" {
+		t.Fatalf("expected the first attachment part to be bridged, got %+v", part)
+	}
+
+	// The user redacts the first photo on Matrix, then the message is replayed.
+	portal.HandleMatrixRedaction(&event.Event{
+		ID:      "$redact-partial",
+		RoomID:  roomID,
+		Sender:  "@me:example.com",
+		Type:    event.EventRedaction,
+		Redacts: part.MXID,
+	})
+	portal.HandleiMessage(snapshot())
+	if msgs, _, _ := rec.counts(); msgs != 2 {
+		t.Fatalf("expected the replay not to bring back the redacted part, got %d messages", msgs)
+	}
+}
+
 func addTestPuppet(br *IMBridge, makeIntent func(id.UserID) *appservice.IntentAPI, handle string) {
 	mxid := id.UserID("@imessage_" + strings.TrimPrefix(handle, "+") + ":example.com")
 	br.puppets[handle] = &Puppet{
