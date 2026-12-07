@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"math"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -238,6 +239,19 @@ func TestSkippedMessagesRemoveTempAttachments(t *testing.T) {
 }
 
 // A group avatar that doesn't need uploading still has its temp file removed.
+// A downloaded attachment's temp file is removed even when the upload fails.
+func TestConvertIMAttachmentDeletesTemp(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t)
+	portal := seedPortal(t, br, "iMessage;-;+15550001", room)
+	path := writeTemp(t, "photo.jpg", []byte("jpeg-bytes"))
+	hs.failOnce(on("upload"), http.StatusInternalServerError, "M_UNKNOWN")
+	_, _, err := portal.convertIMAttachment("msg-1", &imessage.LocalFile{Path: path, FileName: "photo.jpg"}, false, portal.MainIntent())
+	if err == nil || !fileGone(path) {
+		t.Fatalf("expected an upload error and the temp file removed, got %v, removed %v", err, fileGone(path))
+	}
+}
+
 func TestUpdateAvatarRemovesTempFile(t *testing.T) {
 	t.Parallel()
 	br, _, _ := newTestBridge(t)

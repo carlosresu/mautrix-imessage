@@ -51,8 +51,9 @@ func TestBridgeInfo(t *testing.T) {
 				t.Fatalf("unexpected bridge info: %v", info)
 			}
 			for _, key := range []string{"com.beeper.room_type", "com.beeper.room_type.v2"} {
-				if got, _ := info[key].(string); got != tc.roomType {
-					t.Fatalf("%s = %q, want %q", key, got, tc.roomType)
+				// Group rooms leave the key out rather than sending "".
+				if got, present := info[key]; present != (tc.roomType != "") || (present && got != tc.roomType) {
+					t.Fatalf("%s = %v (present %v), want %q", key, got, present, tc.roomType)
 				}
 			}
 			if hs.state(room, "uk.half-shot.bridge", portal.getBridgeInfoStateKey()) == nil {
@@ -76,8 +77,11 @@ func TestFunctionalMembers(t *testing.T) {
 				found = evt
 			}
 		}
+		if found == nil {
+			t.Fatalf("%s: expected functional members in the initial state", guid)
+		}
 		content, _ := found.Content.Parsed.(*ElementFunctionalMembersContent)
-		if found == nil || found.StateKey == nil || *found.StateKey != "" || content == nil || len(content.ServiceMembers) != 1 || content.ServiceMembers[0] != hsBot {
+		if found.StateKey == nil || *found.StateKey != "" || content == nil || len(content.ServiceMembers) != 1 || content.ServiceMembers[0] != hsBot {
 			t.Fatalf("%s: expected the bot as the only service member in the initial state, got %+v", guid, found)
 		}
 	}

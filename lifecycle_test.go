@@ -125,7 +125,7 @@ func TestReIDAliasesOnlyForSequoiaAny(t *testing.T) {
 		if row := br.DB.Portal.GetByGUID(tc.to); row == nil || row.GUID != tc.to {
 			t.Fatalf("%s: expected the new GUID stored, got %+v", tc.to, row)
 		}
-		if row := br.DB.Portal.GetByGUID(tc.from); (row != nil && row.GUID == tc.to) != tc.alias {
+		if row := br.DB.Portal.GetByGUID(tc.from); (tc.alias && (row == nil || row.GUID != tc.to)) || (!tc.alias && row != nil) {
 			t.Fatalf("%s: old GUID lookup = %+v, want alias %v", tc.to, row, tc.alias)
 		}
 	}
@@ -246,7 +246,10 @@ func TestEnqueueRacingShutdownStrandsNothing(t *testing.T) {
 func TestDrainedEditIsNotRecordedAsBridged(t *testing.T) {
 	t.Parallel()
 	br, _, _ := newTestBridge(t)
-	portal := br.GetPortalByGUID("iMessage;-;+15554000002")
+	// A bridged message, so a drain that wrongly handled the edit would
+	// record it.
+	portal := seedPortal(t, br, "iMessage;-;+15554000002", room)
+	seedMessage(br, portal, "edit-drain-1", 0, "$edit-drain-1")
 	resume := pausePortalLoop(t, portal)
 	base := time.Now().Add(-time.Minute)
 	edit := &imessage.Edit{
@@ -257,7 +260,7 @@ func TestDrainedEditIsNotRecordedAsBridged(t *testing.T) {
 	if ok, _ := portal.enqueue(imessage.MessageEvent{Message: edit}, time.Second); !ok {
 		t.Fatal("failed to enqueue the edit")
 	}
-	portal.Delete()
+	portal.stopLoop()
 	resume()
 	waitClosed(t, portal.loopDone, "the portal loop")
 	if got := portal.lastBridgedEdit(edit.GUID); got != 0 {

@@ -112,6 +112,7 @@ func TestCreateDMRoomTakesPuppetMetadata(t *testing.T) {
 	if portal.MXID == "" || portal.Name != "Alice" || portal.AvatarURL != avatar {
 		t.Fatalf("expected the room to take the puppet's metadata, got %q %q %q", portal.MXID, portal.Name, portal.AvatarURL)
 	}
+	br.background.Wait() // any portal updates run in the background
 	if hs.state(portal.MXID, "m.room.name", "")["name"] != "Alice" {
 		t.Fatalf("expected the room to be created with its name, got %v", hs.state(portal.MXID, "m.room.name", ""))
 	}
@@ -125,6 +126,7 @@ func TestPuppetSyncWithContact(t *testing.T) {
 	br, _, hs := newTestBridge(t, withPortalMetaAlways)
 	// A puppet without a DM gets a profile but no portal.
 	seedPuppet(br, "+15550001111", "", id.ContentURI{}).SyncWithContact(&imessage.Contact{FirstName: "NoPortal", Avatar: minimalPNG})
+	br.background.Wait() // portal updates run in the background
 	if br.DB.Portal.Count() != 0 {
 		t.Fatal("expected no portal to be created")
 	}

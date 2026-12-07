@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -612,4 +614,24 @@ func writeTemp(t *testing.T, name string, data []byte) string {
 func fileGone(path string) bool {
 	_, err := os.Stat(path)
 	return os.IsNotExist(err)
+}
+
+// waitingForLock reports whether a goroutine is blocked acquiring a mutex
+// directly in a function whose name ends with fn, from a goroutine dump. It
+// lets a test release a gate only once a caller is provably queued on a lock.
+func waitingForLock(fn string) bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		lines := strings.Split(g, "\n")
+		// Frames are a function line and a file line; the caller of Lock is
+		// two lines below it.
+		for i := 0; i+2 < len(lines); i++ {
+			if (strings.HasPrefix(lines[i], "sync.(*RWMutex).Lock(") || strings.HasPrefix(lines[i], "sync.(*Mutex).Lock(")) &&
+				strings.Contains(lines[i+2], fn+"(") {
+				return true
+			}
+		}
+	}
+	return false
 }

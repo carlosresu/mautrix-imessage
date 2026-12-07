@@ -2,6 +2,7 @@ package bluebubbles
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"testing"
@@ -14,16 +15,23 @@ import (
 // chat.
 func update(t *testing.T, bb *blueBubbles, msg Message) {
 	t.Helper()
+	if err := deliverUpdate(bb, msg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func deliverUpdate(bb *blueBubbles, msg Message) error {
 	if len(msg.Chats) == 0 {
 		msg.Chats = []Chat{{GUID: dm}}
 	}
 	raw, err := json.Marshal(msg)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	if err := bb.handleEvent(MessageUpdated, raw); err != nil {
-		t.Fatalf("updated-message %s: %v", msg.GUID, err)
+		return fmt.Errorf("updated-message %s: %w", msg.GUID, err)
 	}
+	return nil
 }
 
 // noMessage fails the test if a message is queued.
@@ -35,10 +43,13 @@ func noMessage(t *testing.T, bb *blueBubbles, why string) {
 }
 
 // echoBeforeResponse makes route deliver echo over the websocket before it
-// answers, as BlueBubbles sometimes does.
+// answers, as BlueBubbles sometimes does. It runs on the server's goroutine,
+// so it reports failures with Errorf rather than stopping the test.
 func echoBeforeResponse(t *testing.T, bb **blueBubbles, echo Message, data any) bbRoute {
 	return func(*bbRequest) (int, any) {
-		update(t, *bb, echo)
+		if err := deliverUpdate(*bb, echo); err != nil {
+			t.Errorf("early echo: %v", err)
+		}
 		return http.StatusOK, data
 	}
 }

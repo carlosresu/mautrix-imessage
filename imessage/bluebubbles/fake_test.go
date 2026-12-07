@@ -311,7 +311,12 @@ func (f *fakeBB) serveAttachment(req *bbRequest) (int, any) {
 }
 
 func (f *fakeBB) serve(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, f.prefix)
+	// A base path, when set, is required: requests that drop it get a 404.
+	path, ok := strings.CutPrefix(r.URL.Path, f.prefix)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
 	if path == "/socket.io/" {
 		f.serveWS(w, r)
 		return

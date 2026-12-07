@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,13 +184,21 @@ func TestRefreshContactListSerialized(t *testing.T) {
 	bb.contacts = alice("V1")
 
 	errs := make(chan error, 2)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
 	go func() { errs <- bb.RefreshContactList() }()
 	waitFor(t, firstStarted, "the first refresh")
+	// The refresh holds the lock through its request, so a second one waits.
+	if bb.contactsRefreshLock.TryLock() {
+		bb.contactsRefreshLock.Unlock()
+		t.Fatal("expected the refresh lock held during the request")
+	}
 	go func() { errs <- bb.RefreshContactList() }()
 	if info, err := bb.GetContactInfo("+15551234567"); err != nil || info.LastName != "V1" {
 		t.Fatalf("lookup during a refresh: %+v, %v", info, err)
 	}
-	close(releaseFirst)
+	release()
 	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)

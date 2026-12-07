@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,14 +91,8 @@ func TestReadyGate(t *testing.T) {
 				portal.HandleMatrixTyping([]id.UserID{testUser})
 				close(typed)
 			}()
-			select {
-			case <-users:
-				t.Fatal("GetIUser returned before the bridge was ready")
-			case <-typed:
-				t.Fatal("HandleMatrixTyping returned before the bridge was ready")
-			default:
-			}
-
+			// Neither may load the user or send anything before the gate opens:
+			// the stopped case checks that nothing ran at all.
 			if stop {
 				br.Stop()
 			} else {
@@ -114,6 +110,9 @@ func TestReadyGate(t *testing.T) {
 				if got.GetPermissionLevel() != bridgeconfig.PermissionLevelBlock || got.IsLoggedIn() || br.user != nil {
 					t.Fatalf("expected a blocked user and no loaded user after stop, got %+v", got)
 				}
+				if typing := sentOf[SentTyping](im); len(typing) != 0 {
+					t.Fatalf("expected no typing sent after stop, got %+v", typing)
+				}
 				if br.GetIUser(testUser, false) != nil {
 					t.Fatal("expected no user without create after stop")
 				}
@@ -126,6 +125,19 @@ func TestReadyGate(t *testing.T) {
 				t.Fatalf("expected the typing notification to reach iMessage, got %+v", typing)
 			}
 		})
+	}
+}
+
+// Typing that arrives once the bridge is ready but before anything loaded the
+// user loads it rather than reading a nil user.
+func TestTypingLoadsUser(t *testing.T) {
+	t.Parallel()
+	br, im, _ := newUnstartedTestBridge(t)
+	portal := br.GetPortalByGUID("iMessage;-;+15551234567")
+	br.markReady()
+	portal.HandleMatrixTyping([]id.UserID{testUser})
+	if typing := sentOf[SentTyping](im); len(typing) != 1 || !typing[0].Typing || br.user == nil {
+		t.Fatalf("expected typing sent with the user loaded, got %+v", typing)
 	}
 }
 
@@ -509,12 +521,32 @@ func TestUpdateDirectChatsFinishesBeforeLogout(t *testing.T) {
 		user.UpdateDirectChats(map[id.UserID][]id.RoomID{"@imessage_1:example.com": {"!dm1:example.com"}})
 	}()
 	<-entered
-	loggedOut := make(chan error, 1)
-	go func() { loggedOut <- user.SwitchCustomMXID("", "") }()
+	var wrote atomic.Bool
+	hs.afterOnce(func(r hsRequest) bool { return on("account_data")(r) && r.Method == http.MethodPut }, func(hsRequest) { wrote.Store(true) })
+	type result struct {
+		err         error
+		wroteBefore bool
+	}
+	loggedOut := make(chan result, 1)
+	go func() {
+		err := user.SwitchCustomMXID("", "")
+		loggedOut <- result{err, wrote.Load()}
+	}()
+	// Release the update only once logout is parked on its lock. Nothing else
+	// holds that lock, so without the update's read lock logout returns first.
+	var res result
+	for !waitingForLock("(*User).SwitchCustomMXID") {
+		select {
+		case res = <-loggedOut:
+			t.Fatalf("logout returned while the m.direct update was in progress: %+v", res)
+		default:
+			runtime.Gosched()
+		}
+	}
 	release()
 	waitClosed(t, updated, "the m.direct update")
-	if err := <-loggedOut; err != nil {
-		t.Fatal(err)
+	if res = <-loggedOut; res.err != nil || !res.wroteBefore {
+		t.Fatalf("expected logout after the update's write, got %+v", res)
 	}
 	if n := hs.count(on("account_data"), func(r hsRequest) bool { return r.Method == http.MethodPut }); n != 1 {
 		t.Fatalf("expected the in-progress update to finish its write, got %d writes", n)

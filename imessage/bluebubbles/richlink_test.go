@@ -99,7 +99,9 @@ func TestSendMessageDDScan(t *testing.T) {
 		}
 		var body map[string]any
 		f.log("POST", "/api/v1/message/text")[i].decode(t, &body)
-		if scan, _ := body["ddScan"].(bool); scan != tc.ddScan || body["method"] != tc.method {
+		// ddScan is omitted, not false, when off.
+		scan, present := body["ddScan"]
+		if present != tc.ddScan || (present && scan != true) || body["method"] != tc.method {
 			t.Errorf("%q with private API %v: ddScan %v, method %v", tc.text, tc.privateAPI, body["ddScan"], body["method"])
 		}
 	}

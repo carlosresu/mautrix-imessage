@@ -26,7 +26,10 @@ func readRoute(started chan<- struct{}, release <-chan struct{}) bbRoute {
 			close(started)
 		}
 		if release != nil {
-			<-release
+			select {
+			case <-release:
+			case <-req.Ctx.Done():
+			}
 		}
 		return http.StatusOK, nil
 	}
