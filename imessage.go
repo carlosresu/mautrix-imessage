@@ -106,6 +106,12 @@ func (imh *iMessageHandler) handleMessage(msg imessage.Message, retried bool) {
 		}
 	}
 	if len(portal.MXID) == 0 {
+		if !startsRoom(msg) {
+			// It refers to a message, which can't be in a room that doesn't exist.
+			imh.log.Debugfln("Dropping %T %s: %s has no Matrix room", msg, header.GUID, header.ChatGUID)
+			imh.dropMessage(msg)
+			return
+		}
 		portal.log.Infoln("Creating Matrix room to handle message")
 		err := portal.CreateMatrixRoom(nil, nil)
 		if err != nil {
@@ -123,6 +129,18 @@ func (imh *iMessageHandler) handleMessage(msg imessage.Message, retried bool) {
 		imh.log.Errorfln("Portal message buffer is still full after 10 seconds, dropping message %s", header.GUID)
 		imh.dropMessage(msg)
 	}
+}
+
+// startsRoom reports whether msg can be the first event of a Matrix room.
+// Edits, unsends and tapbacks refer to a message, so they can't.
+func startsRoom(msg imessage.Message) bool {
+	switch msg.(type) {
+	case *imessage.Text, *imessage.Rename, *imessage.MemberChange, *imessage.AvatarChange:
+		return true
+	case *imessage.Edit, *imessage.Unsend, *imessage.Tapback:
+		return false
+	}
+	return false
 }
 
 // handleStoppedPortalMessage routes a message whose portal stopped before it

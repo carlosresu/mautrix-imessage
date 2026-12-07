@@ -130,6 +130,7 @@ func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int) 
 	if msg.DateRetracted != 0 {
 		bb.echoes.forget("unsend:"+targetGUID, "")
 	}
+	bb.noteOwnUnsend(targetGUID)
 	return buildSendResponse(chatID, msg), nil
 }
 

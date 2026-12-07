@@ -4566,6 +4566,78 @@ func TestHandleiMessageEditedTextRecordsEditTime(t *testing.T) {
 	}
 }
 
+// Catch-up sends a message edited while disconnected as an edited snapshot.
+// If the live original reached Matrix first, the snapshot must be applied as
+// an edit rather than dropped as a duplicate.
+func TestHandleiMessageEditedSnapshotAfterOriginalIsAnEdit(t *testing.T) {
+	roomID := id.RoomID("!edited-snapshot:example.com")
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "edited_snapshot_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100009")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100009")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	hdr := imessage.MessageHeader{
+		GUID:     "msg-snapshot",
+		ChatGUID: portal.GUID,
+		Sender:   imessage.Identifier{LocalID: "+15557100009", Service: "iMessage"},
+		Time:     time.Now(),
+	}
+	portal.HandleiMessage(&imessage.Text{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "original"}})
+	snapshot := &imessage.Text{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "edited"}, EditedAt: 6000}
+	portal.HandleiMessage(snapshot)
+	portal.HandleiMessage(snapshot)
+
+	rec.mu.Lock()
+	msgs, edits := len(rec.messages), append([]string(nil), rec.edits...)
+	rec.mu.Unlock()
+	if msgs != 1 || !slices.Equal(edits, []string{"edited"}) {
+		t.Fatalf("expected the original plus one edit to \"edited\", got %d messages and edits %q", msgs, edits)
+	}
+	if got := portal.lastBridgedEdit("msg-snapshot"); got != 6000 {
+		t.Fatalf("expected edit time 6000 to be recorded, got %d", got)
+	}
+}
+
+// chatInfoProbeIMAPI counts room-creation attempts: creating a group's room
+// starts by fetching its chat info, which fails here so no room is made.
+type chatInfoProbeIMAPI struct {
+	*redirectTestIMAPI
+	lookups atomic.Int32
+}
+
+func (f *chatInfoProbeIMAPI) GetChatInfo(chatID string) (*imessage.ChatInfo, error) {
+	f.lookups.Add(1)
+	return nil, errors.New("no such chat")
+}
+
+// Edits, unsends and tapbacks refer to a message, so routing must not create
+// a Matrix room for one in a chat that has none (e.g. a deleted portal).
+func TestRoutingDoesNotCreateRoomsForMessageReferences(t *testing.T) {
+	br, im, _, _ := newRedirectTestBridge(t, "routing_no_room_test")
+	probe := &chatInfoProbeIMAPI{redirectTestIMAPI: im}
+	br.IM = probe
+	imh := NewiMessageHandler(br)
+	hdr := imessage.MessageHeader{GUID: "msg-gone", ChatGUID: "iMessage;+;chat-gone", IsFromMe: true, Service: "iMessage", Time: time.Now()}
+	for _, msg := range []imessage.Message{
+		&imessage.Unsend{MessageHeader: hdr},
+		&imessage.Edit{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "late"}, EditedAt: 1},
+		&imessage.Tapback{MessageHeader: hdr, Target: imessage.PartRef{GUID: "msg-other"}, Type: imessage.TapbackLove},
+	} {
+		imh.handleMessage(msg, false)
+	}
+	if n := probe.lookups.Load(); n != 0 {
+		t.Fatalf("expected no room creation for message references, got %d attempts", n)
+	}
+
+	// Control: a new message does try to create the room.
+	imh.handleMessage(&imessage.Text{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "hi"}}, false)
+	if probe.lookups.Load() == 0 {
+		t.Fatal("expected a new message to try to create the room")
+	}
+}
+
 func addTestPuppet(br *IMBridge, makeIntent func(id.UserID) *appservice.IntentAPI, handle string) {
 	mxid := id.UserID("@imessage_" + strings.TrimPrefix(handle, "+") + ":example.com")
 	br.puppets[handle] = &Puppet{

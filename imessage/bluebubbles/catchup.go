@@ -194,7 +194,7 @@ func (bb *blueBubbles) catchUpCandidates(chat Chat, rawMessages []Message, since
 func (bb *blueBubbles) catchUpMode(raw Message, sinceMs int64, seen bool) (convertMode, bool) {
 	switch {
 	case isUnsend(raw):
-		if isEmptyEditedMessage(raw) && bb.echoes.consume("unsend:"+raw.GUID, "") {
+		if bb.isOwnUnsend(raw) {
 			return asEdit, false
 		}
 		return asEdit, max(raw.DateRetracted, raw.DateEdited) >= sinceMs

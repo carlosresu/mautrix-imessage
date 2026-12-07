@@ -222,7 +222,7 @@ const staleEditAge = 30 * 24 * time.Hour
 func (bb *blueBubbles) handleMessageUpdated(data Message) error {
 	switch {
 	case isUnsend(data):
-		if isEmptyEditedMessage(data) && bb.echoes.consume("unsend:"+data.GUID, "") {
+		if bb.isOwnUnsend(data) {
 			bb.log.Debug().Str("guid", data.GUID).Msg("Suppressing echo of Matrix-initiated unsend")
 			return nil
 		}
@@ -251,6 +251,23 @@ func (bb *blueBubbles) noteOwnEdit(guid string, editedAt int64) {
 	if guid != "" && editedAt > bb.lastBridgedEdit(guid) {
 		bb.bridge.SetKV(imessage.LastEditKey(guid), strconv.FormatInt(editedAt, 10))
 	}
+}
+
+// ownUnsendKey marks a message unsent from Matrix. Unlike the pending echo,
+// it outlives the first echo and restarts, so repeated updated-message events
+// and catch-up replays of the unsend aren't bridged back.
+func ownUnsendKey(guid string) string { return "bb_unsent:" + guid }
+
+func (bb *blueBubbles) noteOwnUnsend(guid string) {
+	bb.bridge.SetKV(ownUnsendKey(guid), "1")
+}
+
+// isOwnUnsend reports whether unsend raw echoes an unsend made from Matrix.
+func (bb *blueBubbles) isOwnUnsend(raw Message) bool {
+	if isEmptyEditedMessage(raw) && bb.echoes.consume("unsend:"+raw.GUID, "") {
+		return true
+	}
+	return bb.bridge.GetKV(ownUnsendKey(raw.GUID)) != ""
 }
 
 func (bb *blueBubbles) handleChatChanged(data Message) error {

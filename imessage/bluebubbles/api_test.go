@@ -3841,17 +3841,27 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 		}
 	}
 
-	// A reconnect catch-up whose window still covers them replays them only as
-	// unsends, which the portal ignores once Matrix redaction deleted the rows.
+	// BlueBubbles repeats updated-message for delivery and read updates. The
+	// pending echo is gone by now, so the durable record must suppress them.
+	if err := bb.handleEvent(MessageUpdated, echo1); err != nil {
+		t.Fatalf("handleEvent repeated echo1 failed: %v", err)
+	}
+	if msg, ok := recvMessage(bb, nil); ok {
+		t.Fatalf("expected a repeated echo of an own unsend to be suppressed, got %#v", msg)
+	}
+
+	// Reconnect catch-up, before and after a restart, must not replay them
+	// either: the portal may be gone, and routing could recreate its room.
 	catchUpMsgs = []Message{
 		{GUID: "msg-unsend-resp", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend1TS, Chats: []Chat{{GUID: chatGUID}}},
 		{GUID: "msg-unsend-early", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend2TS, Chats: []Chat{{GUID: chatGUID}}},
 		{GUID: "msg-unsend-stale-resp", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend3TS, Chats: []Chat{{GUID: chatGUID}}},
 	}
-	bb.runReconnectCatchUp(now.Add(-time.Minute))
-	for msg, ok := recvMessage(bb, nil); ok; msg, ok = recvMessage(bb, nil) {
-		if _, isUnsend := msg.(*imessage.Unsend); !isUnsend {
-			t.Fatalf("expected catch-up to replay empty edits only as unsends, got %#v", msg)
+	restarted := New(fb).(*blueBubbles)
+	for _, conn := range []*blueBubbles{bb, restarted} {
+		conn.runReconnectCatchUp(now.Add(-time.Minute))
+		if msg, ok := recvMessage(conn, nil); ok {
+			t.Fatalf("expected catch-up not to replay own unsends, got %#v", msg)
 		}
 	}
 

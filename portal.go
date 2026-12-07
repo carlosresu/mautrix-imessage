@@ -2669,7 +2669,7 @@ func (portal *Portal) HandleiMessage(msg imessage.Message) {
 // isBridged reports whether message guid is already in the room.
 func (portal *Portal) isBridged(guid string) bool {
 	if existing := portal.bridge.DB.Message.GetLastByGUID(portal.GUID, guid); existing != nil && existing.MXID != "" {
-		portal.log.Debugln("Ignoring duplicate message", guid)
+		portal.log.Debugln("Message", guid, "is already bridged")
 		return true
 	}
 	return false
@@ -2697,6 +2697,12 @@ func (portal *Portal) finishNewMessage(msg *imessage.MessageHeader, eventID id.E
 
 func (portal *Portal) handleIMText(msg *imessage.Text) {
 	if portal.isBridged(msg.GUID) {
+		// Catch-up sends a message edited while disconnected as an edited
+		// snapshot. If the live original got here first, apply the snapshot
+		// as an edit of it.
+		if msg.EditedAt > 0 {
+			portal.handleIMEdit(&imessage.Edit{MessageHeader: msg.MessageHeader, MessageContent: msg.MessageContent, EditedAt: msg.EditedAt})
+		}
 		return
 	}
 	portal.log.Debugfln("Starting handling of iMessage %s (attachments: %d, text: %d)", msg.GUID, len(msg.Attachments), len(msg.Body))
