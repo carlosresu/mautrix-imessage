@@ -27,42 +27,25 @@ func (c *decryptingCrypto) Decrypt(*event.Event) (*event.Event, error) {
 	return c.plaintext, nil
 }
 
-func TestReplyToEncryptedMessageKeepsQuotedFallback(t *testing.T) {
+// convertReplyTo bridges an iMessage reply whose target is the Matrix event
+// served by the fake homeserver as targetJSON, and returns the reply content.
+func convertReplyTo(t *testing.T, targetJSON map[string]any, crypto bridge.Crypto) *event.MessageEventContent {
+	t.Helper()
 	const room = id.RoomID("!group:example.com")
-	const target = id.EventID("$target")
+	target := id.EventID(targetJSON["event_id"].(string))
 	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/event/"+string(target)) {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"event_id":         target,
-			"room_id":          room,
-			"sender":           "@alice:example.com",
-			"type":             "m.room.encrypted",
-			"origin_server_ts": time.Now().UnixMilli(),
-			"content": map[string]any{
-				"algorithm":  "m.megolm.v1.aes-sha2",
-				"ciphertext": "opaque",
-				"session_id": "session",
-			},
-		})
+		_ = json.NewEncoder(w).Encode(targetJSON)
 	}))
-	defer mxSrv.Close()
+	t.Cleanup(mxSrv.Close)
 
 	db := newContactSyncTestDB(t)
 	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, nil)
-	br.Crypto = &decryptingCrypto{plaintext: &event.Event{
-		ID:     target,
-		RoomID: room,
-		Sender: "@alice:example.com",
-		Type:   event.EventMessage,
-		Content: event.Content{Parsed: &event.MessageEventContent{
-			MsgType: event.MsgText,
-			Body:    "original text",
-		}},
-	}}
+	br.Crypto = crypto
 
 	dbPortal := insertDBPortal(db, "iMessage;+;chat-reply", room, "Group", id.ContentURI{})
 	dbMessage := db.Message.New()
@@ -92,10 +75,54 @@ func TestReplyToEncryptedMessageKeepsQuotedFallback(t *testing.T) {
 	if content.RelatesTo == nil || content.RelatesTo.GetReplyTo() != target {
 		t.Fatalf("expected reply relation to %s, got %+v", target, content.RelatesTo)
 	}
+	return content
+}
+
+func TestReplyToEncryptedMessageKeepsQuotedFallback(t *testing.T) {
+	content := convertReplyTo(t, map[string]any{
+		"event_id":         "$target",
+		"room_id":          "!group:example.com",
+		"sender":           "@alice:example.com",
+		"type":             "m.room.encrypted",
+		"origin_server_ts": time.Now().UnixMilli(),
+		"content": map[string]any{
+			"algorithm":  "m.megolm.v1.aes-sha2",
+			"ciphertext": "opaque",
+			"session_id": "session",
+		},
+	}, &decryptingCrypto{plaintext: &event.Event{
+		ID:     "$target",
+		RoomID: "!group:example.com",
+		Sender: "@alice:example.com",
+		Type:   event.EventMessage,
+		Content: event.Content{Parsed: &event.MessageEventContent{
+			MsgType: event.MsgText,
+			Body:    "original text",
+		}},
+	}})
 	if !strings.Contains(content.Body, "> <@alice:example.com> original text") {
 		t.Errorf("expected quoted plain-text fallback, got body %q", content.Body)
 	}
 	if !strings.Contains(content.FormattedBody, "<mx-reply>") || !strings.Contains(content.FormattedBody, "original text") {
+		t.Errorf("expected quoted HTML fallback, got formatted body %q", content.FormattedBody)
+	}
+}
+
+// A target whose content doesn't parse still gets a quoted fallback naming
+// its sender, as before errors from parsing were checked.
+func TestReplyToUnparseableMessageKeepsQuotedFallback(t *testing.T) {
+	content := convertReplyTo(t, map[string]any{
+		"event_id":         "$target",
+		"room_id":          "!group:example.com",
+		"sender":           "@alice:example.com",
+		"type":             "m.room.message",
+		"origin_server_ts": time.Now().UnixMilli(),
+		"content":          map[string]any{"msgtype": "m.text", "body": 42},
+	}, nil)
+	if !strings.Contains(content.Body, "> <@alice:example.com>") {
+		t.Errorf("expected quoted plain-text fallback, got body %q", content.Body)
+	}
+	if !strings.Contains(content.FormattedBody, "<mx-reply>") {
 		t.Errorf("expected quoted HTML fallback, got formatted body %q", content.FormattedBody)
 	}
 }

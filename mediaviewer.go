@@ -30,7 +30,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"time"
 
 	"golang.org/x/crypto/hkdf"
 
@@ -87,10 +86,6 @@ func encryptForMediaViewer(plaintext []byte) (mediaKey, authToken, ciphertext []
 	return mediaKey, authToken, gcm.Seal(nil, iv, plaintext, nil), nil
 }
 
-// mediaViewerCreateTimeout bounds the create request so a stalled media viewer
-// can't block the portal's event loop indefinitely.
-const mediaViewerCreateTimeout = time.Minute
-
 func (br *IMBridge) createMediaViewerURL(content *event.Content) (string, error) {
 	msg := content.AsMessage()
 	if msg.File == nil {
@@ -129,9 +124,9 @@ func (br *IMBridge) createMediaViewerURL(content *event.Content) (string, error)
 	if err = json.NewEncoder(&reqDataBytes).Encode(&reqData); err != nil {
 		return "", fmt.Errorf("failed to marshal create request: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), mediaViewerCreateTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, createURL, &reqDataBytes)
+	// No timeout: the request uploads the whole encrypted file, which can
+	// legitimately take a while for the large files sent this way.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, createURL, &reqDataBytes)
 	if err != nil {
 		return "", fmt.Errorf("failed to prepare create request: %w", err)
 	}

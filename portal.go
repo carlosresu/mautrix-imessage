@@ -2495,9 +2495,11 @@ func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.E
 			portal.log.Warnln("Failed to get reply target event:", err)
 			return message.MXID, nil
 		}
+		// A parse failure still leaves a usable event: the reply relation and
+		// the quoted fallback come from its ID, sender and whatever content
+		// parsed, so log it and keep going.
 		if err = parseEventContent(evt); err != nil {
 			portal.log.Warnln("Failed to parse reply target:", err)
-			return message.MXID, nil
 		}
 		if evt.Type == event.EventEncrypted {
 			decryptedEvt, err := portal.bridge.Crypto.Decrypt(evt)
@@ -2509,7 +2511,6 @@ func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.E
 			evt = decryptedEvt
 			if err = parseEventContent(evt); err != nil {
 				portal.log.Warnln("Failed to parse decrypted reply target:", err)
-				return message.MXID, nil
 			}
 		}
 		return message.MXID, evt
