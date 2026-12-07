@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -93,19 +94,18 @@ func TestConvertEditedMultipartCaptionTargetsStoredCaptionOnly(t *testing.T) {
 		log:    log.DefaultLogger,
 	}
 
-	editedMsg := &imessage.Message{
-		GUID:     "multi-msg-1",
-		ChatGUID: dbPortal.GUID,
-		Text:     "edited caption",
-		IsEdited: true,
-		Attachments: []*imessage.Attachment{
-			{GUID: "att-1", FileName: "photo.jpg", DownloadError: "should not even be read on caption edit"},
+	editedMsg := &imessage.Edit{
+		MessageHeader: imessage.MessageHeader{GUID: "multi-msg-1", ChatGUID: dbPortal.GUID},
+		MessageContent: imessage.MessageContent{
+			Body:        "edited caption",
+			Attachments: []imessage.Attachment{&imessage.AttachmentStub{FileName: "photo.jpg"}},
 		},
+		EditedAt: 1700000005000,
 	}
 
 	lastRow := db.Message.GetLastByGUID(dbPortal.GUID, editedMsg.GUID)
-	parts := portal.convertEditediMessage(editedMsg, lastRow, nil)
-	if len(parts) != 1 {
+	parts, err := portal.convertEditediMessage(editedMsg, lastRow, nil)
+	if err != nil || len(parts) != 1 {
 		t.Fatalf("expected exactly 1 edit event (no duplicate media), got %d", len(parts))
 	}
 	content := parts[0].Content
@@ -290,13 +290,26 @@ func TestBackfillMetaIndexesZeroBased(t *testing.T) {
 		Identifier: imessage.ParseIdentifier(dbPortal.GUID),
 	}
 
-	msgs := []*imessage.Message{
-		{GUID: "first-msg", ChatGUID: dbPortal.GUID, Sender: imessage.Identifier{LocalID: "+15551234567"}, Text: "hello", Time: time.Now()},
-		{GUID: "second-msg", ChatGUID: dbPortal.GUID, Sender: imessage.Identifier{LocalID: "+15551234567"}, Text: "reply", ReplyToGUID: "first-msg", Time: time.Now()},
+	sender := imessage.Identifier{LocalID: "+15551234567"}
+	msgs := []*imessage.Text{
+		{
+			MessageHeader:  imessage.MessageHeader{GUID: "first-msg", ChatGUID: dbPortal.GUID, Sender: sender, Time: time.Now()},
+			MessageContent: imessage.MessageContent{Body: "hello"},
+		},
+		{
+			MessageHeader:  imessage.MessageHeader{GUID: "second-msg", ChatGUID: dbPortal.GUID, Sender: sender, Time: time.Now()},
+			MessageContent: imessage.MessageContent{Body: "reply"},
+			ReplyTo:        &imessage.PartRef{GUID: "first-msg"},
+		},
 	}
-	events, _, metaIndexes, _, err := portal.convertBackfill(msgs)
+	events, metas, metaIndexes, _, err := portal.convertBackfill(msgs)
 	if err != nil {
 		t.Fatalf("convertBackfill failed: %v", err)
+	}
+	// Without a homeserver to resolve it, the reply to a message earlier in
+	// the batch waits for that message's event ID.
+	if metas[1].PendingReply == nil || *metas[1].PendingReply != (imessage.PartRef{GUID: "first-msg"}) {
+		t.Fatalf("expected second-msg to have a pending reply to first-msg, got %+v", metas[1].PendingReply)
 	}
 	if len(events) != 2 {
 		t.Fatalf("expected 2 events, got %d", len(events))
@@ -363,10 +376,6 @@ func TestUpdateAvatarCleansUpTempFile(t *testing.T) {
 	if err := os.WriteFile(tempAvatar, []byte("avatar-bytes"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	nonTempAvatar := filepath.Join(tmpDir, "mac-avatar-keep.jpg")
-	if err := os.WriteFile(nonTempAvatar, []byte("avatar-bytes"), 0600); err != nil {
-		t.Fatal(err)
-	}
 
 	portal := &Portal{
 		Portal:     &database.Portal{GUID: "iMessage;+;chat123"},
@@ -374,23 +383,11 @@ func TestUpdateAvatarCleansUpTempFile(t *testing.T) {
 		log:        log.DefaultLogger,
 	}
 
-	// Set matching hash so UpdateAvatar returns early without calling UploadBytes,
-	// while still running the deferred temp-file cleanup.
-	tempAtt := &imessage.Attachment{PathOnDisk: tempAvatar, IsTemp: true}
-	data, err := os.ReadFile(tempAvatar)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// First verify non-temp with matching hash is NOT deleted.
-	portal.UpdateAvatar(&imessage.Attachment{PathOnDisk: nonTempAvatar, IsTemp: false, DownloadError: "stop-before-upload"}, nil)
-	if _, err := os.Stat(nonTempAvatar); err != nil {
-		t.Fatalf("non-temp avatar should NOT have been deleted: %v", err)
-	}
-
-	// Temp attachment MUST be deleted even if Read() fails or returns early.
-	_ = data
-	tempAtt.DownloadError = "stop-before-upload"
-	portal.UpdateAvatar(tempAtt, nil)
+	// Set a matching hash so UpdateAvatar returns early without calling
+	// UploadBytes, while still running the deferred temp-file cleanup.
+	hash := sha256.Sum256([]byte("avatar-bytes"))
+	portal.AvatarHash = &hash
+	portal.UpdateAvatar(&imessage.LocalFile{Path: tempAvatar}, nil)
 	if _, err := os.Stat(tempAvatar); !os.IsNotExist(err) {
 		t.Fatalf("expected temp avatar file to be deleted, stat err=%v", err)
 	}
@@ -474,7 +471,7 @@ func TestPortalPowerLevelsGroupAdmin(t *testing.T) {
 type fakeTestIMAPI struct {
 	imessage.API
 	resolvedGUID       string
-	backfillMessages   []*imessage.Message
+	backfillMessages   []imessage.Message
 	lastSendFileName   string
 	lastSendFilePath   string
 	lastSendFileExists bool
@@ -493,19 +490,17 @@ func (f *fakeTestIMAPI) ResolveIdentifier(identifier string) (string, error) {
 	return f.resolvedGUID, nil
 }
 
-func (f *fakeTestIMAPI) GetMessagesSinceDate(chatID string, minDate time.Time) ([]*imessage.Message, error) {
+func (f *fakeTestIMAPI) GetMessagesSinceDate(chatID string, minDate time.Time) ([]imessage.Message, error) {
 	return f.backfillMessages, nil
 }
 
-func (f *fakeTestIMAPI) MessageBridged(*imessage.Message, bool) {}
-
-func (f *fakeTestIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (f *fakeTestIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int) (*imessage.SendResponse, error) {
 	f.lastSendMsgChatID = chatID
 	f.lastSendMsgText = text
 	return &imessage.SendResponse{GUID: "out-msg-1", Service: "iMessage", ChatGUID: chatID, Time: time.Now()}, nil
 }
 
-func (f *fakeTestIMAPI) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (f *fakeTestIMAPI) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool) (*imessage.SendResponse, error) {
 	f.sendFileCalled = true
 	f.lastSendFileName = filename
 	f.lastSendFilePath = pathOnDisk
@@ -622,13 +617,15 @@ func TestStartChatReusesExistingRoomWhenResolveReturnsAny(t *testing.T) {
 	}
 
 	// Inbound message on any;-; lands in the original Matrix room
-	inboundPortal.HandleiMessage(&imessage.Message{
-		GUID:     "in-any-1",
-		ChatGUID: "any;-;+15551234567",
-		Service:  "iMessage",
-		Sender:   imessage.Identifier{LocalID: "+15551234567", Service: "iMessage"},
-		Text:     "hello after sequoia upgrade",
-		Time:     time.Now(),
+	inboundPortal.HandleiMessage(&imessage.Text{
+		MessageHeader: imessage.MessageHeader{
+			GUID:     "in-any-1",
+			ChatGUID: "any;-;+15551234567",
+			Service:  "iMessage",
+			Sender:   imessage.Identifier{LocalID: "+15551234567", Service: "iMessage"},
+			Time:     time.Now(),
+		},
+		MessageContent: imessage.MessageContent{Body: "hello after sequoia upgrade"},
 	})
 	if sentMatrixRoom != "!original-room:example.com" {
 		t.Fatalf("expected inbound message to be sent to !original-room:example.com, got %q", sentMatrixRoom)
@@ -733,7 +730,7 @@ func TestAnyPortalPersistsServiceAcrossRestartForOutboundVoice(t *testing.T) {
 		},
 	}
 	mxc := id.ContentURI{Homeserver: "example.com", FileID: "voice1"}
-	if _, err := reloaded.handleMatrixMediaDirect(mxc, nil, "voice.ogg", "", evt, "", 0, nil); err != nil {
+	if _, err := reloaded.handleMatrixMediaDirect(mxc, nil, "voice.ogg", "", evt, "", 0); err != nil {
 		t.Fatalf("handleMatrixMediaDirect failed on SMS any;-; portal after restart: %v", err)
 	}
 	if !fakeIM.sendFileCalled || fakeIM.lastSendFileVoice || fakeIM.lastSendFileMime == "audio/x-caf" {
@@ -763,21 +760,16 @@ func TestForwardBackfillAndHandleiMessageCleanUpTempAttachments(t *testing.T) {
 	}
 
 	bfTemp := makeFile("bf-dup-temp.bin")
-	bfKeep := makeFile("bf-dup-keep.bin")
 	echoTemp := makeFile("echo-dup-temp.bin")
-	echoKeep := makeFile("echo-dup-keep.bin")
 	timeoutTemp := makeFile("timeout-dup-temp.bin")
 
 	fakeIM := &fakeTestIMAPI{
-		backfillMessages: []*imessage.Message{
-			{
-				GUID:     "dup-msg-1",
-				ChatGUID: "iMessage;-;+15551234567",
-				Text:     "already bridged",
-				Time:     time.Now(),
-				Attachments: []*imessage.Attachment{
-					{GUID: "a1", PathOnDisk: bfTemp, IsTemp: true},
-					{GUID: "a2", PathOnDisk: bfKeep, IsTemp: false},
+		backfillMessages: []imessage.Message{
+			&imessage.Text{
+				MessageHeader: imessage.MessageHeader{GUID: "dup-msg-1", ChatGUID: "iMessage;-;+15551234567", Time: time.Now()},
+				MessageContent: imessage.MessageContent{
+					Body:        "already bridged",
+					Attachments: []imessage.Attachment{&imessage.LocalFile{Path: bfTemp}},
 				},
 			},
 		},
@@ -815,41 +807,26 @@ func TestForwardBackfillAndHandleiMessageCleanUpTempAttachments(t *testing.T) {
 		messageDedup: map[string]SentMessage{"timeout.jpg": {EventID: "$timeout-evt", Timestamp: time.Now()}},
 	}
 
-	// 1. forwardBackfill skips duplicate message and MUST clean up IsTemp attachment while keeping non-temp.
+	// 1. forwardBackfill skips duplicate message and MUST clean up its temp attachment.
 	portal.forwardBackfill()
 	if _, err := os.Stat(bfTemp); !os.IsNotExist(err) {
 		t.Fatalf("expected forwardBackfill duplicate temp attachment to be deleted, stat err=%v", err)
 	}
-	if _, err := os.Stat(bfKeep); err != nil {
-		t.Fatalf("expected non-temp attachment in forwardBackfill to remain untouched: %v", err)
-	}
 
-	// 2. HandleiMessage duplicate echo (e.g. own outbound media echoed back by BlueBubbles) cleans up IsTemp.
-	portal.HandleiMessage(&imessage.Message{
-		GUID:     "dup-msg-1",
-		ChatGUID: dbPortal.GUID,
-		IsFromMe: true,
-		Time:     time.Now(),
-		Attachments: []*imessage.Attachment{
-			{GUID: "a3", PathOnDisk: echoTemp, IsTemp: true},
-			{GUID: "a4", PathOnDisk: echoKeep, IsTemp: false},
-		},
+	// 2. HandleiMessage duplicate echo (e.g. own outbound media echoed back by BlueBubbles) cleans up temp files.
+	portal.HandleiMessage(&imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "dup-msg-1", ChatGUID: dbPortal.GUID, IsFromMe: true, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Attachments: []imessage.Attachment{&imessage.LocalFile{Path: echoTemp}}},
 	})
 	if _, err := os.Stat(echoTemp); !os.IsNotExist(err) {
 		t.Fatalf("expected HandleiMessage duplicate echo temp attachment to be deleted, stat err=%v", err)
 	}
-	if _, err := os.Stat(echoKeep); err != nil {
-		t.Fatalf("expected non-temp attachment in HandleiMessage to remain untouched: %v", err)
-	}
 
-	// 3. HandleiMessage timeout-dedup echo (getIntentForMessage returns nil) cleans up IsTemp.
-	portal.HandleiMessage(&imessage.Message{
-		GUID:     "timeout-echo-guid",
-		ChatGUID: dbPortal.GUID,
-		IsFromMe: true,
-		Time:     time.Now(),
-		Attachments: []*imessage.Attachment{
-			{GUID: "a5", FileName: "timeout.jpg", PathOnDisk: timeoutTemp, IsTemp: true},
+	// 3. HandleiMessage timeout-dedup echo cleans up temp files.
+	portal.HandleiMessage(&imessage.Text{
+		MessageHeader: imessage.MessageHeader{GUID: "timeout-echo-guid", ChatGUID: dbPortal.GUID, IsFromMe: true, Time: time.Now()},
+		MessageContent: imessage.MessageContent{
+			Attachments: []imessage.Attachment{&imessage.LocalFile{FileName: "timeout.jpg", Path: timeoutTemp}},
 		},
 	})
 	if _, err := os.Stat(timeoutTemp); !os.IsNotExist(err) {
@@ -864,7 +841,10 @@ func TestForwardBackfillAndHandleiMessageCleanUpTempAttachments(t *testing.T) {
 			ExpiresAt: time.Now().Add(-1 * time.Minute),
 		},
 	}
-	if portal.isDuplicate(db.Message.New(), &imessage.Message{GUID: "later-msg", Text: "hello again", Time: time.Now()}) {
+	if portal.isDuplicate(db.Message.New(), &imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "later-msg", Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "hello again"},
+	}) {
 		t.Fatal("expected expired timeout dedup entry not to match later message")
 	}
 }
@@ -1207,26 +1187,6 @@ func TestDeletedAndReplacedPortalsStopMessageLoop(t *testing.T) {
 	}
 }
 
-type recordingBridgeResultIMAPI struct {
-	fakeTestIMAPI
-	mu      sync.Mutex
-	results []struct {
-		chatID    string
-		messageID string
-		success   bool
-	}
-}
-
-func (r *recordingBridgeResultIMAPI) MessageBridged(msg *imessage.Message, success bool) {
-	r.mu.Lock()
-	r.results = append(r.results, struct {
-		chatID    string
-		messageID string
-		success   bool
-	}{chatID: msg.ChatGUID, messageID: msg.GUID, success: success})
-	r.mu.Unlock()
-}
-
 func pausePortalLoop(t *testing.T, portal *Portal) func() {
 	t.Helper()
 	portal.backfillLock.Lock()
@@ -1256,7 +1216,7 @@ func TestEnqueueSynchronizedWithShutdownNoStrandedMessages(t *testing.T) {
 		t.Fatalf("database upgrade failed: %v", err)
 	}
 
-	recIM := &recordingBridgeResultIMAPI{}
+	recIM := &fakeTestIMAPI{}
 	zlog := zerolog.Nop()
 	br := &IMBridge{
 		DB:            db,
@@ -1293,12 +1253,11 @@ func TestEnqueueSynchronizedWithShutdownNoStrandedMessages(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			msg := &imessage.Message{
-				GUID:        fmt.Sprintf("msg-%d", i),
-				ChatGUID:    portal.GUID,
-				Attachments: []*imessage.Attachment{{GUID: fmt.Sprintf("a-%d", i), PathOnDisk: attPaths[i], IsTemp: true}},
+			msg := &imessage.Text{
+				MessageHeader:  imessage.MessageHeader{GUID: fmt.Sprintf("msg-%d", i), ChatGUID: portal.GUID},
+				MessageContent: imessage.MessageContent{Attachments: []imessage.Attachment{&imessage.LocalFile{Path: attPaths[i]}}},
 			}
-			ok, stopped := portal.enqueue(msg, time.Second)
+			ok, stopped := portal.enqueue(imessage.MessageEvent{Message: msg}, time.Second)
 			if ok {
 				accepted.Add(1)
 			} else {
@@ -1306,7 +1265,7 @@ func TestEnqueueSynchronizedWithShutdownNoStrandedMessages(t *testing.T) {
 					t.Errorf("expected stopped=true on rejection for msg-%d", i)
 				}
 				rejected.Add(1)
-				msg.CleanupTempAttachments()
+				imessage.RemoveTempFiles(msg)
 			}
 		}()
 	}
@@ -1322,11 +1281,10 @@ func TestEnqueueSynchronizedWithShutdownNoStrandedMessages(t *testing.T) {
 	if err := os.WriteFile(latePath, []byte("late"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	lateMsg := &imessage.Message{
-		GUID:        "msg-late",
-		ChatGUID:    portal.GUID,
-		Attachments: []*imessage.Attachment{{GUID: "a-late", PathOnDisk: latePath, IsTemp: true}},
-	}
+	lateMsg := imessage.MessageEvent{Message: &imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "msg-late", ChatGUID: portal.GUID},
+		MessageContent: imessage.MessageContent{Attachments: []imessage.Attachment{&imessage.LocalFile{Path: latePath}}},
+	}}
 	if ok, stopped := portal.enqueue(lateMsg, time.Second); ok || !stopped {
 		t.Fatalf("expected late enqueue on stopped portal to return (false, true), got (%v, %v)", ok, stopped)
 	}
@@ -1336,17 +1294,10 @@ func TestEnqueueSynchronizedWithShutdownNoStrandedMessages(t *testing.T) {
 		t.Fatalf("expected 0 stranded messages in portal.Events after loopDone, got %d", rem)
 	}
 
-	// Every accepted message must have been accounted for by the final drain (temp file deleted + failure result).
-	recIM.mu.Lock()
-	gotResults := len(recIM.results)
-	for _, res := range recIM.results {
-		if res.success {
-			t.Fatalf("expected drained message result to report success=false, got %+v", res)
-		}
-	}
-	recIM.mu.Unlock()
-	if int32(gotResults) != accepted.Load() {
-		t.Fatalf("expected %d failed bridge results for accepted messages, got %d (rejected=%d)", accepted.Load(), gotResults, rejected.Load())
+	// Every message must have been accounted for: accepted ones by the final
+	// drain, rejected ones by the sender. Either way its temp file is gone.
+	if accepted.Load()+rejected.Load() != totalSenders {
+		t.Fatalf("expected %d messages to be accepted or rejected, got %d+%d", totalSenders, accepted.Load(), rejected.Load())
 	}
 	for i, p := range attPaths {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
@@ -1355,7 +1306,7 @@ func TestEnqueueSynchronizedWithShutdownNoStrandedMessages(t *testing.T) {
 	}
 }
 
-func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
+func TestDrainedEditIsReEmittedByBlueBubbles(t *testing.T) {
 	rawDB, err := dbutil.NewWithDialect("file:drained_edit_bb_test?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
 	if err != nil {
 		t.Fatalf("failed to open sqlite db: %v", err)
@@ -1433,19 +1384,22 @@ func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
 	editFrame := fmt.Sprintf(`42["updated-message",{"guid":"edit-drain-1","isFromMe":true,"text":"edited text","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":"iMessage;-;+15554000002"}]}]`, baseMs, baseMs+5000)
 	wsSendCh <- editFrame
 
-	var firstEdit *imessage.Message
+	var firstEdit imessage.Message
 	select {
 	case firstEdit = <-messagesOf(bbAPI):
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for initial edit from BlueBubbles")
 	}
 
-	if ok, _ := portal.enqueue(firstEdit, time.Second); !ok {
+	if _, ok := firstEdit.(*imessage.Edit); !ok {
+		t.Fatalf("expected an edit, got %T", firstEdit)
+	}
+	if ok, _ := portal.enqueue(imessage.MessageEvent{Message: firstEdit}, time.Second); !ok {
 		t.Fatal("failed to enqueue edit onto portal")
 	}
 
-	// Stop the portal and release backfillWait so the drain discards firstEdit and
-	// reports SendMessageBridgeResult(..., false) back to BlueBubbles.
+	// Stop the portal and release backfillWait so the drain discards firstEdit
+	// without recording it as bridged.
 	portal.Delete()
 	unpause()
 	select {
@@ -1454,13 +1408,18 @@ func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
 		t.Fatal("portal handleMessageLoop did not exit after Delete")
 	}
 
-	// Retry the exact same edit timestamp: BlueBubbles must have cleared inflightEdits
-	// and MUST emit the edit again.
+	if got := portal.lastBridgedEdit("edit-drain-1"); got != 0 {
+		t.Fatalf("drained edit must not be recorded as bridged, got %d", got)
+	}
+
+	// Retry the exact same edit timestamp: nothing recorded it as bridged, so
+	// BlueBubbles MUST emit the edit again.
 	wsSendCh <- editFrame
 	select {
 	case retried := <-messagesOf(bbAPI):
-		if retried.GUID != "edit-drain-1" || !retried.IsEdited || retried.Text != "edited text" {
-			t.Fatalf("unexpected retried edit: %+v", retried)
+		edit, ok := retried.(*imessage.Edit)
+		if !ok || edit.GUID != "edit-drain-1" || edit.Body != "edited text" {
+			t.Fatalf("unexpected retried edit: %#v", retried)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected BlueBubbles to accept retried edit timestamp after drained portal reported failure")
@@ -1645,14 +1604,16 @@ func TestMergeTwoRoomFallbackEvictsRetiredMXIDAndForwardsQueuedMessages(t *testi
 	// Buffer a message on retired while its loop is deterministically paused so it is guaranteed
 	// to be buffered at merge time even under GOMAXPROCS=1.
 	unpauseRetired := pausePortalLoop(t, retired)
-	queuedMsg := &imessage.Message{
-		GUID:     "queued-during-merge-1",
-		ChatGUID: retired.GUID,
-		Sender:   imessage.Identifier{LocalID: "+15556000001", Service: "iMessage"},
-		Service:  "iMessage",
-		Text:     "arrived during merge",
-		Time:     time.Now(),
-	}
+	queuedMsg := imessage.MessageEvent{Message: &imessage.Text{
+		MessageHeader: imessage.MessageHeader{
+			GUID:     "queued-during-merge-1",
+			ChatGUID: retired.GUID,
+			Sender:   imessage.Identifier{LocalID: "+15556000001", Service: "iMessage"},
+			Service:  "iMessage",
+			Time:     time.Now(),
+		},
+		MessageContent: imessage.MessageContent{Body: "arrived during merge"},
+	}}
 	if ok, _ := retired.enqueue(queuedMsg, time.Second); !ok {
 		t.Fatal("failed to queue message on retired portal")
 	}
@@ -1783,14 +1744,16 @@ func TestReIDIntoNukedOldPortalForwardsQueuedMessages(t *testing.T) {
 	defer newPortal.stopLoop()
 
 	unpauseOld := pausePortalLoop(t, oldPortal)
-	if ok, _ := oldPortal.enqueue(&imessage.Message{
-		GUID:     "reid-queued-1",
-		ChatGUID: oldPortal.GUID,
-		Sender:   imessage.Identifier{LocalID: "+15558000001", Service: "iMessage"},
-		Service:  "iMessage",
-		Text:     "queued before reid nuke",
-		Time:     time.Now(),
-	}, time.Second); !ok {
+	if ok, _ := oldPortal.enqueue(imessage.MessageEvent{Message: &imessage.Text{
+		MessageHeader: imessage.MessageHeader{
+			GUID:     "reid-queued-1",
+			ChatGUID: oldPortal.GUID,
+			Sender:   imessage.Identifier{LocalID: "+15558000001", Service: "iMessage"},
+			Service:  "iMessage",
+			Time:     time.Now(),
+		},
+		MessageContent: imessage.MessageContent{Body: "queued before reid nuke"},
+	}}, time.Second); !ok {
 		t.Fatal("failed to queue message on oldPortal")
 	}
 
@@ -1850,12 +1813,11 @@ func TestConvertiMessageFailedAttachmentDoesNotSwallowCaption(t *testing.T) {
 	}
 
 	// 1) Failed attachment + caption with CaptionInMessage=true must NOT merge caption into m.notice.
-	failedMsg := &imessage.Message{
-		GUID:     "failed-att-with-caption",
-		ChatGUID: portal.GUID,
-		Text:     "Here is the important caption",
-		Attachments: []*imessage.Attachment{
-			{GUID: "att-err-1", FileName: "photo.jpg", DownloadError: "BlueBubbles 404 not found"},
+	failedMsg := &imessage.Text{
+		MessageHeader: imessage.MessageHeader{GUID: "failed-att-with-caption", ChatGUID: portal.GUID},
+		MessageContent: imessage.MessageContent{
+			Body:        "Here is the important caption",
+			Attachments: []imessage.Attachment{&imessage.FailedDownload{FileName: "photo.jpg", Err: "BlueBubbles 404 not found"}},
 		},
 	}
 	parts := portal.convertiMessage(failedMsg, intent)
@@ -1876,13 +1838,12 @@ func TestConvertiMessageFailedAttachmentDoesNotSwallowCaption(t *testing.T) {
 	}
 
 	// 2) Failed attachment + subject + text preserves formatted text as separate m.text.
-	failedWithSubject := &imessage.Message{
-		GUID:     "failed-att-with-subject",
-		ChatGUID: portal.GUID,
-		Subject:  "Update",
-		Text:     "See details",
-		Attachments: []*imessage.Attachment{
-			{GUID: "att-err-2", FileName: "doc.pdf", DownloadError: "timeout"},
+	failedWithSubject := &imessage.Text{
+		MessageHeader: imessage.MessageHeader{GUID: "failed-att-with-subject", ChatGUID: portal.GUID},
+		MessageContent: imessage.MessageContent{
+			Subject:     "Update",
+			Body:        "See details",
+			Attachments: []imessage.Attachment{&imessage.FailedDownload{FileName: "doc.pdf", Err: "timeout"}},
 		},
 	}
 	parts = portal.convertiMessage(failedWithSubject, intent)
@@ -1897,11 +1858,10 @@ func TestConvertiMessageFailedAttachmentDoesNotSwallowCaption(t *testing.T) {
 	}
 
 	// 3) Failed attachment without text still yields only the single m.notice.
-	failedNoText := &imessage.Message{
-		GUID:     "failed-att-no-text",
-		ChatGUID: portal.GUID,
-		Attachments: []*imessage.Attachment{
-			{GUID: "att-err-3", FileName: "photo.jpg", DownloadError: "missing"},
+	failedNoText := &imessage.Text{
+		MessageHeader: imessage.MessageHeader{GUID: "failed-att-no-text", ChatGUID: portal.GUID},
+		MessageContent: imessage.MessageContent{
+			Attachments: []imessage.Attachment{&imessage.FailedDownload{FileName: "photo.jpg", Err: "missing"}},
 		},
 	}
 	parts = portal.convertiMessage(failedNoText, intent)
@@ -1921,12 +1881,11 @@ func TestConvertiMessageFailedAttachmentDoesNotSwallowCaption(t *testing.T) {
 	if err := os.WriteFile(tmpFile, pngBytes, 0600); err != nil {
 		t.Fatal(err)
 	}
-	okMsg := &imessage.Message{
-		GUID:     "ok-att-with-caption",
-		ChatGUID: portal.GUID,
-		Text:     "Combined caption",
-		Attachments: []*imessage.Attachment{
-			{GUID: "att-ok-1", FileName: "photo.png", PathOnDisk: tmpFile, MimeType: "image/png"},
+	okMsg := &imessage.Text{
+		MessageHeader: imessage.MessageHeader{GUID: "ok-att-with-caption", ChatGUID: portal.GUID},
+		MessageContent: imessage.MessageContent{
+			Body:        "Combined caption",
+			Attachments: []imessage.Attachment{&imessage.LocalFile{FileName: "photo.png", Path: tmpFile, MimeType: "image/png"}},
 		},
 	}
 	parts = portal.convertiMessage(okMsg, intent)
@@ -2086,7 +2045,7 @@ func TestHandleMatrixMediaDirectExtensionInference(t *testing.T) {
 				Content: event.Content{Raw: map[string]any{}},
 			}
 			mxc := id.ContentURI{Homeserver: "example.com", FileID: tc.fileID}
-			if _, err := portal.handleMatrixMediaDirect(mxc, nil, tc.inFilename, "", evt, "", 0, nil); err != nil {
+			if _, err := portal.handleMatrixMediaDirect(mxc, nil, tc.inFilename, "", evt, "", 0); err != nil {
 				t.Fatalf("handleMatrixMediaDirect failed: %v", err)
 			}
 			if !fakeIM.sendFileCalled {
@@ -2316,7 +2275,7 @@ type timeoutThenSucceedIMAPI struct {
 	sendCount int
 }
 
-func (f *timeoutThenSucceedIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (f *timeoutThenSucceedIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int) (*imessage.SendResponse, error) {
 	f.sendCount++
 	if f.sendCount == 1 {
 		return nil, imessage.ErrSendTimeout
@@ -2461,13 +2420,9 @@ func TestTimeoutDedupDoesNotEnableBodyMatchingForSubsequentSends(t *testing.T) {
 	// 1. First send times out -> allocates timeout dedup entry.
 	portal.HandleMatrixMessage(makeMatrixEvt("$evt-timeout", "late message"))
 	// Late echo of the timed-out send arrives within expiry window -> must be matched as echo, not re-bridged.
-	portal.HandleiMessage(&imessage.Message{
-		GUID:     "bb-late-echo",
-		ChatGUID: portal.GUID,
-		IsFromMe: true,
-		ItemType: imessage.ItemTypeMessage,
-		Text:     "late message",
-		Time:     time.Now(),
+	portal.HandleiMessage(&imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "bb-late-echo", ChatGUID: portal.GUID, IsFromMe: true, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "late message"},
 	})
 	if dbLate := db.Message.GetByGUID(portal.GUID, "bb-late-echo", 0); dbLate == nil || dbLate.MXID != "$evt-timeout" {
 		t.Fatalf("expected late echo of timed-out send to map to $evt-timeout, got %+v", dbLate)
@@ -2486,13 +2441,9 @@ func TestTimeoutDedupDoesNotEnableBodyMatchingForSubsequentSends(t *testing.T) {
 	}
 
 	// 3. Echo of Matrix's "OK" arrives with the matching GUID -> ignored by GUID.
-	portal.HandleiMessage(&imessage.Message{
-		GUID:     "bb-sent-2",
-		ChatGUID: portal.GUID,
-		IsFromMe: true,
-		ItemType: imessage.ItemTypeMessage,
-		Text:     "OK",
-		Time:     time.Now(),
+	portal.HandleiMessage(&imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "bb-sent-2", ChatGUID: portal.GUID, IsFromMe: true, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "OK"},
 	})
 	mu.Lock()
 	afterEchoCount := len(sentBodies)
@@ -2502,13 +2453,9 @@ func TestTimeoutDedupDoesNotEnableBodyMatchingForSubsequentSends(t *testing.T) {
 	}
 
 	// 4. Independent "OK" sent from Messages with a different GUID -> MUST be bridged to Matrix.
-	portal.HandleiMessage(&imessage.Message{
-		GUID:     "bb-messages-ok-new",
-		ChatGUID: portal.GUID,
-		IsFromMe: true,
-		ItemType: imessage.ItemTypeMessage,
-		Text:     "OK",
-		Time:     time.Now(),
+	portal.HandleiMessage(&imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "bb-messages-ok-new", ChatGUID: portal.GUID, IsFromMe: true, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "OK"},
 	})
 	mu.Lock()
 	gotBodies := append([]string(nil), sentBodies...)
@@ -2600,26 +2547,15 @@ func TestForwardBackfillReactionOnlyBatch(t *testing.T) {
 	targetTime := time.Now().Add(-2 * time.Minute)
 
 	fakeIM := &fakeTestIMAPI{
-		backfillMessages: []*imessage.Message{
-			{
-				GUID:     "target-msg-1",
-				ChatGUID: "iMessage;-;+15558881111",
-				Sender:   sender,
-				ItemType: imessage.ItemTypeMessage,
-				Text:     "already bridged target",
-				Time:     targetTime,
+		backfillMessages: []imessage.Message{
+			&imessage.Text{
+				MessageHeader:  imessage.MessageHeader{GUID: "target-msg-1", ChatGUID: "iMessage;-;+15558881111", Sender: sender, Time: targetTime},
+				MessageContent: imessage.MessageContent{Body: "already bridged target"},
 			},
-			{
-				GUID:     "tapback-unseen-1",
-				ChatGUID: "iMessage;-;+15558881111",
-				Sender:   sender,
-				ItemType: imessage.ItemTypeMessage,
-				Time:     targetTime.Add(30 * time.Second),
-				Tapback: &imessage.Tapback{
-					TargetGUID: "target-msg-1",
-					TargetPart: 0,
-					Type:       imessage.TapbackLove,
-				},
+			&imessage.Tapback{
+				MessageHeader: imessage.MessageHeader{GUID: "tapback-unseen-1", ChatGUID: "iMessage;-;+15558881111", Sender: sender, Time: targetTime.Add(30 * time.Second)},
+				Target:        imessage.PartRef{GUID: "target-msg-1"},
+				Type:          imessage.TapbackLove,
 			},
 		},
 	}
@@ -2847,18 +2783,11 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 	storedTarget.Insert(nil)
 
 	// 1. Backfill initial ❤️ reaction.
-	fakeIM.backfillMessages = []*imessage.Message{
-		{
-			GUID:     "tapback-love-1",
-			ChatGUID: portal.GUID,
-			Sender:   sender,
-			ItemType: imessage.ItemTypeMessage,
-			Time:     targetTime.Add(10 * time.Second),
-			Tapback: &imessage.Tapback{
-				TargetGUID: "target-replace-1",
-				TargetPart: 0,
-				Type:       imessage.TapbackLove,
-			},
+	fakeIM.backfillMessages = []imessage.Message{
+		&imessage.Tapback{
+			MessageHeader: imessage.MessageHeader{GUID: "tapback-love-1", ChatGUID: portal.GUID, Sender: sender, Time: targetTime.Add(10 * time.Second)},
+			Target:        imessage.PartRef{GUID: "target-replace-1"},
+			Type:          imessage.TapbackLove,
 		},
 	}
 	portal.forwardBackfill()
@@ -2872,18 +2801,11 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 	mu.Unlock()
 
 	// 2. Backfill replacement 👍 reaction from the same sender on the same message.
-	fakeIM.backfillMessages = []*imessage.Message{
-		{
-			GUID:     "tapback-like-1",
-			ChatGUID: portal.GUID,
-			Sender:   sender,
-			ItemType: imessage.ItemTypeMessage,
-			Time:     targetTime.Add(20 * time.Second),
-			Tapback: &imessage.Tapback{
-				TargetGUID: "target-replace-1",
-				TargetPart: 0,
-				Type:       imessage.TapbackLike,
-			},
+	fakeIM.backfillMessages = []imessage.Message{
+		&imessage.Tapback{
+			MessageHeader: imessage.MessageHeader{GUID: "tapback-like-1", ChatGUID: portal.GUID, Sender: sender, Time: targetTime.Add(20 * time.Second)},
+			Target:        imessage.PartRef{GUID: "target-replace-1"},
+			Type:          imessage.TapbackLike,
 		},
 	}
 	portal.forwardBackfill()
@@ -2924,30 +2846,16 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 	storedTarget2.Timestamp = targetTime.Add(30 * time.Second).UnixMilli()
 	storedTarget2.Insert(nil)
 
-	fakeIM.backfillMessages = []*imessage.Message{
-		{
-			GUID:     "tapback-samebatch-love",
-			ChatGUID: portal.GUID,
-			Sender:   sender,
-			ItemType: imessage.ItemTypeMessage,
-			Time:     targetTime.Add(40 * time.Second),
-			Tapback: &imessage.Tapback{
-				TargetGUID: "target-replace-2",
-				TargetPart: 0,
-				Type:       imessage.TapbackLove,
-			},
+	fakeIM.backfillMessages = []imessage.Message{
+		&imessage.Tapback{
+			MessageHeader: imessage.MessageHeader{GUID: "tapback-samebatch-love", ChatGUID: portal.GUID, Sender: sender, Time: targetTime.Add(40 * time.Second)},
+			Target:        imessage.PartRef{GUID: "target-replace-2"},
+			Type:          imessage.TapbackLove,
 		},
-		{
-			GUID:     "tapback-samebatch-like",
-			ChatGUID: portal.GUID,
-			Sender:   sender,
-			ItemType: imessage.ItemTypeMessage,
-			Time:     targetTime.Add(50 * time.Second),
-			Tapback: &imessage.Tapback{
-				TargetGUID: "target-replace-2",
-				TargetPart: 0,
-				Type:       imessage.TapbackLike,
-			},
+		&imessage.Tapback{
+			MessageHeader: imessage.MessageHeader{GUID: "tapback-samebatch-like", ChatGUID: portal.GUID, Sender: sender, Time: targetTime.Add(50 * time.Second)},
+			Target:        imessage.PartRef{GUID: "target-replace-2"},
+			Type:          imessage.TapbackLike,
 		},
 	}
 	portal.forwardBackfill()
@@ -2988,18 +2896,11 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 	storedTarget3.Timestamp = targetTime.Add(60 * time.Second).UnixMilli()
 	storedTarget3.Insert(nil)
 
-	fakeIM.backfillMessages = []*imessage.Message{
-		{
-			GUID:     "tapback-failredact-love",
-			ChatGUID: portal.GUID,
-			Sender:   sender,
-			ItemType: imessage.ItemTypeMessage,
-			Time:     targetTime.Add(70 * time.Second),
-			Tapback: &imessage.Tapback{
-				TargetGUID: "target-replace-3",
-				TargetPart: 0,
-				Type:       imessage.TapbackLove,
-			},
+	fakeIM.backfillMessages = []imessage.Message{
+		&imessage.Tapback{
+			MessageHeader: imessage.MessageHeader{GUID: "tapback-failredact-love", ChatGUID: portal.GUID, Sender: sender, Time: targetTime.Add(70 * time.Second)},
+			Target:        imessage.PartRef{GUID: "target-replace-3"},
+			Type:          imessage.TapbackLove,
 		},
 	}
 	portal.forwardBackfill()
@@ -3014,18 +2915,11 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 	mu.Unlock()
 
 	// Replacement 👍 succeeds, but redacting ❤️ fails with HTTP 403.
-	fakeIM.backfillMessages = []*imessage.Message{
-		{
-			GUID:     "tapback-failredact-like",
-			ChatGUID: portal.GUID,
-			Sender:   sender,
-			ItemType: imessage.ItemTypeMessage,
-			Time:     targetTime.Add(80 * time.Second),
-			Tapback: &imessage.Tapback{
-				TargetGUID: "target-replace-3",
-				TargetPart: 0,
-				Type:       imessage.TapbackLike,
-			},
+	fakeIM.backfillMessages = []imessage.Message{
+		&imessage.Tapback{
+			MessageHeader: imessage.MessageHeader{GUID: "tapback-failredact-like", ChatGUID: portal.GUID, Sender: sender, Time: targetTime.Add(80 * time.Second)},
+			Target:        imessage.PartRef{GUID: "target-replace-3"},
+			Type:          imessage.TapbackLike,
 		},
 	}
 	portal.forwardBackfill()
@@ -3247,16 +3141,10 @@ func TestPendingTapbackRedactionLiveCleanupNotFoundAndAttemptCap(t *testing.T) {
 	redactAttempts = nil
 	mu.Unlock()
 
-	portal.HandleiMessageTapback(&imessage.Message{
-		GUID:     "tb-live-2",
-		ChatGUID: portal.GUID,
-		Sender:   sender,
-		Time:     time.Now(),
-		Tapback: &imessage.Tapback{
-			TargetGUID: "t-live-replace",
-			TargetPart: 0,
-			Type:       imessage.TapbackLaugh,
-		},
+	portal.HandleiMessageTapback(&imessage.Tapback{
+		MessageHeader: imessage.MessageHeader{GUID: "tb-live-2", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+		Target:        imessage.PartRef{GUID: "t-live-replace"},
+		Type:          imessage.TapbackLaugh,
 	})
 	mu.Lock()
 	replaceRedacts := append([]string(nil), redactAttempts...)
@@ -3278,17 +3166,11 @@ func TestPendingTapbackRedactionLiveCleanupNotFoundAndAttemptCap(t *testing.T) {
 	redactAttempts = nil
 	mu.Unlock()
 
-	portal.HandleiMessageTapback(&imessage.Message{
-		GUID:     "tb-rem-2",
-		ChatGUID: portal.GUID,
-		Sender:   sender,
-		Time:     time.Now(),
-		Tapback: &imessage.Tapback{
-			TargetGUID: "t-live-remove",
-			TargetPart: 0,
-			Type:       imessage.TapbackLike,
-			Remove:     true,
-		},
+	portal.HandleiMessageTapback(&imessage.Tapback{
+		MessageHeader: imessage.MessageHeader{GUID: "tb-rem-2", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+		Target:        imessage.PartRef{GUID: "t-live-remove"},
+		Type:          imessage.TapbackLike,
+		Remove:        true,
 	})
 	mu.Lock()
 	removeRedacts := append([]string(nil), redactAttempts...)
@@ -3306,17 +3188,11 @@ func TestPendingTapbackRedactionLiveCleanupNotFoundAndAttemptCap(t *testing.T) {
 	}
 
 	// Subsequent remove/event once redactions succeed clears both pending redactions and removes the KV entry.
-	portal.HandleiMessageTapback(&imessage.Message{
-		GUID:     "tb-rem-3",
-		ChatGUID: portal.GUID,
-		Sender:   sender,
-		Time:     time.Now(),
-		Tapback: &imessage.Tapback{
-			TargetGUID: "t-live-remove",
-			TargetPart: 0,
-			Type:       imessage.TapbackLike,
-			Remove:     true,
-		},
+	portal.HandleiMessageTapback(&imessage.Tapback{
+		MessageHeader: imessage.MessageHeader{GUID: "tb-rem-3", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+		Target:        imessage.PartRef{GUID: "t-live-remove"},
+		Type:          imessage.TapbackLike,
+		Remove:        true,
 	})
 	mu.Lock()
 	retryRemoveRedacts := append([]string(nil), redactAttempts...)
@@ -3339,7 +3215,7 @@ type recordingOutboundIMAPI struct {
 	notify chan struct{}
 }
 
-func (r *recordingOutboundIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (r *recordingOutboundIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int) (*imessage.SendResponse, error) {
 	r.mu.Lock()
 	r.sends = append(r.sends, struct {
 		chatID string
@@ -3644,7 +3520,7 @@ func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
 
 	roomID := id.RoomID("!revoke-multipart:example.com")
 	sender := imessage.ParseIdentifier("iMessage;-;+15557000002")
-	recIM := &recordingBridgeResultIMAPI{}
+	recIM := &fakeTestIMAPI{}
 	zlog := zerolog.Nop()
 	br := &IMBridge{
 		DB:            db,
@@ -3704,29 +3580,14 @@ func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
 	captionPart.Timestamp = ts
 	captionPart.Insert(nil)
 
-	retractMsg := &imessage.Message{
-		GUID:        "msg-photo-caption",
-		ChatGUID:    portal.GUID,
-		Sender:      sender,
-		ItemType:    imessage.ItemTypeMessage,
-		IsRetracted: true,
-		Time:        time.Now(),
+	retractMsg := &imessage.Unsend{
+		MessageHeader: imessage.MessageHeader{GUID: "msg-photo-caption", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
 	}
 
 	// 1. First unsend attempt: photo redaction succeeds, caption redaction returns HTTP 500.
-	//    Must report failure, delete only part 0, and leave part 1 retryable in DB.
+	//    Must delete only part 0 and leave part 1 retryable in DB.
 	portal.HandleiMessage(retractMsg)
 
-	recIM.mu.Lock()
-	firstResults := append([]struct {
-		chatID    string
-		messageID string
-		success   bool
-	}(nil), recIM.results...)
-	recIM.mu.Unlock()
-	if len(firstResults) != 1 || firstResults[0].success {
-		t.Fatalf("expected failed bridge result on partial redaction failure, got %+v", firstResults)
-	}
 	if db.Message.GetByGUID(portal.GUID, "msg-photo-caption", 0) != nil {
 		t.Fatal("expected redacted photo part 0 to be deleted from DB")
 	}
@@ -3734,19 +3595,9 @@ func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
 		t.Fatal("expected failed caption part 1 to remain in DB for retry")
 	}
 
-	// 2. Retry unsend: caption redaction now succeeds, bridge reports success, both parts are gone.
+	// 2. Retry unsend: caption redaction now succeeds and both parts are gone.
 	portal.HandleiMessage(retractMsg)
 
-	recIM.mu.Lock()
-	secondResults := append([]struct {
-		chatID    string
-		messageID string
-		success   bool
-	}(nil), recIM.results...)
-	recIM.mu.Unlock()
-	if len(secondResults) != 2 || !secondResults[1].success {
-		t.Fatalf("expected second revoke retry to succeed after both parts redacted, got %+v", secondResults)
-	}
 	remaining, remErr := db.Message.GetAllByGUID(portal.GUID, "msg-photo-caption")
 	if remErr != nil {
 		t.Fatalf("GetAllByGUID failed: %v", remErr)
@@ -3762,19 +3613,9 @@ func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
 	}
 
 	// 3. Replaying the explicit retraction through HandleiMessage after all mappings are gone
-	//    must still acknowledge success and issue no additional Matrix redactions.
+	//    must issue no additional Matrix redactions.
 	portal.HandleiMessage(retractMsg)
 
-	recIM.mu.Lock()
-	thirdResults := append([]struct {
-		chatID    string
-		messageID string
-		success   bool
-	}(nil), recIM.results...)
-	recIM.mu.Unlock()
-	if len(thirdResults) != 3 || !thirdResults[2].success {
-		t.Fatalf("expected replayed HandleiMessage retraction with 0 stored parts to report success, got %+v", thirdResults)
-	}
 	mu.Lock()
 	afterThirdRedacts := len(redacted)
 	mu.Unlock()
@@ -3782,23 +3623,13 @@ func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
 		t.Fatalf("expected no additional redactions on replayed completed unsend, got %d", afterThirdRedacts)
 	}
 
-	// 4. Unreadable DB (closed database) must report failure through HandleiMessage so the unsend remains retryable.
+	// 4. Unreadable DB (closed database) must not redact anything.
 	_ = rawDB.Close()
 	if _, err := db.Message.GetAllByGUID(portal.GUID, "msg-photo-caption"); err == nil {
 		t.Fatal("expected GetAllByGUID to return an error when database is closed")
 	}
 	portal.HandleiMessage(retractMsg)
 
-	recIM.mu.Lock()
-	fourthResults := append([]struct {
-		chatID    string
-		messageID string
-		success   bool
-	}(nil), recIM.results...)
-	recIM.mu.Unlock()
-	if len(fourthResults) != 4 || fourthResults[3].success {
-		t.Fatalf("expected HandleiMessage retraction on closed DB to report failure, got %+v", fourthResults)
-	}
 	mu.Lock()
 	afterClosedRedacts := len(redacted)
 	mu.Unlock()
@@ -3939,24 +3770,17 @@ func TestForwardBackfillAddThenRemoveSameBatchAndPendingRedactionSweep(t *testin
 	storedTarget.Timestamp = targetTime.UnixMilli()
 	storedTarget.Insert(nil)
 
-	tapbackMsg := func(guid string, offset time.Duration, typ imessage.TapbackType, remove bool) *imessage.Message {
-		return &imessage.Message{
-			GUID:     guid,
-			ChatGUID: portal.GUID,
-			Sender:   sender,
-			ItemType: imessage.ItemTypeMessage,
-			Time:     targetTime.Add(offset),
-			Tapback: &imessage.Tapback{
-				TargetGUID: "target-add-remove-1",
-				TargetPart: 0,
-				Type:       typ,
-				Remove:     remove,
-			},
+	tapbackMsg := func(guid string, offset time.Duration, typ imessage.TapbackType, remove bool) *imessage.Tapback {
+		return &imessage.Tapback{
+			MessageHeader: imessage.MessageHeader{GUID: guid, ChatGUID: portal.GUID, Sender: sender, Time: targetTime.Add(offset)},
+			Target:        imessage.PartRef{GUID: "target-add-remove-1"},
+			Type:          typ,
+			Remove:        remove,
 		}
 	}
 
 	// 1. [add ❤️, remove ❤️] in one forward-backfill batch must not resurrect ❤️.
-	fakeIM.backfillMessages = []*imessage.Message{
+	fakeIM.backfillMessages = []imessage.Message{
 		tapbackMsg("tapback-add-love", 10*time.Second, imessage.TapbackLove, false),
 		tapbackMsg("tapback-remove-love", 20*time.Second, imessage.TapbackLove, true),
 	}
@@ -3973,7 +3797,7 @@ func TestForwardBackfillAddThenRemoveSameBatchAndPendingRedactionSweep(t *testin
 	}
 
 	// 2. A reaction stored before the batch is redacted when the batch ends in a removal.
-	fakeIM.backfillMessages = []*imessage.Message{
+	fakeIM.backfillMessages = []imessage.Message{
 		tapbackMsg("tapback-add-like", 30*time.Second, imessage.TapbackLike, false),
 	}
 	portal.forwardBackfill()
@@ -3981,7 +3805,7 @@ func TestForwardBackfillAddThenRemoveSameBatchAndPendingRedactionSweep(t *testin
 	if stored == nil {
 		t.Fatal("expected 👍 tapback to be stored")
 	}
-	fakeIM.backfillMessages = []*imessage.Message{
+	fakeIM.backfillMessages = []imessage.Message{
 		tapbackMsg("tapback-add-laugh", 40*time.Second, imessage.TapbackLaugh, false),
 		tapbackMsg("tapback-remove-laugh", 50*time.Second, imessage.TapbackLaugh, true),
 	}
@@ -4082,7 +3906,26 @@ type redirectTestRecorder struct {
 		eventID string
 		sender  string
 	}
-	nextEvtID int
+	// edits holds the body of each m.replace event, in order.
+	edits []string
+	// failSends and failRedactions make the homeserver reject those
+	// requests; failBody rejects only messages with that body.
+	failSends      bool
+	failRedactions bool
+	failBody       string
+	nextEvtID      int
+}
+
+func (r *redirectTestRecorder) counts() (messages, edits, redactions int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.messages), len(r.edits), len(r.redactions)
+}
+
+func (r *redirectTestRecorder) setFailures(sends, redactions bool) {
+	r.mu.Lock()
+	r.failSends, r.failRedactions = sends, redactions
+	r.mu.Unlock()
 }
 
 func (r *redirectTestRecorder) statusesFor(eventID string) []string {
@@ -4100,7 +3943,6 @@ func (r *redirectTestRecorder) statusesFor(eventID string) []string {
 type redirectTestIMAPI struct {
 	recordingOutboundIMAPI
 	groupNames chan [2]string
-	results    chan bool
 }
 
 func (f *redirectTestIMAPI) Capabilities() imessage.Capabilities {
@@ -4118,13 +3960,6 @@ func (f *redirectTestIMAPI) SetGroupAvatar(chatID, filename string, data []byte)
 }
 func (f *redirectTestIMAPI) RemoveGroupAvatar(chatID string) error { return nil }
 func (f *redirectTestIMAPI) LeaveGroup(chatID string) error        { return nil }
-
-func (f *redirectTestIMAPI) MessageBridged(_ *imessage.Message, success bool) {
-	select {
-	case f.results <- success:
-	default:
-	}
-}
 
 func newRedirectTestBridge(t *testing.T, dbName string, rooms ...id.RoomID) (*IMBridge, *redirectTestIMAPI, *redirectTestRecorder, func(id.UserID) *appservice.IntentAPI) {
 	t.Helper()
@@ -4154,6 +3989,27 @@ func newRedirectTestBridge(t *testing.T, dbName string, rooms ...id.RoomID) (*IM
 		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/rooms/") {
 			room := roomFromPath(r.URL.Path)
 			rec.mu.Lock()
+			isSend := strings.Contains(r.URL.Path, "/send/m.room.message/")
+			isRedact := strings.Contains(r.URL.Path, "/redact/")
+			var body struct {
+				Body      string `json:"body"`
+				RelatesTo struct {
+					Type string `json:"rel_type"`
+				} `json:"m.relates_to"`
+				NewContent struct {
+					Body string `json:"body"`
+				} `json:"m.new_content"`
+			}
+			if isSend {
+				_ = json.NewDecoder(r.Body).Decode(&body)
+			}
+			failSend := isSend && (rec.failSends || (rec.failBody != "" && body.Body == rec.failBody))
+			if failSend || (isRedact && rec.failRedactions) {
+				rec.mu.Unlock()
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"rejected"}`))
+				return
+			}
 			rec.nextEvtID++
 			evtID := fmt.Sprintf("$srv-%d", rec.nextEvtID)
 			switch {
@@ -4166,12 +4022,16 @@ func newRedirectTestBridge(t *testing.T, dbName string, rooms ...id.RoomID) (*IM
 					roomID  string
 					eventID string
 				}{room, relID})
-			case strings.Contains(r.URL.Path, "/send/m.room.message/"):
-				rec.messages = append(rec.messages, struct {
-					roomID string
-					sender string
-				}{room, sender})
-			case strings.Contains(r.URL.Path, "/redact/"):
+			case isSend:
+				if body.RelatesTo.Type == string(event.RelReplace) {
+					rec.edits = append(rec.edits, body.NewContent.Body)
+				} else {
+					rec.messages = append(rec.messages, struct {
+						roomID string
+						sender string
+					}{room, sender})
+				}
+			case isRedact:
 				target, err := url.PathUnescape(strings.SplitN(strings.SplitN(r.URL.Path, "/redact/", 2)[1], "/", 2)[0])
 				if err != nil {
 					t.Errorf("unescape redaction target in %s: %v", r.URL.Path, err)
@@ -4217,7 +4077,6 @@ func newRedirectTestBridge(t *testing.T, dbName string, rooms ...id.RoomID) (*IM
 	im := &redirectTestIMAPI{
 		recordingOutboundIMAPI: recordingOutboundIMAPI{notify: make(chan struct{}, 4)},
 		groupNames:             make(chan [2]string, 4),
-		results:                make(chan bool, 4),
 	}
 	zlog := zerolog.Nop()
 	br := &IMBridge{
@@ -4380,14 +4239,9 @@ func TestRedirectedOutboundMatrixMessageCrossRoom(t *testing.T) {
 	rec.mu.Lock()
 	rec.messages = nil
 	rec.mu.Unlock()
-	survivor.HandleiMessage(&imessage.Message{
-		GUID:     "sent-1",
-		ChatGUID: survivor.GUID,
-		IsFromMe: true,
-		ItemType: imessage.ItemTypeMessage,
-		Text:     "hello across rooms",
-		Service:  "iMessage",
-		Time:     time.Now(),
+	survivor.HandleiMessage(&imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "sent-1", ChatGUID: survivor.GUID, IsFromMe: true, Service: "iMessage", Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "hello across rooms"},
 	})
 	rec.mu.Lock()
 	echoMessages := append([]struct {
@@ -4447,7 +4301,7 @@ func TestHandleMatrixMetaRedirectsFromStoppedPortal(t *testing.T) {
 
 func TestHandleMessageRevokeOwnMessageWithoutDoublePuppet(t *testing.T) {
 	roomID := id.RoomID("!revoke-no-dp:example.com")
-	br, im, rec, makeIntent := newRedirectTestBridge(t, "revoke_without_double_puppet_test", roomID)
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "revoke_without_double_puppet_test", roomID)
 	puppetMXID := id.UserID("@imessage_15557100003:example.com")
 	br.puppets["+15557100003"] = &Puppet{
 		Puppet: &database.Puppet{ID: "+15557100003", Displayname: "Peer"},
@@ -4472,23 +4326,10 @@ func TestHandleMessageRevokeOwnMessageWithoutDoublePuppet(t *testing.T) {
 	sent.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
 	sent.Insert(nil)
 
-	portal.HandleiMessage(&imessage.Message{
-		GUID:        "msg-from-matrix",
-		ChatGUID:    portal.GUID,
-		IsFromMe:    true,
-		IsRetracted: true,
-		ItemType:    imessage.ItemTypeMessage,
-		Time:        time.Now(),
+	portal.HandleiMessage(&imessage.Unsend{
+		MessageHeader: imessage.MessageHeader{GUID: "msg-from-matrix", ChatGUID: portal.GUID, IsFromMe: true, Time: time.Now()},
 	})
 
-	select {
-	case success := <-im.results:
-		if !success {
-			t.Fatal("expected successful bridge result for retraction without double puppeting")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected bridge result for retraction")
-	}
 	rec.mu.Lock()
 	redactions := append([]struct {
 		roomID  string
@@ -4510,10 +4351,10 @@ func TestHandleMessageRevokeOwnMessageWithoutDoublePuppet(t *testing.T) {
 // Some macOS versions unsend by editing to empty content (date_retracted stays 0).
 // When the bridge has no mapping for the message — a Matrix-initiated unsend
 // already deleted it, or it was never bridged — the empty edit must be
-// acknowledged as a completed unsend, not reported as a failed new message.
+// handled as a completed unsend, not bridged as a new message.
 func TestHandleiMessageEmptyEditWithoutMappingCompletesAsUnsend(t *testing.T) {
 	roomID := id.RoomID("!empty-edit-unknown:example.com")
-	br, im, rec, makeIntent := newRedirectTestBridge(t, "empty_edit_unknown_test", roomID)
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "empty_edit_unknown_test", roomID)
 	addTestPuppet(br, makeIntent, "+15557100004")
 	portal := br.GetPortalByGUID("iMessage;-;+15557100004")
 	portal.MXID = roomID
@@ -4537,23 +4378,9 @@ func TestHandleiMessageEmptyEditWithoutMappingCompletesAsUnsend(t *testing.T) {
 		{guid: "msg-remote-unknown", isFromMe: false, sender: imessage.Identifier{LocalID: "+15557100004", Service: "iMessage"}},
 	}
 	for _, tc := range cases {
-		portal.HandleiMessage(&imessage.Message{
-			GUID:     tc.guid,
-			ChatGUID: portal.GUID,
-			Sender:   tc.sender,
-			IsFromMe: tc.isFromMe,
-			IsEdited: true,
-			ItemType: imessage.ItemTypeMessage,
-			Time:     time.Now(),
+		portal.HandleiMessage(&imessage.Unsend{
+			MessageHeader: imessage.MessageHeader{GUID: tc.guid, ChatGUID: portal.GUID, Sender: tc.sender, IsFromMe: tc.isFromMe, Time: time.Now()},
 		})
-		select {
-		case success := <-im.results:
-			if !success {
-				t.Fatalf("%s: expected empty edit without mapping to be acknowledged as success", tc.guid)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("%s: expected bridge result", tc.guid)
-		}
 	}
 
 	rec.mu.Lock()
@@ -4569,7 +4396,7 @@ func TestHandleiMessageEmptyEditWithoutMappingCompletesAsUnsend(t *testing.T) {
 
 func TestHandleiMessageEmptyEditOfBridgedMessageRevokes(t *testing.T) {
 	roomID := id.RoomID("!empty-edit-known:example.com")
-	br, im, rec, makeIntent := newRedirectTestBridge(t, "empty_edit_known_test", roomID)
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "empty_edit_known_test", roomID)
 	addTestPuppet(br, makeIntent, "+15557100005")
 	portal := br.GetPortalByGUID("iMessage;-;+15557100005")
 	portal.MXID = roomID
@@ -4583,26 +4410,10 @@ func TestHandleiMessageEmptyEditOfBridgedMessageRevokes(t *testing.T) {
 	sent.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
 	sent.Insert(nil)
 
-	portal.HandleiMessage(&imessage.Message{
-		GUID:     "msg-bridged",
-		ChatGUID: portal.GUID,
-		IsFromMe: true,
-		IsEdited: true,
-		ItemType: imessage.ItemTypeMessage,
-		Time:     time.Now(),
+	portal.HandleiMessage(&imessage.Unsend{
+		MessageHeader: imessage.MessageHeader{GUID: "msg-bridged", ChatGUID: portal.GUID, IsFromMe: true, Time: time.Now()},
 	})
-	select {
-	case success := <-im.results:
-		if !success {
-			t.Fatal("expected successful revoke")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected bridge result")
-	}
-	rec.mu.Lock()
-	redactions := len(rec.redactions)
-	rec.mu.Unlock()
-	if redactions != 1 {
+	if _, _, redactions := rec.counts(); redactions != 1 {
 		t.Fatalf("expected the bridged event to be redacted once, got %d", redactions)
 	}
 	if br.DB.Message.GetByGUID(portal.GUID, "msg-bridged", 0) != nil {
@@ -4610,36 +4421,359 @@ func TestHandleiMessageEmptyEditOfBridgedMessageRevokes(t *testing.T) {
 	}
 }
 
-func TestHandleiMessageEmptyEditRevokeFailureReportsFalse(t *testing.T) {
-	roomID := id.RoomID("!empty-edit-fail:example.com")
-	br, im, _, makeIntent := newRedirectTestBridge(t, "empty_edit_fail_test", roomID)
+func TestHandleiMessageUnsendRedactionFailureIsRetried(t *testing.T) {
+	roomID := id.RoomID("!unsend-fail:example.com")
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "unsend_fail_test", roomID)
 	addTestPuppet(br, makeIntent, "+15557100006")
 	portal := br.GetPortalByGUID("iMessage;-;+15557100006")
 	portal.MXID = roomID
 	portal.Update(nil)
 	defer portal.stopLoop()
 
-	// Closing the DB forces GetLastByGUID to return nil and HandleMessageRevoke's
-	// GetAllByGUID to fail, verifying the empty-edit branch propagates failure.
-	if err := br.DB.RawDB.Close(); err != nil {
-		t.Fatalf("close db: %v", err)
+	sent := br.DB.Message.New()
+	sent.PortalGUID = portal.GUID
+	sent.GUID = "msg-unsend-fail"
+	sent.MXID = "$unsend-fail"
+	sent.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+	sent.Insert(nil)
+	portal.setLastBridgedEdit("msg-unsend-fail", 1700000000000)
+
+	unsend := &imessage.Unsend{
+		MessageHeader: imessage.MessageHeader{GUID: "msg-unsend-fail", ChatGUID: portal.GUID, IsFromMe: true, Time: time.Now()},
 	}
 
-	portal.HandleiMessage(&imessage.Message{
-		GUID:     "msg-db-error",
-		ChatGUID: portal.GUID,
-		IsFromMe: true,
-		IsEdited: true,
-		ItemType: imessage.ItemTypeMessage,
-		Time:     time.Now(),
-	})
-	select {
-	case success := <-im.results:
-		if success {
-			t.Fatal("expected failed revoke on empty edit to report bridge failure")
+	// A failed redaction keeps the mapping and the edit record so a replay retries.
+	rec.setFailures(false, true)
+	portal.HandleiMessage(unsend)
+	if br.DB.Message.GetByGUID(portal.GUID, "msg-unsend-fail", 0) == nil {
+		t.Fatal("expected the mapping to survive a failed redaction")
+	}
+	if portal.lastBridgedEdit("msg-unsend-fail") == 0 {
+		t.Fatal("expected the edit record to survive a failed redaction")
+	}
+
+	// The replay redacts and clears both.
+	rec.setFailures(false, false)
+	portal.HandleiMessage(unsend)
+	if _, _, redactions := rec.counts(); redactions != 1 {
+		t.Fatalf("expected one successful redaction, got %d", redactions)
+	}
+	if br.DB.Message.GetByGUID(portal.GUID, "msg-unsend-fail", 0) != nil {
+		t.Fatal("expected the mapping to be deleted after redaction")
+	}
+	if got := portal.lastBridgedEdit("msg-unsend-fail"); got != 0 {
+		t.Fatalf("expected the edit record to be deleted after redaction, got %d", got)
+	}
+
+	// Another replay finds nothing to redact.
+	portal.HandleiMessage(unsend)
+	if _, _, redactions := rec.counts(); redactions != 1 {
+		t.Fatalf("expected no further redactions on replay, got %d", redactions)
+	}
+}
+
+// Edits are bridged at most once per edit time, whether they arrive live, from
+// catch-up, or after a restart: the portal records each bridged edit time in
+// the kv_store and drops edits that aren't newer.
+func TestHandleiMessageEditIsIdempotent(t *testing.T) {
+	roomID := id.RoomID("!edit-idem:example.com")
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "edit_idempotent_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100007")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100007")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	orig := br.DB.Message.New()
+	orig.PortalGUID = portal.GUID
+	orig.GUID = "msg-edited"
+	orig.MXID = "$orig"
+	orig.SenderGUID = "iMessage;-;+15557100007"
+	orig.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+	orig.Insert(nil)
+
+	sender := imessage.Identifier{LocalID: "+15557100007", Service: "iMessage"}
+	edit := func(body string, editedAt int64) *imessage.Edit {
+		return &imessage.Edit{
+			MessageHeader:  imessage.MessageHeader{GUID: "msg-edited", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+			MessageContent: imessage.MessageContent{Body: body},
+			EditedAt:       editedAt,
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected bridge result")
+	}
+	expectEdits := func(want ...string) {
+		t.Helper()
+		rec.mu.Lock()
+		got := append([]string(nil), rec.edits...)
+		rec.mu.Unlock()
+		if !slices.Equal(got, want) {
+			t.Fatalf("expected edits %q, got %q", want, got)
+		}
+	}
+
+	// A failed send records nothing, so the same edit is retried.
+	rec.setFailures(true, false)
+	portal.HandleiMessage(edit("v1", 1000))
+	if got := portal.lastBridgedEdit("msg-edited"); got != 0 {
+		t.Fatalf("expected a failed edit not to be recorded, got %d", got)
+	}
+	rec.setFailures(false, false)
+	portal.HandleiMessage(edit("v1", 1000))
+	expectEdits("v1")
+	if got := portal.lastBridgedEdit("msg-edited"); got != 1000 {
+		t.Fatalf("expected edit time 1000 to be recorded, got %d", got)
+	}
+
+	// Replays of the same or an older edit are dropped, including after a
+	// restart, which reads the record back from the database.
+	portal.HandleiMessage(edit("v1", 1000))
+	portal.HandleiMessage(edit("v0", 900))
+	restarted := &Portal{Portal: portal.Portal, bridge: br, log: portal.log, zlog: portal.zlog}
+	restarted.HandleiMessage(edit("v1", 1000))
+	expectEdits("v1")
+
+	// A newer edit is bridged.
+	portal.HandleiMessage(edit("v2", 2000))
+	expectEdits("v1", "v2")
+
+	// An edit of a message with no mapping (never bridged, or already
+	// unsent) is dropped rather than bridged as a new message.
+	stale := edit("late", 3000)
+	stale.GUID = "msg-unknown"
+	portal.HandleiMessage(stale)
+	if msgs, edits, _ := rec.counts(); msgs != 0 || edits != 2 {
+		t.Fatalf("expected an edit of an unknown message to be dropped, got %d messages and %d edits", msgs, edits)
+	}
+}
+
+// A message that was already edited when first bridged records its edit time,
+// so the catch-up replay of that edit doesn't bridge it again.
+func TestHandleiMessageEditedTextRecordsEditTime(t *testing.T) {
+	roomID := id.RoomID("!edited-text:example.com")
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "edited_text_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100008")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100008")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	hdr := imessage.MessageHeader{
+		GUID:     "msg-born-edited",
+		ChatGUID: portal.GUID,
+		Sender:   imessage.Identifier{LocalID: "+15557100008", Service: "iMessage"},
+		Time:     time.Now(),
+	}
+	portal.HandleiMessage(&imessage.Text{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "final"}, EditedAt: 5000})
+	if got := portal.lastBridgedEdit("msg-born-edited"); got != 5000 {
+		t.Fatalf("expected edit time 5000 to be recorded, got %d", got)
+	}
+	portal.HandleiMessage(&imessage.Edit{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "final"}, EditedAt: 5000})
+	if msgs, edits, _ := rec.counts(); msgs != 1 || edits != 0 {
+		t.Fatalf("expected one message and no edits, got %d messages and %d edits", msgs, edits)
+	}
+}
+
+// Catch-up sends a message edited while disconnected as an edited snapshot.
+// If the live original reached Matrix first, the snapshot must be applied as
+// an edit rather than dropped as a duplicate.
+func TestHandleiMessageEditedSnapshotAfterOriginalIsAnEdit(t *testing.T) {
+	roomID := id.RoomID("!edited-snapshot:example.com")
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "edited_snapshot_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100009")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100009")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	hdr := imessage.MessageHeader{
+		GUID:     "msg-snapshot",
+		ChatGUID: portal.GUID,
+		Sender:   imessage.Identifier{LocalID: "+15557100009", Service: "iMessage"},
+		Time:     time.Now(),
+	}
+	portal.HandleiMessage(&imessage.Text{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "original"}})
+	snapshot := &imessage.Text{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "edited"}, EditedAt: 6000}
+	portal.HandleiMessage(snapshot)
+	portal.HandleiMessage(snapshot)
+
+	rec.mu.Lock()
+	msgs, edits := len(rec.messages), append([]string(nil), rec.edits...)
+	rec.mu.Unlock()
+	if msgs != 1 || !slices.Equal(edits, []string{"edited"}) {
+		t.Fatalf("expected the original plus one edit to \"edited\", got %d messages and edits %q", msgs, edits)
+	}
+	if got := portal.lastBridgedEdit("msg-snapshot"); got != 6000 {
+		t.Fatalf("expected edit time 6000 to be recorded, got %d", got)
+	}
+}
+
+// chatInfoProbeIMAPI counts room-creation attempts: creating a group's room
+// starts by fetching its chat info, which fails here so no room is made.
+type chatInfoProbeIMAPI struct {
+	*redirectTestIMAPI
+	lookups atomic.Int32
+}
+
+func (f *chatInfoProbeIMAPI) GetChatInfo(chatID string) (*imessage.ChatInfo, error) {
+	f.lookups.Add(1)
+	return nil, errors.New("no such chat")
+}
+
+// Edits, unsends and tapbacks refer to a message, so routing must not create
+// a Matrix room for one in a chat that has none (e.g. a deleted portal).
+func TestRoutingDoesNotCreateRoomsForMessageReferences(t *testing.T) {
+	br, im, _, _ := newRedirectTestBridge(t, "routing_no_room_test")
+	probe := &chatInfoProbeIMAPI{redirectTestIMAPI: im}
+	br.IM = probe
+	imh := NewiMessageHandler(br)
+	hdr := imessage.MessageHeader{GUID: "msg-gone", ChatGUID: "iMessage;+;chat-gone", IsFromMe: true, Service: "iMessage", Time: time.Now()}
+	for _, msg := range []imessage.Message{
+		&imessage.Unsend{MessageHeader: hdr},
+		&imessage.Edit{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "late"}, EditedAt: 1},
+		&imessage.Tapback{MessageHeader: hdr, Target: imessage.PartRef{GUID: "msg-other"}, Type: imessage.TapbackLove},
+	} {
+		imh.handleMessage(msg, false)
+	}
+	if n := probe.lookups.Load(); n != 0 {
+		t.Fatalf("expected no room creation for message references, got %d attempts", n)
+	}
+
+	// Control: a new message does try to create the room.
+	imh.handleMessage(&imessage.Text{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "hi"}}, false)
+	if probe.lookups.Load() == 0 {
+		t.Fatal("expected a new message to try to create the room")
+	}
+}
+
+// An edit's time is recorded only once the edit is fully on Matrix, so an edit
+// that failed for a reason that may pass is retried on a replay, and an edit
+// targets the caption where it's actually stored.
+func TestHandleiMessageEditRecordedOnlyWhenFullyBridged(t *testing.T) {
+	roomID := id.RoomID("!edit-partial:example.com")
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "edit_partial_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100011")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100011")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+	sender := imessage.Identifier{LocalID: "+15557100011", Service: "iMessage"}
+	failed := func() []imessage.Attachment {
+		return []imessage.Attachment{&imessage.FailedDownload{FileName: "photo.jpg", Err: "timeout"}}
+	}
+
+	// 1. A message bridged as attachment + caption, edited before it was
+	// first bridged: if the caption part fails, the edit isn't recorded.
+	rec.mu.Lock()
+	rec.failBody = "caption"
+	rec.mu.Unlock()
+	portal.HandleiMessage(&imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "msg-partial", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "caption", Attachments: failed()},
+		EditedAt:       7000,
+	})
+	rec.mu.Lock()
+	rec.failBody = ""
+	rec.mu.Unlock()
+	if msgs, _, _ := rec.counts(); msgs != 1 {
+		t.Fatalf("expected only the attachment part to be sent, got %d messages", msgs)
+	}
+	if got := portal.lastBridgedEdit("msg-partial"); got != 0 {
+		t.Fatalf("expected a partly sent edited message not to record its edit, got %d", got)
+	}
+
+	// 2. With caption_in_message, editing a single-attachment message
+	// re-sends the attachment. If it fails to download, the edit is retried.
+	br.Config.Bridge.CaptionInMessage = true
+	orig := br.DB.Message.New()
+	orig.PortalGUID = portal.GUID
+	orig.GUID = "msg-combined"
+	orig.MXID = "$combined"
+	orig.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+	orig.Insert(nil)
+	portal.HandleiMessage(&imessage.Edit{
+		MessageHeader:  imessage.MessageHeader{GUID: "msg-combined", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "new caption", Attachments: failed()},
+		EditedAt:       8000,
+	})
+	if _, edits, _ := rec.counts(); edits != 0 {
+		t.Fatalf("expected no edit to be sent, got %d", edits)
+	}
+	if got := portal.lastBridgedEdit("msg-combined"); got != 0 {
+		t.Fatalf("expected an edit whose attachment failed not to be recorded, got %d", got)
+	}
+
+	// 3. With caption_in_message, a message whose download failed when first
+	// bridged has its caption stored separately (after the notice), so an
+	// edit replaces that caption.
+	for part, mxid := range []id.EventID{"$split-notice", "$split-caption"} {
+		row := br.DB.Message.New()
+		row.PortalGUID = portal.GUID
+		row.GUID = "msg-split"
+		row.Part = part
+		row.MXID = mxid
+		row.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+		row.Insert(nil)
+	}
+	portal.HandleiMessage(&imessage.Edit{
+		MessageHeader:  imessage.MessageHeader{GUID: "msg-split", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "new caption", Attachments: []imessage.Attachment{&imessage.AttachmentStub{FileName: "photo.jpg"}}},
+		EditedAt:       9000,
+	})
+	rec.mu.Lock()
+	edits := append([]string(nil), rec.edits...)
+	rec.mu.Unlock()
+	if !slices.Equal(edits, []string{"new caption"}) || portal.lastBridgedEdit("msg-split") != 9000 {
+		t.Fatalf("expected the separately stored caption to be edited, got edits %q and edit time %d", edits, portal.lastBridgedEdit("msg-split"))
+	}
+}
+
+type unsendProbeIMAPI struct {
+	*redirectTestIMAPI
+	mu    sync.Mutex
+	whole []bool
+}
+
+func (f *unsendProbeIMAPI) UnsendMessage(chatID, targetGUID string, targetPart int, wholeMessage bool) (*imessage.SendResponse, error) {
+	f.mu.Lock()
+	f.whole = append(f.whole, wholeMessage)
+	f.mu.Unlock()
+	return &imessage.SendResponse{GUID: targetGUID, ChatGUID: chatID}, nil
+}
+
+// Only the redaction of a message's last part on Matrix unsends the whole
+// message; the connector suppresses echoes only for that.
+func TestMatrixRedactionReportsWholeMessageUnsend(t *testing.T) {
+	roomID := id.RoomID("!redact-parts:example.com")
+	br, im, _, makeIntent := newRedirectTestBridge(t, "redact_parts_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100012")
+	probe := &unsendProbeIMAPI{redirectTestIMAPI: im}
+	br.IM = probe
+	portal := br.GetPortalByGUID("iMessage;-;+15557100012")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	for part, mxid := range []id.EventID{"$album-photo", "$album-caption"} {
+		row := br.DB.Message.New()
+		row.PortalGUID = portal.GUID
+		row.GUID = "msg-album"
+		row.Part = part
+		row.MXID = mxid
+		row.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+		row.Insert(nil)
+	}
+	for _, target := range []id.EventID{"$album-photo", "$album-caption"} {
+		portal.HandleMatrixRedaction(&event.Event{
+			ID:      id.EventID("$redact" + target),
+			RoomID:  roomID,
+			Sender:  "@me:example.com",
+			Type:    event.EventRedaction,
+			Redacts: target,
+		})
+	}
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if !slices.Equal(probe.whole, []bool{false, true}) {
+		t.Fatalf("expected a part unsend, then a whole-message unsend, got %v", probe.whole)
 	}
 }
 
@@ -4654,12 +4788,12 @@ func addTestPuppet(br *IMBridge, makeIntent func(id.UserID) *appservice.IntentAP
 }
 
 // messagesOf returns a channel yielding the next *imessage.Message emitted by api.
-func messagesOf(api imessage.API) <-chan *imessage.Message {
-	ch := make(chan *imessage.Message, 1)
+func messagesOf(api imessage.API) <-chan imessage.Message {
+	ch := make(chan imessage.Message, 1)
 	go func() {
 		for evt := range api.Events() {
-			if msg, ok := evt.(*imessage.Message); ok {
-				ch <- msg
+			if msg, ok := evt.(imessage.MessageEvent); ok {
+				ch <- msg.Message
 				return
 			}
 		}

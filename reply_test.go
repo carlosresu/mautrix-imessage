@@ -61,12 +61,10 @@ func convertReplyTo(t *testing.T, targetJSON map[string]any, crypto bridge.Crypt
 		log:        maulogger.DefaultLogger,
 		Identifier: imessage.ParseIdentifier(dbPortal.GUID),
 	}
-	parts := portal.convertiMessage(&imessage.Message{
-		GUID:        "reply-guid",
-		ChatGUID:    dbPortal.GUID,
-		Text:        "my reply",
-		ReplyToGUID: "target-guid",
-		Time:        time.Now(),
+	parts := portal.convertiMessage(&imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "reply-guid", ChatGUID: dbPortal.GUID, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "my reply"},
+		ReplyTo:        &imessage.PartRef{GUID: "target-guid"},
 	}, portal.MainIntent())
 	if len(parts) != 1 {
 		t.Fatalf("expected 1 converted part, got %d", len(parts))

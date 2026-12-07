@@ -3,6 +3,8 @@ package bluebubbles
 import (
 	"slices"
 	"time"
+
+	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 func (bb *blueBubbles) computeCatchUpSince(disconnectedAtNano int64, now time.Time) time.Time {
@@ -120,7 +122,7 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 	}
 
 	// Already-bridged messages from before/during the overlap window are only
-	// replayed for edits and retractions, without re-downloading attachments.
+	// replayed for edits and unsends.
 	seenGUIDs := make(map[string]struct{})
 	for _, guid := range bb.bridge.GetMessagesSince(chatID, editLookback.Add(-5*time.Minute)) {
 		seenGUIDs[guid] = struct{}{}
@@ -134,24 +136,23 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		if len(raw.Chats) == 0 {
 			raw.Chats = []Chat{{GUID: chatID, GroupID: chat.GroupID}}
 		}
-		_, alreadySeen := seenGUIDs[raw.GUID]
-		isRetracted := raw.DateRetracted != 0
-		isNewEdit := bb.isCatchUpEdit(raw, sinceMs)
-		if !shouldReplay(raw, sinceMs, alreadySeen, isNewEdit) {
+		_, seen := seenGUIDs[raw.GUID]
+		mode, replay := bb.catchUpMode(raw, sinceMs, seen)
+		if !replay {
 			continue
 		}
-
-		downloadAttachments := !isRetracted && (!alreadySeen || bb.shouldDownloadEditAttachments(countEffectiveAttachments(raw.Attachments)))
-		converted, convErr := bb.convertBBMessageToiMessageWithOptions(raw, downloadAttachments)
+		msg, convErr := bb.convertMessage(raw, mode)
 		if convErr != nil {
-			bb.log.Warn().Err(convErr).Str("guid", raw.GUID).Str("chatGUID", chatID).Msg("Failed to convert catch-up message")
+			bb.log.Debug().Err(convErr).Str("guid", raw.GUID).Str("chatGUID", chatID).Msg("Not replaying catch-up message")
 			continue
 		}
-		kind, editTS := messageOp(raw)
-		if ok, sendErr := bb.enqueueIncomingMessage(converted, kind, editTS, true); !ok {
-			return enqueued, sendErr
+		select {
+		case bb.events <- imessage.MessageEvent{Message: msg}:
+			enqueued++
+		case <-bb.context().Done():
+			imessage.RemoveTempFiles(msg)
+			return enqueued, bb.context().Err()
 		}
-		enqueued++
 	}
 	return enqueued, nil
 }
@@ -186,38 +187,25 @@ func (bb *blueBubbles) catchUpCandidates(chat Chat, rawMessages []Message, since
 	return candidates
 }
 
-// isCatchUpEdit reports whether raw carries an edit Matrix hasn't seen yet.
-func (bb *blueBubbles) isCatchUpEdit(raw Message, sinceMs int64) bool {
+// catchUpMode decides whether catch-up replays raw, and if so how. Unsends
+// and edits during the disconnect window are replayed even for messages
+// created before it; the portal ignores ones it already applied. Other
+// messages are replayed if they were created in the window and not bridged.
+func (bb *blueBubbles) catchUpMode(raw Message, sinceMs int64, seen bool) (convertMode, bool) {
 	switch {
+	case isUnsend(raw):
+		if bb.isOwnUnsend(raw) {
+			return asEdit, false
+		}
+		return asEdit, max(raw.DateRetracted, raw.DateEdited) >= sinceMs
 	case raw.DateEdited == 0:
-		return false
+		return asNew, raw.DateCreated >= sinceMs && !seen
 	case bb.echoes.consume("edit:"+raw.GUID, raw.Text):
-		bb.markEdited(raw.GUID, raw.DateEdited)
-		return false
-	case isEmptyEditedMessage(raw) && bb.echoes.consume("unsend:"+raw.GUID, ""):
-		bb.markEdited(raw.GUID, raw.DateEdited)
-		return false
-	case raw.DateEdited >= sinceMs:
-		// Inside the explicit reconnect disconnect window: allow recovering unseen
-		// edits even when the disconnect lasted longer than editKVTTL.
-		return bb.isUnseenEdit(raw.GUID, raw.DateEdited)
+		bb.noteOwnEdit(raw.GUID, raw.DateEdited)
+		return asEdit, false
+	case raw.DateCreated >= sinceMs && !seen:
+		// Created and edited while disconnected: bridge the edited content.
+		return asNew, true
 	}
-	return bb.isNewEdit(raw.GUID, raw.DateEdited)
-}
-
-// shouldReplay reports whether catch-up should bridge raw. A message created
-// before the disconnect window is replayed only if it was retracted or newly
-// edited during it; a newer one unless it was already bridged unchanged (or is
-// an empty-edit unsend that was already handled).
-func shouldReplay(raw Message, sinceMs int64, alreadySeen, isNewEdit bool) bool {
-	if raw.DateCreated < sinceMs {
-		return raw.DateRetracted >= sinceMs || (raw.DateEdited >= sinceMs && isNewEdit)
-	}
-	if raw.DateRetracted != 0 || isNewEdit {
-		return true
-	}
-	if isEmptyEditedMessage(raw) {
-		return false
-	}
-	return !alreadySeen
+	return asEdit, raw.DateEdited >= sinceMs && raw.DateEdited > bb.lastBridgedEdit(raw.GUID)
 }

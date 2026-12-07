@@ -85,25 +85,6 @@ func (f *fakeBridge) DeleteKV(key string) {
 	defer f.mu.Unlock()
 	delete(f.kv, key)
 }
-func (f *fakeBridge) DeleteKVPrefixOlderThan(prefix string, cutoff int64) (int64, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var deleted int64
-	for k, v := range f.kv {
-		if !strings.HasPrefix(k, prefix) {
-			continue
-		}
-		ts, err := strconv.ParseInt(v, 10, 64)
-		if err != nil {
-			continue
-		}
-		if ts < cutoff {
-			delete(f.kv, k)
-			deleted++
-		}
-	}
-	return deleted, nil
-}
 func (f *fakeBridge) IsCaptionInMessage() bool {
 	return f.captionInMessage
 }
@@ -260,13 +241,13 @@ func TestConvertBBMessageEdgeCases(t *testing.T) {
 	bb, _ := newTestConnector(t, srv.URL)
 
 	// 1. Empty Chats returns error instead of panicking
-	if _, err := bb.convertBBMessageToiMessage(Message{GUID: "msg-no-chat"}); err == nil {
+	if _, err := bb.convertMessage(Message{GUID: "msg-no-chat"}, asNew); err == nil {
 		t.Fatal("expected error when message has no chats")
 	}
 
 	// 2. Shadowed attachment error does not panic and does not leave nil in Attachments;
 	//    ThreadOriginatorPart parses part index; ThreadID uses Chats[0].GroupID (not ThreadOriginatorGUID).
-	msg, err := bb.convertBBMessageToiMessage(Message{
+	msg := convert[*imessage.Text](t, bb, Message{
 		GUID:                 "msg-1",
 		DateCreated:          1700000000000,
 		Text:                 "hello",
@@ -279,25 +260,20 @@ func TestConvertBBMessageEdgeCases(t *testing.T) {
 			{GUID: "att-ok"},
 		},
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
 	if len(msg.Attachments) != 2 {
 		t.Fatalf("expected 2 attachments preserving source part indices, got %d (%+v)", len(msg.Attachments), msg.Attachments)
 	}
-	if msg.Attachments[0] == nil || msg.Attachments[0].GUID != "att-missing" || msg.Attachments[0].DownloadError == "" {
+	if failed, ok := msg.Attachments[0].(*imessage.FailedDownload); !ok || failed.Err == "" {
 		t.Fatalf("expected failed placeholder at index 0, got %+v", msg.Attachments[0])
 	}
-	if _, err := msg.Attachments[0].Read(); err == nil {
-		t.Fatal("expected Read() on failed attachment placeholder to return error")
-	}
-	if msg.Attachments[1] == nil || msg.Attachments[1].FileName != "photo.jpg" {
+	ok, isFile := msg.Attachments[1].(*imessage.LocalFile)
+	if !isFile || ok.FileName != "photo.jpg" {
 		t.Fatalf("expected surviving attachment preserved at index 1, got %+v", msg.Attachments[1])
 	}
-	t.Cleanup(func() { removeTestFile(t, msg.Attachments[1].PathOnDisk) })
+	t.Cleanup(func() { removeTestFile(t, ok.Path) })
 
-	if msg.ReplyToGUID != "reply-target-guid" || msg.ReplyToPart != 2 {
-		t.Fatalf("expected reply part 2, got guid=%q part=%d", msg.ReplyToGUID, msg.ReplyToPart)
+	if msg.ReplyTo == nil || *msg.ReplyTo != (imessage.PartRef{GUID: "reply-target-guid", Part: 2}) {
+		t.Fatalf("expected reply part 2, got %+v", msg.ReplyTo)
 	}
 	if msg.ThreadID != "group-uuid-1" {
 		t.Fatalf("expected ThreadID to be chat GroupID 'group-uuid-1', got %q", msg.ThreadID)
@@ -316,12 +292,9 @@ func TestConvertBBMessageEdgeCases(t *testing.T) {
 	}`), &customMsg); err != nil {
 		t.Fatalf("unmarshal failed: %v", err)
 	}
-	convertedTB, err := bb.convertBBMessageToiMessage(customMsg)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if convertedTB.Tapback == nil || convertedTB.Tapback.Type != imessage.TapbackCustomEmoji || convertedTB.Tapback.Emoji() != "🔥" || convertedTB.Tapback.Remove {
-		t.Fatalf("unexpected custom tapback: %+v", convertedTB.Tapback)
+	convertedTB := convert[*imessage.Tapback](t, bb, customMsg)
+	if convertedTB.Type != imessage.TapbackCustomEmoji || convertedTB.Emoji() != "🔥" || convertedTB.Remove || convertedTB.Target != (imessage.PartRef{GUID: "msg-1"}) {
+		t.Fatalf("unexpected custom tapback: %+v", convertedTB)
 	}
 
 	var customRemoveMsg Message
@@ -336,28 +309,19 @@ func TestConvertBBMessageEdgeCases(t *testing.T) {
 	}`), &customRemoveMsg); err != nil {
 		t.Fatalf("unmarshal failed: %v", err)
 	}
-	convertedRemove, err := bb.convertBBMessageToiMessage(customRemoveMsg)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if convertedRemove.Tapback == nil || convertedRemove.Tapback.Type != imessage.TapbackCustomEmoji || !convertedRemove.Tapback.Remove || convertedRemove.Tapback.Emoji() != "🔥" {
-		t.Fatalf("unexpected custom tapback removal: %+v", convertedRemove.Tapback)
+	convertedRemove := convert[*imessage.Tapback](t, bb, customRemoveMsg)
+	if convertedRemove.Type != imessage.TapbackCustomEmoji || !convertedRemove.Remove || convertedRemove.Emoji() != "🔥" {
+		t.Fatalf("unexpected custom tapback removal: %+v", convertedRemove)
 	}
 
 	// Non-tapback associatedMessageType (e.g. sticker 1000) should NOT set Tapback
-	nonTB, err := bb.convertBBMessageToiMessage(Message{
+	convert[*imessage.Text](t, bb, Message{
 		GUID:                  "sticker-1",
 		DateCreated:           1700000002000,
 		Chats:                 []Chat{{GUID: "iMessage;-;+15551234567"}},
 		AssociatedMessageGUID: "p:0/msg-1",
 		AssociatedMessageType: "1000",
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if nonTB.Tapback != nil {
-		t.Fatalf("expected nil tapback for non-tapback associatedMessageType, got %+v", nonTB.Tapback)
-	}
 }
 
 func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
@@ -454,7 +418,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 
 	// Without Private API and empty caption: should preserve real filename and NOT call SendMessage
 	bb.usingPrivateAPI.Store(false)
-	resp, err := bb.SendFile("iMessage;-;+15551234567", "", "vacation.png", tmpFile, "", 0, "image/png", false, nil)
+	resp, err := bb.SendFile("iMessage;-;+15551234567", "", "vacation.png", tmpFile, "", 0, "image/png", false)
 	if err != nil {
 		t.Fatalf("SendFile failed: %v", err)
 	}
@@ -473,7 +437,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 
 	// With Private API and caption: should send subject
 	bb.usingPrivateAPI.Store(true)
-	_, err = bb.SendFile("iMessage;-;+15551234567", "look at this", "vacation.png", tmpFile, "", 0, "image/png", false, nil)
+	_, err = bb.SendFile("iMessage;-;+15551234567", "look at this", "vacation.png", tmpFile, "", 0, "image/png", false)
 	if err != nil {
 		t.Fatalf("SendFile with private API failed: %v", err)
 	}
@@ -664,13 +628,9 @@ func TestWebSocketHandshakeEventsAndReconnect(t *testing.T) {
 		t.Fatal("timed out waiting for read receipt")
 	}
 
-	// Verify edit message received once
-	if edited, ok := recvEvent[*imessage.Message](bb, time.After(2*time.Second)); ok {
-		if edited.GUID != "ed-1" || !edited.IsEdited {
-			t.Fatalf("unexpected edited message: %+v", edited)
-		}
-	} else {
-		t.Fatal("timed out waiting for edited message")
+	// Verify the edit is received (the portal drops repeats of it)
+	if edited := mustRecvMessage[*imessage.Edit](t, bb); edited.GUID != "ed-1" || edited.Body != "edited" {
+		t.Fatalf("unexpected edited message: %+v", edited)
 	}
 
 	// Verify send error + delivered status on ed-1
@@ -852,7 +812,7 @@ func TestReconnectPrivateAPIRaceAndTransientError(t *testing.T) {
 		for i := 0; i < 10; i++ {
 			// Sends may fail while the connection is being replaced; this
 			// loop exists to race with reconnect, not to check delivery.
-			if _, err := bb.SendMessage("iMessage;-;+15551234567", "ping", "", 0, nil); err != nil {
+			if _, err := bb.SendMessage("iMessage;-;+15551234567", "ping", "", 0); err != nil {
 				t.Logf("send during reconnect: %v", err)
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -878,10 +838,10 @@ func TestReconnectPrivateAPIRaceAndTransientError(t *testing.T) {
 }
 
 func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
-	bb, _ := newTestConnector(t, "http://localhost:1234")
+	bb, fb := newTestConnector(t, "http://localhost:1234")
 	// Fill messageChan to capacity so the next enqueue drops.
 	for i := 0; i < cap(bb.events); i++ {
-		bb.events <- &imessage.Message{GUID: "filler"}
+		bb.events <- imessage.MessageEvent{Message: &imessage.Text{}}
 	}
 
 	baseMs := time.Now().Add(-time.Minute).UnixMilli()
@@ -901,17 +861,14 @@ func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
 	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("second handleMessageUpdated failed: %v", err)
 	}
-	select {
-	case evt := <-bb.events:
-		msg := evt.(*imessage.Message)
-		if msg.GUID != "ed-drop" || msg.Text != "updated text" {
-			t.Fatalf("unexpected enqueued edit: %+v", msg)
-		}
-	default:
+	if msg, ok := recvMessage(bb, nil); !ok {
 		t.Fatal("expected repeated edit after buffer drain to be enqueued, but it was suppressed")
+	} else if edit, isEdit := msg.(*imessage.Edit); !isEdit || edit.GUID != "ed-drop" || edit.Body != "updated text" {
+		t.Fatalf("unexpected enqueued edit: %+v", msg)
 	}
 
-	// A 3rd identical edit update after successful enqueue SHOULD now be deduplicated.
+	// Once the portal has bridged it, a 3rd identical edit update is skipped.
+	fb.SetKV(imessage.LastEditKey("ed-drop"), strconv.FormatInt(baseMs+5000, 10))
 	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("third handleMessageUpdated failed: %v", err)
 	}
@@ -966,14 +923,10 @@ func TestEditMessageSuppressesOwnEcho(t *testing.T) {
 	if err := bb.handleEvent(MessageUpdated, newerEdit); err != nil {
 		t.Fatalf("handleMessageUpdated newer edit failed: %v", err)
 	}
-	select {
-	case evt := <-bb.events:
-		msg := evt.(*imessage.Message)
-		if msg.Text != "edited again on phone" || !msg.IsEdited {
-			t.Fatalf("unexpected newer edit message: %+v", msg)
-		}
-	default:
+	if msg, ok := recvMessage(bb, nil); !ok {
 		t.Fatal("expected newer edit from another device to reach messageChan")
+	} else if edit, isEdit := msg.(*imessage.Edit); !isEdit || edit.Body != "edited again on phone" {
+		t.Fatalf("unexpected newer edit message: %+v", msg)
 	}
 }
 
@@ -1081,9 +1034,9 @@ func TestCredentialSanitizationInErrors(t *testing.T) {
 	}
 
 	assertNoSecret("RefreshContactList", bb.RefreshContactList())
-	_, err := bb.SendMessage("iMessage;-;+15551234567", "hi", "", 0, nil)
+	_, err := bb.SendMessage("iMessage;-;+15551234567", "hi", "", 0)
 	assertNoSecret("SendMessage", err)
-	_, err = bb.SendFile("iMessage;-;+15551234567", "", "test.txt", tmpFile, "", 0, "text/plain", false, nil)
+	_, err = bb.SendFile("iMessage;-;+15551234567", "", "test.txt", tmpFile, "", 0, "text/plain", false)
 	assertNoSecret("SendFile", err)
 	_, err = bb.downloadAttachment("att-1", nil)
 	assertNoSecret("downloadAttachment", err)
@@ -1151,13 +1104,13 @@ func TestSendTimeoutUsesSendClientAndPreservesUncertainty(t *testing.T) {
 	// SendMessage uses sendHTTPClient (300ms), NOT httpClient (30ms), so 80ms send succeeds.
 	bb.httpClient = &http.Client{Timeout: 30 * time.Millisecond}
 	bb.sendHTTPClient = &http.Client{Timeout: 300 * time.Millisecond}
-	if resp, err := bb.SendMessage("iMessage;-;+15551234567", "slow send", "", 0, nil); err != nil || resp.GUID != "slow-msg-1" {
+	if resp, err := bb.SendMessage("iMessage;-;+15551234567", "slow send", "", 0); err != nil || resp.GUID != "slow-msg-1" {
 		t.Fatalf("expected SendMessage to use sendHTTPClient timeout and succeed, got resp=%+v err=%v", resp, err)
 	}
 
 	// When sendHTTPClient itself times out, error wraps imessage.ErrSendTimeout and redacts password.
 	bb.sendHTTPClient = &http.Client{Timeout: 30 * time.Millisecond}
-	_, err := bb.SendMessage("iMessage;-;+15551234567", "too slow", "", 0, nil)
+	_, err := bb.SendMessage("iMessage;-;+15551234567", "too slow", "", 0)
 	if !errors.Is(err, imessage.ErrSendTimeout) {
 		t.Fatalf("expected ErrSendTimeout, got %v", err)
 	}
@@ -1389,18 +1342,14 @@ func TestReconnectCatchUpSync(t *testing.T) {
 	defer bb.Stop()
 	<-ready
 
-	got := make(map[string]*imessage.Message)
+	got := make(map[string]imessage.Message)
 	var order []string
 	deadline := time.After(3 * time.Second)
 	for len(got) < 3 {
-		if msg, ok := recvEvent[*imessage.Message](bb, deadline); ok {
-			got[msg.GUID] = msg
-			order = append(order, msg.GUID)
-			for _, att := range msg.Attachments {
-				if att != nil && att.PathOnDisk != "" {
-					defer removeTestFile(t, att.PathOnDisk)
-				}
-			}
+		if msg, ok := recvMessage(bb, deadline); ok {
+			got[msg.Header().GUID] = msg
+			order = append(order, msg.Header().GUID)
+			defer imessage.RemoveTempFiles(msg)
 		} else {
 			t.Fatalf("timed out waiting for catch-up messages, got=%v", order)
 		}
@@ -1416,15 +1365,18 @@ func TestReconnectCatchUpSync(t *testing.T) {
 		t.Fatalf("expected 1 attachment download for missed message, got %d", missedAttachmentDownloads.Load())
 	}
 
-	missed := got["msg-missed-2"]
-	if missed == nil || missed.ChatGUID != "iMessage;-;+15551111111" || len(missed.Attachments) != 1 || !missed.Attachments[0].IsTemp {
-		t.Fatalf("unexpected missed message: %+v", missed)
+	missed, _ := got["msg-missed-2"].(*imessage.Text)
+	if missed == nil || missed.ChatGUID != "iMessage;-;+15551111111" || len(missed.Attachments) != 1 {
+		t.Fatalf("unexpected missed message: %+v", got["msg-missed-2"])
 	}
-	edited := got["msg-seen-edited"]
-	if edited == nil || !edited.IsEdited || edited.Text != "edited while offline" {
-		t.Fatalf("expected missed edit to be replayed, got %+v", edited)
+	if _, downloaded := missed.Attachments[0].(*imessage.LocalFile); !downloaded {
+		t.Fatalf("expected missed attachment to be downloaded, got %+v", missed.Attachments[0])
 	}
-	newChatMsg := got["msg-newchat-1"]
+	edited, _ := got["msg-seen-edited"].(*imessage.Edit)
+	if edited == nil || edited.Body != "edited while offline" {
+		t.Fatalf("expected missed edit to be replayed, got %+v", got["msg-seen-edited"])
+	}
+	newChatMsg, _ := got["msg-newchat-1"].(*imessage.Text)
 	if newChatMsg == nil || newChatMsg.ChatGUID != "any;-;+15552222222" || newChatMsg.Service != "RCS" {
 		t.Fatalf("unexpected new-chat catch-up message: %+v", newChatMsg)
 	}
@@ -1482,7 +1434,7 @@ func TestBackfillQueriesIncludeChatAndFallback(t *testing.T) {
 	if !strings.Contains(","+withParam+",", ",chat,") {
 		t.Fatalf("expected 'chat' in with query param, got %q", withParam)
 	}
-	if len(msgs) != 2 || msgs[0].GUID != "m-1" || msgs[1].GUID != "m-2" || msgs[0].ChatGUID != "iMessage;-;+15551234567" {
+	if len(msgs) != 2 || msgs[0].Header().GUID != "m-1" || msgs[1].Header().GUID != "m-2" || msgs[0].Header().ChatGUID != "iMessage;-;+15551234567" {
 		t.Fatalf("unexpected backfilled messages: %+v", msgs)
 	}
 
@@ -1630,7 +1582,7 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 	if err := bb.handleEvent(NewMessage, renameEcho); err != nil {
 		t.Fatalf("handleNewMessage rename echo failed: %v", err)
 	}
-	if msg, ok := recvEvent[*imessage.Message](bb, nil); ok {
+	if msg, ok := recvMessage(bb, nil); ok {
 		t.Fatalf("expected Matrix-initiated group rename echo to be suppressed, got %+v", msg)
 	}
 
@@ -1639,12 +1591,10 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 	if err := bb.handleEvent(NewMessage, remoteRename); err != nil {
 		t.Fatalf("handleNewMessage remote rename failed: %v", err)
 	}
-	if msg, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		if msg.ItemType != imessage.ItemTypeName || msg.NewGroupName != "Beach Trip" {
-			t.Fatalf("unexpected remote rename message: %+v", msg)
-		}
-	} else {
+	if msg, ok := recvMessage(bb, nil); !ok {
 		t.Fatal("expected remote group rename to reach MessageChan")
+	} else if rename, isRename := msg.(*imessage.Rename); !isRename || rename.NewName != "Beach Trip" {
+		t.Fatalf("unexpected remote rename message: %+v", msg)
 	}
 
 	// Add / Remove participant (including address normalization)
@@ -1759,18 +1709,18 @@ func TestReconnectCatchUpRecoversPreWindowRetraction(t *testing.T) {
 	bb, _ := newTestConnector(t, srv.URL)
 	bb.runReconnectCatchUp(since)
 
-	got := make(map[string]*imessage.Message)
-	for msg, ok := recvEvent[*imessage.Message](bb, nil); ok; msg, ok = recvEvent[*imessage.Message](bb, nil) {
-		got[msg.GUID] = msg
+	got := make(map[string]imessage.Message)
+	for msg, ok := recvMessage(bb, nil); ok; msg, ok = recvMessage(bb, nil) {
+		got[msg.Header().GUID] = msg
 	}
 	if len(got) != 2 {
 		t.Fatalf("expected exactly 2 pre-window retractions (and no untouched old messages), got %d: %+v", len(got), got)
 	}
-	if m1 := got["old-retracted-last"]; m1 == nil || !m1.IsRetracted || m1.ChatGUID != "iMessage;-;+15551000001" {
-		t.Fatalf("expected 2h-old quiet-chat retraction to be recovered, got %+v", m1)
+	if m1, _ := got["old-retracted-last"].(*imessage.Unsend); m1 == nil || m1.ChatGUID != "iMessage;-;+15551000001" {
+		t.Fatalf("expected 2h-old quiet-chat retraction to be recovered, got %+v", got["old-retracted-last"])
 	}
-	if m2 := got["prewindow-retracted-earlier"]; m2 == nil || !m2.IsRetracted || m2.ChatGUID != "iMessage;-;+15551000002" {
-		t.Fatalf("expected 10m-old pre-window retraction to be recovered, got %+v", m2)
+	if m2, _ := got["prewindow-retracted-earlier"].(*imessage.Unsend); m2 == nil || m2.ChatGUID != "iMessage;-;+15551000002" {
+		t.Fatalf("expected 10m-old pre-window retraction to be recovered, got %+v", got["prewindow-retracted-earlier"])
 	}
 	if attachmentCalls.Load() != 0 {
 		t.Fatalf("expected 0 attachment downloads for retracted messages, got %d", attachmentCalls.Load())
@@ -1862,8 +1812,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 
 	// Shared bridge with persistent KV store (caption_in_message=false -> caption-only edits skip media download)
 	fb := newFakeBridge(srv.URL, "secret-pw")
-	api1 := New(fb)
-	bb1 := api1.(*blueBubbles)
+	bb1 := New(fb).(*blueBubbles)
 
 	baseMs := time.Now().Add(-time.Minute).UnixMilli()
 	edit1TS := baseMs + 5000
@@ -1884,50 +1833,29 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 	if err := bb1.handleEvent(MessageUpdated, initialEdit); err != nil {
 		t.Fatalf("bb1.handleMessageUpdated failed: %v", err)
 	}
-	if msg, ok := recvEvent[*imessage.Message](bb1, nil); ok {
-		if msg.GUID != "msg-persist-1" || !msg.IsEdited {
-			t.Fatalf("unexpected initial edit: %+v", msg)
-		}
-	} else {
-		t.Fatal("expected initial edit on bb1.MessageChan")
+	if msg := mustRecvMessage[*imessage.Edit](t, bb1); msg.GUID != "msg-persist-1" || msg.EditedAt != edit1TS {
+		t.Fatalf("unexpected initial edit: %+v", msg)
 	}
 	// Caption-only edit (caption_in_message=false) should not download attachments
 	if attachmentCalls.Load() != 0 {
 		t.Fatalf("expected 0 attachment downloads on caption-only edit, got %d", attachmentCalls.Load())
 	}
 
-	// Simulate crash/restart BETWEEN enqueue and Matrix delivery (SendMessageBridgeResult never called on bb1):
-	// edit MUST NOT be persisted yet and MUST remain retryable after restart.
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-persist-1"); gotKV != "" {
+	// The connector never records edits from iMessage: only the portal does,
+	// once the edit is on Matrix. Until then a restart replays it.
+	if gotKV := fb.GetKV(imessage.LastEditKey("msg-persist-1")); gotKV != "" {
 		t.Fatalf("expected edit timestamp not to be persisted before Matrix confirms delivery, got %q", gotKV)
 	}
-	api2 := New(fb)
-	bb2 := api2.(*blueBubbles)
+	bb2 := New(fb).(*blueBubbles)
 	if err := bb2.handleEvent(MessageUpdated, initialEdit); err != nil {
 		t.Fatalf("bb2.handleMessageUpdated retry after crash failed: %v", err)
 	}
-	if retry, ok := recvEvent[*imessage.Message](bb2, nil); ok {
-		if retry.GUID != "msg-persist-1" || retry.Text != "edited once" {
-			t.Fatalf("unexpected retried edit after crash: %+v", retry)
-		}
-	} else {
-		t.Fatal("expected unconfirmed edit to be retried after restart")
+	if retry := mustRecvMessage[*imessage.Edit](t, bb2); retry.GUID != "msg-persist-1" || retry.Body != "edited once" {
+		t.Fatalf("unexpected retried edit after crash: %+v", retry)
 	}
 
-	// Failed Matrix send must clear inflight state so a subsequent retry still works even without restart.
-	bb2.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-persist-1", "", false)
-	if err := bb2.handleEvent(MessageUpdated, initialEdit); err != nil {
-		t.Fatalf("bb2.handleMessageUpdated retry after failure failed: %v", err)
-	}
-	if _, ok := recvEvent[*imessage.Message](bb2, nil); !ok {
-		t.Fatal("expected failed edit to remain retryable")
-	}
-
-	// Once Matrix confirms delivery, the edit timestamp is persisted.
-	bb2.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-persist-1", "$evt1", true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-persist-1"); gotKV != strconv.FormatInt(edit1TS, 10) {
-		t.Fatalf("expected persisted edit timestamp %d, got %q", edit1TS, gotKV)
-	}
+	// The portal bridged the edit.
+	fb.SetKV(imessage.LastEditKey("msg-persist-1"), strconv.FormatInt(edit1TS, 10))
 
 	// Simulate bridge restart AFTER Matrix delivery: brand new blueBubbles instance with empty in-memory map.
 	api3 := New(fb)
@@ -1948,7 +1876,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 	if err := bb3.handleEvent(MessageUpdated, postRestartRead); err != nil {
 		t.Fatalf("bb3.handleMessageUpdated failed: %v", err)
 	}
-	if dup, ok := recvEvent[*imessage.Message](bb3, nil); ok {
+	if dup, ok := recvMessage(bb3, nil); ok {
 		t.Fatalf("expected persisted edit to suppress duplicate after restart, got %+v", dup)
 	}
 	if attachmentCalls.Load() != 0 {
@@ -1975,12 +1903,8 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 	if err := bb3.handleEvent(MessageUpdated, newerEditWithDelivered); err != nil {
 		t.Fatalf("bb3.handleMessageUpdated newer edit failed: %v", err)
 	}
-	if edited, ok := recvEvent[*imessage.Message](bb3, nil); ok {
-		if edited.Text != "edited twice" {
-			t.Fatalf("unexpected newer edit: %+v", edited)
-		}
-	} else {
-		t.Fatal("expected newer edit to reach MessageChan")
+	if edited := mustRecvMessage[*imessage.Edit](t, bb3); edited.Body != "edited twice" {
+		t.Fatalf("unexpected newer edit: %+v", edited)
 	}
 	if st, ok := recvEvent[*imessage.SendMessageStatus](bb3, nil); ok {
 		if st.GUID != "msg-persist-1" || st.Status != "delivered" {
@@ -1989,9 +1913,8 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 	} else {
 		t.Fatal("expected delivered status to also be forwarded alongside new edit")
 	}
-	bb3.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-persist-1", "$evt2", true)
 
-	// Confirming a retraction cleans up the persisted bb_edit:<guid> KV row.
+	// A retraction is forwarded as an unsend.
 	retractUpdate := json.RawMessage(fmt.Sprintf(`{
 		"guid": "msg-persist-1",
 		"isFromMe": true,
@@ -2003,11 +1926,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 	if err := bb3.handleEvent(MessageUpdated, retractUpdate); err != nil {
 		t.Fatalf("bb3.handleMessageUpdated retract failed: %v", err)
 	}
-	mustRecvEvent[*imessage.Message](t, bb3)
-	bb3.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-persist-1", "$evt1", true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-persist-1"); gotKV != "" {
-		t.Fatalf("expected persisted edit KV row to be deleted on retraction, got %q", gotKV)
-	}
+	mustRecvMessage[*imessage.Unsend](t, bb3)
 }
 
 func TestHealthAndAnyChatLookupDoNotBlockOnRequestLock(t *testing.T) {
@@ -2118,79 +2037,8 @@ func TestQueryChatsPaginationGuardAndFullPreLookbackFetch(t *testing.T) {
 	if !fullMsgFetched.Load() {
 		t.Fatal("expected catch-up to fetch full message details for pre-lookback edited LastMessage")
 	}
-	if msg, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		if msg.GUID != "old-edited-last" || msg.Text != "full edited text" || msg.Sender.LocalID != "+15554445555" {
-			t.Fatalf("unexpected hydrated pre-lookback edited message: %+v", msg)
-		}
-	} else {
-		t.Fatal("expected hydrated pre-lookback edit on MessageChan")
-	}
-}
-
-func TestAckingEditADoesNotPersistQueuedEditB(t *testing.T) {
-	fb := newFakeBridge("http://localhost:1234", "secret-pw")
-	api1 := New(fb)
-	bb1 := api1.(*blueBubbles)
-
-	baseMs := time.Now().Add(-time.Minute).UnixMilli()
-	editATS := baseMs + 10000
-	editBTS := baseMs + 20000
-	editA := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-ab",
-		"isFromMe": true,
-		"text": "edit A",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}]
-	}`, baseMs, editATS))
-	editB := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-ab",
-		"isFromMe": true,
-		"text": "edit B",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}]
-	}`, baseMs, editBTS))
-
-	// Enqueue both edit A and edit B before either is acknowledged by Matrix.
-	if err := bb1.handleEvent(MessageUpdated, editA); err != nil {
-		t.Fatalf("handleMessageUpdated A failed: %v", err)
-	}
-	if err := bb1.handleEvent(MessageUpdated, editB); err != nil {
-		t.Fatalf("handleMessageUpdated B failed: %v", err)
-	}
-	msgA := mustRecvEvent[*imessage.Message](t, bb1)
-	msgB := mustRecvEvent[*imessage.Message](t, bb1)
-	if msgA.Text != "edit A" || msgB.Text != "edit B" {
-		t.Fatalf("unexpected queued edits: A=%+v B=%+v", msgA, msgB)
-	}
-
-	// Acknowledge ONLY edit A. Edit B is still unacknowledged when the bridge restarts.
-	bb1.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-ab", "$evtA", true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-ab"); gotKV != strconv.FormatInt(editATS, 10) {
-		t.Fatalf("expected only edit A timestamp (%d) persisted, got %q", editATS, gotKV)
-	}
-
-	// Simulate restart: edit A must be suppressed, while edit B MUST remain retryable.
-	api2 := New(fb)
-	bb2 := api2.(*blueBubbles)
-
-	if err := bb2.handleEvent(MessageUpdated, editA); err != nil {
-		t.Fatalf("bb2 handleMessageUpdated A failed: %v", err)
-	}
-	if dup, ok := recvEvent[*imessage.Message](bb2, nil); ok {
-		t.Fatalf("expected already-acked edit A to be suppressed after restart, got %+v", dup)
-	}
-
-	if err := bb2.handleEvent(MessageUpdated, editB); err != nil {
-		t.Fatalf("bb2 handleMessageUpdated B failed: %v", err)
-	}
-	if retried, ok := recvEvent[*imessage.Message](bb2, nil); ok {
-		if retried.Text != "edit B" {
-			t.Fatalf("unexpected retried edit B: %+v", retried)
-		}
-	} else {
-		t.Fatal("expected unacknowledged edit B to remain retryable after restart")
+	if msg := mustRecvMessage[*imessage.Edit](t, bb); msg.GUID != "old-edited-last" || msg.Body != "full edited text" || msg.Sender.LocalID != "+15554445555" {
+		t.Fatalf("unexpected hydrated pre-lookback edited message: %+v", msg)
 	}
 }
 
@@ -2320,104 +2168,6 @@ func TestReconnectCatchUpEarlyStopBoundsChatPagination(t *testing.T) {
 	}
 }
 
-func TestEditKVCleanupPrunesExpiredEntries(t *testing.T) {
-	fb := newFakeBridge("http://localhost:1234", "secret-pw")
-	api := New(fb)
-	bb := api.(*blueBubbles)
-	bb.editKVTTL = 7 * 24 * time.Hour
-	bb.editKVCleanupInterval = 20 * time.Millisecond
-
-	now := time.Now()
-	expiredTS := now.Add(-10 * 24 * time.Hour).UnixMilli()
-	freshTS := now.Add(-2 * 24 * time.Hour).UnixMilli()
-
-	bb.markEdited("msg-expired", expiredTS)
-	bb.markEdited("msg-fresh", freshTS)
-	fb.SetKV("unrelated_key", strconv.FormatInt(expiredTS, 10))
-
-	// Run cleanup loop briefly and verify both initial cleanup and clean shutdown on Stop().
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		bb.editKVCleanupLoop()
-	}()
-
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if fb.GetKV(kvEditedPrefix+"msg-expired") == "" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	if got := fb.GetKV(kvEditedPrefix + "msg-expired"); got != "" {
-		t.Fatalf("expected expired bb_edit KV entry to be pruned, got %q", got)
-	}
-	if got := fb.GetKV(kvEditedPrefix + "msg-fresh"); got != strconv.FormatInt(freshTS, 10) {
-		t.Fatalf("expected fresh bb_edit KV entry to remain, got %q", got)
-	}
-	if got := fb.GetKV("unrelated_key"); got != strconv.FormatInt(expiredTS, 10) {
-		t.Fatalf("expected unrelated KV entry to remain untouched, got %q", got)
-	}
-
-	bb.editedLock.Lock()
-	_, expiredInMem := bb.lastEdited["msg-expired"]
-	freshInMemTS := bb.lastEdited["msg-fresh"]
-	bb.editedLock.Unlock()
-	if expiredInMem {
-		t.Fatal("expected expired entry to also be pruned from in-memory lastEdited")
-	}
-	if freshInMemTS != freshTS {
-		t.Fatalf("expected fresh in-memory lastEdited entry %d, got %d", freshTS, freshInMemTS)
-	}
-
-	// Verify periodic tick prunes an entry added after loop startup.
-	bb.markEdited("msg-expired-later", expiredTS)
-	deadline = time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if fb.GetKV(kvEditedPrefix+"msg-expired-later") == "" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := fb.GetKV(kvEditedPrefix + "msg-expired-later"); got != "" {
-		t.Fatalf("expected periodic tick to prune msg-expired-later, got %q", got)
-	}
-
-	bb.Stop()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("editKVCleanupLoop did not exit cleanly on Stop()")
-	}
-
-	// After msg-expired's bb_edit: row was pruned, a later updated-message (e.g. a
-	// read receipt) carrying that expired dateEdited must NOT re-bridge a duplicate
-	// edit, while still forwarding the read receipt.
-	lateRead := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-expired",
-		"isFromMe": true,
-		"text": "old edited text",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"dateRead": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}]
-	}`, expiredTS-1000, expiredTS, now.UnixMilli()))
-	if err := bb.handleEvent(MessageUpdated, lateRead); err != nil {
-		t.Fatalf("handleMessageUpdated for pruned edit failed: %v", err)
-	}
-	if dup, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		t.Fatalf("expected pruned edit older than TTL not to re-bridge, got %+v", dup)
-	}
-	if rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil); ok {
-		if rr.ReadUpTo != "msg-expired" {
-			t.Fatalf("unexpected read receipt for pruned edit: %+v", rr)
-		}
-	} else {
-		t.Fatal("expected read receipt on pruned edited message to still be forwarded")
-	}
-}
-
 func TestReconnectCatchUpRecoversEditDuring31DayDisconnect(t *testing.T) {
 	now := time.Now()
 	since := now.Add(-31 * 24 * time.Hour)
@@ -2465,15 +2215,12 @@ func TestReconnectCatchUpRecoversEditDuring31DayDisconnect(t *testing.T) {
 	if enqueued != 1 {
 		t.Fatalf("expected 1 edit recovered during 31-day disconnect catch-up, got %d", enqueued)
 	}
-	if msg, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		if msg.GUID != "msg-31d-edit" || !msg.IsEdited || msg.Text != "edited during 31-day outage" {
-			t.Fatalf("unexpected recovered edit: %+v", msg)
-		}
-	} else {
-		t.Fatal("expected recovered 31-day disconnect edit on MessageChan")
+	if msg := mustRecvMessage[*imessage.Edit](t, bb); msg.GUID != "msg-31d-edit" || msg.Body != "edited during 31-day outage" {
+		t.Fatalf("unexpected recovered edit: %+v", msg)
 	}
 
-	// Unsolicited updated-message for a different 31-day-old edit MUST still be blocked by editKVTTL.
+	// An unsolicited updated-message for a different 31-day-old edit is a
+	// status update, not a new edit.
 	unsolicitedOld := json.RawMessage(fmt.Sprintf(`{
 		"guid": "msg-31d-unsolicited",
 		"isFromMe": true,
@@ -2485,8 +2232,8 @@ func TestReconnectCatchUpRecoversEditDuring31DayDisconnect(t *testing.T) {
 	if err := bb.handleEvent(MessageUpdated, unsolicitedOld); err != nil {
 		t.Fatalf("handleMessageUpdated failed: %v", err)
 	}
-	if dup, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		t.Fatalf("expected unsolicited 31-day-old edit to be rejected by TTL guard, got %+v", dup)
+	if dup, ok := recvMessage(bb, nil); ok {
+		t.Fatalf("expected unsolicited 31-day-old edit to be rejected by the stale edit guard, got %+v", dup)
 	}
 }
 
@@ -2576,7 +2323,7 @@ func TestSendReadReceiptAsyncDoesNotBlockSendsOrMetadataLookups(t *testing.T) {
 	// lookups (both acquiring bbRequestLock) must succeed immediately.
 	sendDone := make(chan error, 1)
 	go func() {
-		resp, err := bb.SendMessage("iMessage;-;+15551234567", "hello", "", 0, nil)
+		resp, err := bb.SendMessage("iMessage;-;+15551234567", "hello", "", 0)
 		if err != nil {
 			sendDone <- err
 			return
@@ -3029,19 +2776,19 @@ func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
 func TestRejectEmptyChatGUID(t *testing.T) {
 	bb, _ := newTestConnector(t, "http://localhost:1234")
 
-	// 1) convertBBMessageToiMessageWithOptions rejects empty Chats and empty Chats[0].GUID.
-	if _, err := bb.convertBBMessageToiMessageWithOptions(Message{
+	// 1) convertMessage rejects empty Chats and empty Chats[0].GUID.
+	if _, err := bb.convertMessage(Message{
 		GUID:  "msg-no-chats",
 		Text:  "hi",
 		Chats: nil,
-	}, false); err == nil {
+	}, asEdit); err == nil {
 		t.Fatal("expected error when Chats is empty")
 	}
-	if _, err := bb.convertBBMessageToiMessageWithOptions(Message{
+	if _, err := bb.convertMessage(Message{
 		GUID:  "msg-empty-chat-guid",
 		Text:  "hi",
 		Chats: []Chat{{GUID: ""}},
-	}, false); err == nil {
+	}, asEdit); err == nil {
 		t.Fatal("expected error when Chats[0].GUID is empty")
 	}
 
@@ -3050,10 +2797,11 @@ func TestRejectEmptyChatGUID(t *testing.T) {
 	if err := bb.handleEvent(NewMessage, emptyChatPayload); err == nil {
 		t.Fatal("expected handleNewMessage error when Chats[0].GUID is empty")
 	}
-	if err := bb.handleEvent(MessageUpdated, emptyChatPayload); err == nil {
+	editedPayload := json.RawMessage(fmt.Sprintf(`{"guid":"msg-empty-guid","text":"hi","dateCreated":1700000000000,"dateEdited":%d,"chats":[{"guid":""}]}`, time.Now().UnixMilli()))
+	if err := bb.handleEvent(MessageUpdated, editedPayload); err == nil {
 		t.Fatal("expected handleMessageUpdated error when Chats[0].GUID is empty")
 	}
-	if m, ok := recvEvent[*imessage.Message](bb, nil); ok {
+	if m, ok := recvMessage(bb, nil); ok {
 		t.Fatalf("expected no message enqueued for empty chat GUID, got %+v", m)
 	}
 
@@ -3188,15 +2936,9 @@ func TestConvertBBDirectEmojiTapback(t *testing.T) {
 			if err := json.Unmarshal(rawJSON, &wire); err != nil {
 				t.Fatalf("unmarshal failed: %v", err)
 			}
-			msg, err := bb.convertBBMessageToiMessage(wire)
-			if err != nil {
-				t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-			}
-			if msg.Tapback == nil {
-				t.Fatalf("expected non-nil Tapback for %+v", tc)
-			}
-			if msg.Tapback.Type != tc.wantType || msg.Tapback.Emoji() != tc.wantEmoji || msg.Tapback.Remove != tc.wantRemove || msg.Tapback.TargetPart != 1 || msg.Tapback.TargetGUID != "target-msg" {
-				t.Fatalf("unexpected tapback: got %+v (emoji=%q), want type=%d emoji=%q remove=%v", msg.Tapback, msg.Tapback.Emoji(), tc.wantType, tc.wantEmoji, tc.wantRemove)
+			msg := convert[*imessage.Tapback](t, bb, wire)
+			if msg.Type != tc.wantType || msg.Emoji() != tc.wantEmoji || msg.Remove != tc.wantRemove || msg.Target != (imessage.PartRef{GUID: "target-msg", Part: 1}) {
+				t.Fatalf("unexpected tapback: got %+v (emoji=%q), want type=%d emoji=%q remove=%v", msg, msg.Emoji(), tc.wantType, tc.wantEmoji, tc.wantRemove)
 			}
 		})
 	}
@@ -3680,178 +3422,6 @@ func TestContactRefreshLoopNotifiesContactsRefreshedListener(t *testing.T) {
 	}
 }
 
-func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-
-	fb := newFakeBridge(srv.URL, "secret-pw")
-	api := New(fb)
-	bb := api.(*blueBubbles)
-
-	baseMs := time.Now().Add(-time.Minute).UnixMilli()
-	editTS := baseMs + 5000
-
-	// 1. FIFO bridge results: enqueue original then edit, ack original true, ack edit false.
-	orig1 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-orig-edit-1",
-		"isFromMe": false,
-		"text": "original",
-		"dateCreated": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs))
-	edit1 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-orig-edit-1",
-		"isFromMe": false,
-		"text": "edited",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs, editTS))
-
-	if err := bb.handleEvent(NewMessage, orig1); err != nil {
-		t.Fatalf("handleNewMessage orig1 failed: %v", err)
-	}
-	if err := bb.handleEvent(MessageUpdated, edit1); err != nil {
-		t.Fatalf("handleMessageUpdated edit1 failed: %v", err)
-	}
-
-	origMsg1 := mustRecvEvent[*imessage.Message](t, bb)
-	editMsg1 := mustRecvEvent[*imessage.Message](t, bb)
-	if origMsg1.BridgeOperationID == 0 || editMsg1.BridgeOperationID == 0 || origMsg1.BridgeOperationID == editMsg1.BridgeOperationID {
-		t.Fatalf("expected distinct non-zero operation IDs, got orig=%d edit=%d", origMsg1.BridgeOperationID, editMsg1.BridgeOperationID)
-	}
-
-	// Ack original as successful: MUST NOT consume or persist the queued edit timestamp.
-	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "$orig1", true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != "" {
-		t.Fatalf("original message ack must not persist edit timestamp, got %q", gotKV)
-	}
-
-	// Ack edit as failed: edit must remain eligible for replay.
-	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "", false)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != "" {
-		t.Fatalf("failed edit must not persist edit timestamp, got %q", gotKV)
-	}
-
-	if err := bb.handleEvent(MessageUpdated, edit1); err != nil {
-		t.Fatalf("replay handleMessageUpdated edit1 failed: %v", err)
-	}
-	if replayed, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		if replayed.GUID != "msg-orig-edit-1" || replayed.Text != "edited" || !replayed.IsEdited {
-			t.Fatalf("unexpected replayed edit: %+v", replayed)
-		}
-	} else {
-		t.Fatal("expected failed edit to remain eligible for replay")
-	}
-
-	// Ack replayed edit as successful: timestamp persists and duplicate update is suppressed.
-	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "$edit1", true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
-		t.Fatalf("expected persisted edit timestamp %d after successful replay, got %q", editTS, gotKV)
-	}
-	if err := bb.handleEvent(MessageUpdated, edit1); err != nil {
-		t.Fatalf("duplicate handleMessageUpdated edit1 failed: %v", err)
-	}
-	if dup, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		t.Fatalf("expected duplicate edit after successful replay to be suppressed, got %+v", dup)
-	}
-
-	// 2. Operation-bound ack via imessage.ReportMessageBridgeResult handles out-of-order completion.
-	orig2 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-orig-edit-2",
-		"isFromMe": false,
-		"text": "original 2",
-		"dateCreated": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs))
-	edit2 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-orig-edit-2",
-		"isFromMe": false,
-		"text": "edited 2",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs, editTS))
-
-	if err := bb.handleEvent(NewMessage, orig2); err != nil {
-		t.Fatalf("handleNewMessage orig2 failed: %v", err)
-	}
-	if err := bb.handleEvent(MessageUpdated, edit2); err != nil {
-		t.Fatalf("handleMessageUpdated edit2 failed: %v", err)
-	}
-	origMsg2 := mustRecvEvent[*imessage.Message](t, bb)
-	editMsg2 := mustRecvEvent[*imessage.Message](t, bb)
-
-	// Edit fails before original completes; edit is replayed, then original succeeds.
-	bb.MessageBridged(editMsg2, false)
-	if err := bb.handleEvent(MessageUpdated, edit2); err != nil {
-		t.Fatalf("replay handleMessageUpdated edit2 failed: %v", err)
-	}
-	var replayedEdit2 *imessage.Message
-	if got, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		replayedEdit2 = got
-	} else {
-		t.Fatal("expected edit2 to be replayed after operation-specific failure")
-	}
-	// Original succeeds now: must complete ONLY origMsg2, not replayedEdit2.
-	bb.MessageBridged(origMsg2, true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != "" {
-		t.Fatalf("late original ack must not persist replayed edit2 timestamp, got %q", gotKV)
-	}
-	bb.MessageBridged(replayedEdit2, true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
-		t.Fatalf("expected persisted edit2 timestamp %d, got %q", editTS, gotKV)
-	}
-	if err := bb.handleEvent(MessageUpdated, edit2); err != nil {
-		t.Fatalf("duplicate handleMessageUpdated edit2 failed: %v", err)
-	}
-	if dup, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		t.Fatalf("expected duplicate edit2 to be suppressed, got %+v", dup)
-	}
-
-	// 3. Original + retraction queued together: original ack must not consume retraction.
-	bb.markEdited("msg-orig-retract-1", editTS)
-	orig3 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-orig-retract-1",
-		"isFromMe": false,
-		"text": "original 3",
-		"dateCreated": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs))
-	retract3 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-orig-retract-1",
-		"isFromMe": false,
-		"dateCreated": %d,
-		"dateRetracted": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs, editTS+1000))
-	if err := bb.handleEvent(NewMessage, orig3); err != nil {
-		t.Fatalf("handleNewMessage orig3 failed: %v", err)
-	}
-	if err := bb.handleEvent(MessageUpdated, retract3); err != nil {
-		t.Fatalf("handleMessageUpdated retract3 failed: %v", err)
-	}
-	origMsg3 := mustRecvEvent[*imessage.Message](t, bb)
-	retractMsg3 := mustRecvEvent[*imessage.Message](t, bb)
-
-	bb.MessageBridged(origMsg3, true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-retract-1"); gotKV != strconv.FormatInt(editTS, 10) {
-		t.Fatalf("original ack must not delete persisted edit KV for queued retraction, got %q", gotKV)
-	}
-	bb.MessageBridged(retractMsg3, false)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-retract-1"); gotKV != strconv.FormatInt(editTS, 10) {
-		t.Fatalf("failed retraction must not delete persisted edit KV, got %q", gotKV)
-	}
-}
-
 func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 	var (
 		mu             sync.Mutex
@@ -3953,247 +3523,6 @@ func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 		if gotCreate[i].Service != want {
 			t.Fatalf("case %d (%q): expected service=%q, got %q (req=%+v)", i, gotCreate[i].Message, want, gotCreate[i].Service, gotCreate[i])
 		}
-	}
-}
-
-func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-
-	fb := newFakeBridge(srv.URL, "secret-pw")
-	api := New(fb)
-	bb := api.(*blueBubbles)
-	bb.inflightOpTTL = time.Minute
-	bb.inflightOpCap = 3
-
-	baseMs := time.Now().Add(-time.Minute).UnixMilli()
-	editTS := baseMs + 5000
-
-	// 1. Cap enforcement evicts oldest plain-message-only entries while preserving live edits.
-	editPayload := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-live-edit",
-		"isFromMe": false,
-		"text": "edited",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs, editTS))
-	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
-		t.Fatalf("handleMessageUpdated failed: %v", err)
-	}
-	mustRecvEvent[*imessage.Message](t, bb)
-
-	for i := 0; i < 6; i++ {
-		plain := json.RawMessage(fmt.Sprintf(`{
-			"guid": "msg-orphan-%d",
-			"isFromMe": false,
-			"text": "plain",
-			"dateCreated": %d,
-			"chats": [{"guid": "iMessage;-;+15551234567"}],
-			"handle": {"address": "+15551234567", "service": "iMessage"}
-		}`, i, baseMs))
-		if err := bb.handleEvent(NewMessage, plain); err != nil {
-			t.Fatalf("handleNewMessage %d failed: %v", i, err)
-		}
-		mustRecvEvent[*imessage.Message](t, bb)
-	}
-
-	bb.editedLock.Lock()
-	gotLen := len(bb.inflightOps)
-	_, hasEdit := bb.inflightOps["msg-live-edit"]
-	bb.editedLock.Unlock()
-	if gotLen > 3 {
-		t.Fatalf("expected inflightOps to stay bounded at cap 3, got %d", gotLen)
-	}
-	if !hasEdit {
-		t.Fatal("expected live edit entry to be preserved when evicting plain-message orphans")
-	}
-
-	// 2. Expired plain-message orphan is pruned before legacy FIFO SendMessageBridgeResult.
-	bb.editedLock.Lock()
-	bb.inflightOps["msg-ttl-fifo"] = []inflightMessageOp{
-		{id: 999001, kind: inflightOpMessage, enqueuedAt: time.Now().Add(-2 * time.Minute)},
-	}
-	bb.editedLock.Unlock()
-
-	editTTLPayload := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-ttl-fifo",
-		"isFromMe": false,
-		"text": "fresh edit",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs, editTS))
-	if err := bb.handleEvent(MessageUpdated, editTTLPayload); err != nil {
-		t.Fatalf("handleMessageUpdated ttl failed: %v", err)
-	}
-	mustRecvEvent[*imessage.Message](t, bb)
-
-	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-ttl-fifo", "$evt-ttl", true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-ttl-fifo"); gotKV != strconv.FormatInt(editTS, 10) {
-		t.Fatalf("expected expired orphan to be pruned so fresh edit is acked, got KV=%q", gotKV)
-	}
-
-	// 3. Batch eviction at cap=20 evicts 10% (2 oldest plain entries) in one pass while keeping live edits.
-	bb.editedLock.Lock()
-	bb.inflightOps = make(map[string][]inflightMessageOp)
-	bb.inflightOpCap = 20
-	bb.editedLock.Unlock()
-
-	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
-		t.Fatalf("handleMessageUpdated batch test failed: %v", err)
-	}
-	mustRecvEvent[*imessage.Message](t, bb)
-	for i := 0; i < 20; i++ {
-		plain := json.RawMessage(fmt.Sprintf(`{
-			"guid": "msg-batch-%d",
-			"isFromMe": false,
-			"text": "plain",
-			"dateCreated": %d,
-			"chats": [{"guid": "iMessage;-;+15551234567"}],
-			"handle": {"address": "+15551234567", "service": "iMessage"}
-		}`, i, baseMs))
-		if err := bb.handleEvent(NewMessage, plain); err != nil {
-			t.Fatalf("handleNewMessage batch %d failed: %v", i, err)
-		}
-		mustRecvEvent[*imessage.Message](t, bb)
-	}
-	bb.editedLock.Lock()
-	batchLen := len(bb.inflightOps)
-	_, hasBatchEdit := bb.inflightOps["msg-live-edit"]
-	_, hasOldest0 := bb.inflightOps["msg-batch-0"]
-	_, hasOldest1 := bb.inflightOps["msg-batch-1"]
-	bb.editedLock.Unlock()
-	if batchLen != 19 {
-		t.Fatalf("expected 10%% batch eviction (20 -> 18 + 1 new = 19), got %d", batchLen)
-	}
-	if !hasBatchEdit || hasOldest0 || hasOldest1 {
-		t.Fatalf("expected live edit preserved and oldest 2 plain entries evicted: edit=%v b0=%v b1=%v", hasBatchEdit, hasOldest0, hasOldest1)
-	}
-}
-
-func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-
-	fb := newFakeBridge(srv.URL, "secret-pw")
-	api := New(fb)
-	bb := api.(*blueBubbles)
-
-	baseMs := time.Now().Add(-20 * time.Minute).UnixMilli()
-	editTS := baseMs + 5000
-
-	// 1. Age a queued edit past the 10-minute default TTL, then report exact success with its BridgeOperationID.
-	editPayload := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-aged-edit-1",
-		"isFromMe": false,
-		"text": "slowly bridged edit",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs, editTS))
-	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
-		t.Fatalf("handleMessageUpdated failed: %v", err)
-	}
-	editMsg := mustRecvEvent[*imessage.Message](t, bb)
-	if editMsg.BridgeOperationID == 0 || editMsg.BridgeEditTimestamp != editTS {
-		t.Fatalf("expected operation metadata on queued edit, got opID=%d editTS=%d", editMsg.BridgeOperationID, editMsg.BridgeEditTimestamp)
-	}
-
-	// Age the tracking entry by 11 minutes (> defaultInflightOpTTL of 10m).
-	bb.editedLock.Lock()
-	bb.inflightOps["msg-aged-edit-1"][0].enqueuedAt = time.Now().Add(-11 * time.Minute)
-	bb.editedLock.Unlock()
-
-	bb.MessageBridged(editMsg, true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
-		t.Fatalf("expected aged edit ack to persist timestamp %d, got %q", editTS, gotKV)
-	}
-	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
-		t.Fatalf("replay handleMessageUpdated failed: %v", err)
-	}
-	if dup, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		t.Fatalf("expected acknowledged aged edit to be suppressed on replay, got %+v", dup)
-	}
-
-	// 2. Even if the tracking entry was already evicted before ack, exact success still persists and suppresses replay.
-	editPayload2 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-evicted-edit-2",
-		"isFromMe": false,
-		"text": "evicted tracking edit",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs, editTS))
-	if err := bb.handleEvent(MessageUpdated, editPayload2); err != nil {
-		t.Fatalf("handleMessageUpdated 2 failed: %v", err)
-	}
-	editMsg2 := mustRecvEvent[*imessage.Message](t, bb)
-	bb.editedLock.Lock()
-	delete(bb.inflightOps, "msg-evicted-edit-2")
-	bb.editedLock.Unlock()
-
-	bb.MessageBridged(editMsg2, true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-evicted-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
-		t.Fatalf("expected evicted edit ack to persist timestamp %d, got %q", editTS, gotKV)
-	}
-	if err := bb.handleEvent(MessageUpdated, editPayload2); err != nil {
-		t.Fatalf("replay handleMessageUpdated 2 failed: %v", err)
-	}
-	if dup, ok := recvEvent[*imessage.Message](bb, nil); ok {
-		t.Fatalf("expected acknowledged evicted edit to be suppressed on replay, got %+v", dup)
-	}
-
-	// 3. An expired plain original ack must NOT disturb a newer queued edit for the same GUID.
-	origPayload3 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-aged-orig-3",
-		"isFromMe": false,
-		"text": "original",
-		"dateCreated": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs))
-	editPayload3 := json.RawMessage(fmt.Sprintf(`{
-		"guid": "msg-aged-orig-3",
-		"isFromMe": false,
-		"text": "edited",
-		"dateCreated": %d,
-		"dateEdited": %d,
-		"chats": [{"guid": "iMessage;-;+15551234567"}],
-		"handle": {"address": "+15551234567", "service": "iMessage"}
-	}`, baseMs, editTS))
-	if err := bb.handleEvent(NewMessage, origPayload3); err != nil {
-		t.Fatalf("handleNewMessage 3 failed: %v", err)
-	}
-	origMsg3 := mustRecvEvent[*imessage.Message](t, bb)
-	bb.editedLock.Lock()
-	bb.inflightOps["msg-aged-orig-3"][0].enqueuedAt = time.Now().Add(-11 * time.Minute)
-	bb.editedLock.Unlock()
-	if err := bb.handleEvent(MessageUpdated, editPayload3); err != nil {
-		t.Fatalf("handleMessageUpdated 3 failed: %v", err)
-	}
-	editMsg3 := mustRecvEvent[*imessage.Message](t, bb)
-
-	// Expired original acks true -> must NOT persist or pop editMsg3.
-	bb.MessageBridged(origMsg3, true)
-	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-orig-3"); gotKV != "" {
-		t.Fatalf("expired original ack must not persist newer edit timestamp, got %q", gotKV)
-	}
-	// editMsg3 fails -> must remain replayable.
-	bb.MessageBridged(editMsg3, false)
-	if err := bb.handleEvent(MessageUpdated, editPayload3); err != nil {
-		t.Fatalf("replay handleMessageUpdated 3 failed: %v", err)
-	}
-	if _, ok := recvEvent[*imessage.Message](bb, nil); !ok {
-		t.Fatal("expected failed editMsg3 to remain replayable after expired original ack")
 	}
 }
 
@@ -4383,73 +3712,6 @@ func TestMatchHandleToContactPrefersExactOverSuffixInBothOrders(t *testing.T) {
 	}
 }
 
-func TestEvictedEditAckAfterRetractionDoesNotRepersistEdit(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-
-	fb := newFakeBridge(srv.URL, "secret-pw")
-	api := New(fb)
-	bb := api.(*blueBubbles)
-
-	const guid = "msg-evicted-edit-then-retract"
-	editTS := time.Now().Add(-time.Minute).UnixMilli()
-
-	// 1. Older edit is queued, then its tracking entry is evicted (TTL/cap) before a newer
-	//    retraction for the same GUID is queued and completes successfully.
-	editOpID := bb.registerInflightOp(guid, inflightOpEdit, editTS)
-	bb.editedLock.Lock()
-	delete(bb.inflightOps, guid)
-	bb.editedLock.Unlock()
-	retractOpID := bb.registerInflightOp(guid, inflightOpRetraction, 0)
-	if retractOpID <= editOpID {
-		t.Fatalf("expected retraction op ID %d to be newer than edit op ID %d", retractOpID, editOpID)
-	}
-	bb.MessageBridged(&imessage.Message{GUID: guid, IsRetracted: true, BridgeOperationID: retractOpID}, true)
-
-	// 2. Late exact-operation ack for the evicted older edit arrives with success.
-	bb.MessageBridged(&imessage.Message{GUID: guid, BridgeOperationID: editOpID, BridgeEditTimestamp: editTS}, true)
-
-	bb.editedLock.Lock()
-	_, hasLastEdited := bb.lastEdited[guid]
-	bb.editedLock.Unlock()
-	if hasLastEdited {
-		t.Fatal("expected late evicted edit ack not to re-populate lastEdited after a newer retraction")
-	}
-	if gotKV := fb.GetKV(kvEditedPrefix + guid); gotKV != "" {
-		t.Fatalf("expected late evicted edit ack not to re-persist edit timestamp, got %q", gotKV)
-	}
-
-	// 3. An edit newer than the retraction is still honored.
-	newerEditTS := editTS + 1000
-	newerEditOpID := bb.registerInflightOp(guid, inflightOpEdit, newerEditTS)
-	bb.MessageBridged(&imessage.Message{GUID: guid, BridgeOperationID: newerEditOpID, BridgeEditTimestamp: newerEditTS}, true)
-	if gotKV := fb.GetKV(kvEditedPrefix + guid); gotKV != strconv.FormatInt(newerEditTS, 10) {
-		t.Fatalf("expected newer edit after retraction to persist %d, got %q", newerEditTS, gotKV)
-	}
-
-	// 4. Tombstones are bounded by TTL and cap.
-	bb.editedLock.Lock()
-	bb.retractedOps[guid] = retractionTombstone{opID: retractOpID, completedAt: time.Now().Add(-2 * defaultRetractionTombstoneTTL)}
-	superseded := bb.supersededByRetractionLocked(guid, editOpID, time.Now())
-	_, stillTracked := bb.retractedOps[guid]
-	bb.inflightOpCap = 2
-	now := time.Now()
-	for i := 0; i < 5; i++ {
-		bb.recordRetractionTombstoneLocked(fmt.Sprintf("msg-tomb-%d", i), uint64(1000+i), now.Add(time.Duration(i)*time.Millisecond))
-	}
-	tombLen := len(bb.retractedOps)
-	_, hasNewest := bb.retractedOps["msg-tomb-4"]
-	bb.editedLock.Unlock()
-	if superseded || stillTracked {
-		t.Fatalf("expected expired tombstone to be ignored and dropped, superseded=%v tracked=%v", superseded, stillTracked)
-	}
-	if tombLen > 2 || !hasNewest {
-		t.Fatalf("expected tombstones bounded at cap 2 keeping newest, got len=%d hasNewest=%v", tombLen, hasNewest)
-	}
-}
-
 // removeTestFile deletes a file a test created, failing the test if it can't.
 func removeTestFile(t *testing.T, path string) {
 	t.Helper()
@@ -4515,6 +3777,16 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 					Chats:       []Chat{{GUID: chatGUID}},
 				},
 			})
+		case "/api/v1/message/msg-retract-early/unsend":
+			// A plain retraction whose echo arrives before the HTTP response.
+			earlyEcho := json.RawMessage(fmt.Sprintf(`{"guid":"msg-retract-early","isFromMe":true,"text":"","dateCreated":%d,"dateRetracted":%d,"chats":[{"guid":%q}]}`, baseMs, unsend4TS, chatGUID))
+			if err := bb.handleEvent(MessageUpdated, earlyEcho); err != nil {
+				t.Errorf("early retraction echo failed: %v", err)
+			}
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
+				Status: 200,
+				Data:   Message{GUID: "msg-retract-early", DateCreated: baseMs, DateRetracted: unsend4TS, IsFromMe: true, Chats: []Chat{{GUID: chatGUID}}},
+			})
 		case "/api/v1/message/msg-unsend-fail/unsend":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"status":500,"message":"unsend failed"}`))
@@ -4546,7 +3818,7 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 	triggerEarlyEcho.Store(true)
 
 	// Case 1: HTTP response carries empty edit + dateEdited; follow-up WS event is suppressed.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-resp", 0); err != nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-resp", 0, true); err != nil {
 		t.Fatalf("UnsendMessage resp failed: %v", err)
 	}
 	echo1 := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-resp","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"dateDelivered":%d,"chats":[{"guid":%q}]}`, baseMs, unsend1TS, baseMs+1000, chatGUID))
@@ -4555,12 +3827,12 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 	}
 
 	// Case 2: WS empty edit arrives before HTTP response completes; suppressed and persisted.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-early", 0); err != nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-early", 0, true); err != nil {
 		t.Fatalf("UnsendMessage early failed: %v", err)
 	}
 
 	// Case 3: HTTP response still has non-empty text; follow-up empty-edit WS event consumes echo.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-stale-resp", 0); err != nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-stale-resp", 0, true); err != nil {
 		t.Fatalf("UnsendMessage stale-resp failed: %v", err)
 	}
 	echo3 := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-stale-resp","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":%q}]}`, baseMs, unsend3TS, chatGUID))
@@ -4568,49 +3840,63 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 		t.Fatalf("handleEvent echo3 failed: %v", err)
 	}
 
+	// Case 3b: a retraction echo that arrives before the HTTP response.
+	if _, err := bb.UnsendMessage(chatGUID, "msg-retract-early", 0, true); err != nil {
+		t.Fatalf("UnsendMessage retract-early failed: %v", err)
+	}
+
 	select {
 	case evt := <-bb.events:
 		t.Fatalf("expected all own unsend echoes (and receipts) to be suppressed, got %#v", evt)
 	default:
 	}
-	for guid, wantTS := range map[string]int64{
-		"msg-unsend-resp":       unsend1TS,
-		"msg-unsend-early":      unsend2TS,
-		"msg-unsend-stale-resp": unsend3TS,
-	} {
-		if got := fb.GetKV(kvEditedPrefix + guid); got != strconv.FormatInt(wantTS, 10) {
-			t.Fatalf("%s: expected persisted edit TS %d, got %q", guid, wantTS, got)
+	for _, guid := range []string{"msg-unsend-resp", "msg-unsend-early", "msg-unsend-stale-resp"} {
+		if got := fb.GetKV(imessage.LastEditKey(guid)); got != "" {
+			t.Fatalf("%s: expected unsend echo not to record an edit, got %q", guid, got)
 		}
 	}
 
-	// A reconnect catch-up whose window still covers DateCreated (with empty DB,
-	// since Matrix redaction deleted the rows) must not re-enqueue any of them.
+	// BlueBubbles repeats updated-message for delivery and read updates. The
+	// pending echo is gone by now, so the durable record must suppress them.
+	if err := bb.handleEvent(MessageUpdated, echo1); err != nil {
+		t.Fatalf("handleEvent repeated echo1 failed: %v", err)
+	}
+	if msg, ok := recvMessage(bb, nil); ok {
+		t.Fatalf("expected a repeated echo of an own unsend to be suppressed, got %#v", msg)
+	}
+
+	// Reconnect catch-up, before and after a restart, must not replay them
+	// either: the portal may be gone, and routing could recreate its room.
 	catchUpMsgs = []Message{
 		{GUID: "msg-unsend-resp", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend1TS, Chats: []Chat{{GUID: chatGUID}}},
 		{GUID: "msg-unsend-early", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend2TS, Chats: []Chat{{GUID: chatGUID}}},
 		{GUID: "msg-unsend-stale-resp", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend3TS, Chats: []Chat{{GUID: chatGUID}}},
 	}
-	bb.runReconnectCatchUp(now.Add(-time.Minute))
-	select {
-	case evt := <-bb.events:
-		t.Fatalf("expected catch-up not to replay handled empty-edit unsends, got %#v", evt)
-	default:
+	restarted := New(fb).(*blueBubbles)
+	for _, conn := range []*blueBubbles{bb, restarted} {
+		conn.runReconnectCatchUp(now.Add(-time.Minute))
+		if msg, ok := recvMessage(conn, nil); ok {
+			t.Fatalf("expected catch-up not to replay own unsends, got %#v", msg)
+		}
 	}
 
 	// Case 4: Failed UnsendMessage must forget the pending echo so a later unsend is not swallowed.
-	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-fail", 0); err == nil {
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-fail", 0, true); err == nil {
 		t.Fatal("expected failed UnsendMessage to return error")
 	}
 	laterUnsend := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-fail","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":%q}]}`, baseMs, unsend4TS, chatGUID))
 	if err := bb.handleEvent(MessageUpdated, laterUnsend); err != nil {
 		t.Fatalf("handleEvent laterUnsend failed: %v", err)
 	}
-	if msg, ok := recvEvent[*imessage.Message](bb, nil); !ok || msg.GUID != "msg-unsend-fail" || !msg.IsEdited {
-		t.Fatalf("expected empty edit after failed UnsendMessage not to be suppressed, got ok=%v msg=%+v", ok, msg)
+	if msg := mustRecvMessage[*imessage.Unsend](t, bb); msg.GUID != "msg-unsend-fail" {
+		t.Fatalf("expected empty edit after failed UnsendMessage not to be suppressed, got %+v", msg)
 	}
 }
 
-func TestEmptyEditAckPreventsCatchUpReplayWithinOverlapWindow(t *testing.T) {
+// TestEmptyEditsAreUnsendsLiveAndInCatchUp checks that an empty-content edit
+// (how some macOS versions unsend) is forwarded only as an Unsend, both live
+// and when catch-up replays it, so the portal has one idempotent path for it.
+func TestEmptyEditsAreUnsendsLiveAndInCatchUp(t *testing.T) {
 	const chatGUID = "iMessage;-;+15551234568"
 	now := time.Now()
 	createdMs := now.Add(-30 * time.Second).UnixMilli()
@@ -4656,7 +3942,6 @@ func TestEmptyEditAckPreventsCatchUpReplayWithinOverlapWindow(t *testing.T) {
 
 	bb, _ := newTestConnector(t, srv.URL)
 
-	// Deliver both remote empty edits over WS: acknowledge one as succeeded and one as failed.
 	for _, m := range msgs {
 		raw, err := json.Marshal(m)
 		if err != nil {
@@ -4666,28 +3951,57 @@ func TestEmptyEditAckPreventsCatchUpReplayWithinOverlapWindow(t *testing.T) {
 			t.Fatalf("handleEvent %s: %v", m.GUID, err)
 		}
 	}
-	msg1, ok1 := recvEvent[*imessage.Message](bb, nil)
-	msg2, ok2 := recvEvent[*imessage.Message](bb, nil)
-	if !ok1 || !ok2 {
-		t.Fatalf("expected both remote empty edits to be enqueued, got ok1=%v ok2=%v", ok1, ok2)
+	for _, m := range msgs {
+		if got := mustRecvMessage[*imessage.Unsend](t, bb); got.GUID != m.GUID {
+			t.Fatalf("expected live unsend of %s, got %+v", m.GUID, got)
+		}
 	}
-	bb.MessageBridged(msg1, true)
-	bb.MessageBridged(msg2, false)
+	if evt, ok := recvEvent[imessage.Event](bb, nil); ok {
+		t.Fatalf("expected no receipts for empty-edit unsends, got %#v", evt)
+	}
 
-	// Reconnect catch-up whose since window still covers DateCreated and whose DB
-	// has no rows for either GUID must skip the acknowledged empty edit but retry the failed one.
 	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	replayed := make(map[string]bool)
+	for range msgs {
+		replayed[mustRecvMessage[*imessage.Unsend](t, bb).GUID] = true
+	}
+	for _, m := range msgs {
+		if !replayed[m.GUID] {
+			t.Fatalf("expected catch-up unsend of %s, got %v", m.GUID, replayed)
+		}
+	}
+}
 
-	replayed, ok := recvEvent[*imessage.Message](bb, nil)
-	if !ok {
-		t.Fatal("expected failed empty edit to be retried by catch-up")
+// Unsending one part of a message from Matrix (e.g. one photo of several)
+// leaves the message in place, so a later unsend of the whole message from
+// iMessage must still be bridged.
+func TestPartUnsendFromMatrixDoesNotSuppressLaterUnsend(t *testing.T) {
+	const chatGUID = "iMessage;-;+15551234569"
+	baseMs := time.Now().Add(-time.Minute).UnixMilli()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/message/msg-album/unsend" {
+			http.NotFound(w, r)
+			return
+		}
+		// The caption is still there: only one part was unsent.
+		_ = json.NewEncoder(w).Encode(apiResponse[Message]{
+			Status: 200,
+			Data:   Message{GUID: "msg-album", IsFromMe: true, Text: "caption", DateCreated: baseMs, DateEdited: baseMs + 1000, Chats: []Chat{{GUID: chatGUID}}},
+		})
+	}))
+	defer srv.Close()
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+
+	if _, err := bb.UnsendMessage(chatGUID, "msg-album", 1, false); err != nil {
+		t.Fatalf("UnsendMessage failed: %v", err)
 	}
-	if replayed.GUID != "remote-empty-failed" {
-		t.Fatalf("expected only remote-empty-failed to be replayed, got %s", replayed.GUID)
+	// Right after the response, the rest is unsent from iMessage.
+	retraction := json.RawMessage(fmt.Sprintf(`{"guid":"msg-album","isFromMe":true,"text":"","dateCreated":%d,"dateRetracted":%d,"chats":[{"guid":%q}]}`, baseMs, baseMs+60000, chatGUID))
+	if err := bb.handleEvent(MessageUpdated, retraction); err != nil {
+		t.Fatalf("handleEvent failed: %v", err)
 	}
-	select {
-	case extra := <-bb.events:
-		t.Fatalf("expected acknowledged empty edit not to be replayed, got %#v", extra)
-	default:
+	if msg := mustRecvMessage[*imessage.Unsend](t, bb); msg.GUID != "msg-album" {
+		t.Fatalf("expected the later unsend to be bridged, got %+v", msg)
 	}
 }

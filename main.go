@@ -247,10 +247,6 @@ func (br *IMBridge) DeleteKV(key string)                          { br.DB.KV.Del
 func (br *IMBridge) IsCaptionInMessage() bool                     { return br.Config.Bridge.CaptionInMessage }
 func (br *IMBridge) IsPeriodicSyncEnabled() bool                  { return br.Config.Bridge.PeriodicSync }
 
-func (br *IMBridge) DeleteKVPrefixOlderThan(prefix string, cutoff int64) (int64, error) {
-	return br.DB.KV.DeletePrefixOlderThan(prefix, cutoff)
-}
-
 const BridgeStatusConnected = "CONNECTED"
 
 func (br *IMBridge) SendBridgeStatus(state imessage.BridgeStatus) {

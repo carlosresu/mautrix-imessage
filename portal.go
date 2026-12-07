@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -575,9 +576,8 @@ func (portal *Portal) handleDrainedEvent(evt imessage.Event, target *Portal) {
 		}
 		target = next
 	}
-	if msg, ok := evt.(*imessage.Message); ok {
-		msg.CleanupTempAttachments()
-		portal.bridge.IM.MessageBridged(msg, false)
+	if msg, ok := evt.(imessage.MessageEvent); ok {
+		imessage.RemoveTempFiles(msg.Message)
 	}
 }
 
@@ -886,9 +886,9 @@ func (portal *Portal) handleMessageLoop() {
 		case evt := <-portal.Events:
 			start = time.Now()
 			switch evt := evt.(type) {
-			case *imessage.Message:
+			case imessage.MessageEvent:
 				thing = "iMessage"
-				portal.HandleiMessage(evt)
+				portal.HandleiMessage(evt.Message)
 			case *imessage.ReadReceipt:
 				thing = "read receipt"
 				portal.HandleiMessageReadReceipt(evt)
@@ -1751,15 +1751,13 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 		resp, err = portal.bridge.IM.EditMessage(portal.GUID, editedMessage.GUID, msg.Body, editedMessage.Part)
 	}
 
-	metadata, _ := evt.Content.Raw["com.beeper.message_metadata"].(imessage.MessageMetadata)
-
 	if (msg.MsgType == event.MsgText || msg.MsgType == event.MsgNotice || msg.MsgType == event.MsgEmote) && !wasEdit {
 		if msg.MsgType == event.MsgEmote {
 			msg.Body = "/me " + msg.Body
 		}
-		resp, err = portal.bridge.IM.SendMessage(portal.GUID, msg.Body, messageReplyID, messageReplyPart, metadata)
+		resp, err = portal.bridge.IM.SendMessage(portal.GUID, msg.Body, messageReplyID, messageReplyPart)
 	} else if len(msg.URL) > 0 || msg.File != nil {
-		resp, err = portal.handleMatrixMedia(msg, evt, messageReplyID, messageReplyPart, metadata)
+		resp, err = portal.handleMatrixMedia(msg, evt, messageReplyID, messageReplyPart)
 	}
 
 	if err != nil {
@@ -1809,7 +1807,7 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 	}
 }
 
-func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *event.Event, messageReplyID string, messageReplyPart int, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *event.Event, messageReplyID string, messageReplyPart int) (*imessage.SendResponse, error) {
 	var url id.ContentURI
 	var file *event.EncryptedFileInfo
 	var err error
@@ -1861,14 +1859,14 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 			hasUsableThumbnail = err == nil && !url.IsEmpty()
 		}
 		if !hasUsableThumbnail {
-			return portal.bridge.IM.SendMessage(portal.GUID, caption, messageReplyID, messageReplyPart, metadata)
+			return portal.bridge.IM.SendMessage(portal.GUID, caption, messageReplyID, messageReplyPart)
 		}
 	}
 
-	return portal.handleMatrixMediaDirect(url, file, filename, caption, evt, messageReplyID, messageReplyPart, metadata)
+	return portal.handleMatrixMediaDirect(url, file, filename, caption, evt, messageReplyID, messageReplyPart)
 }
 
-func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.EncryptedFileInfo, filename, caption string, evt *event.Event, messageReplyID string, messageReplyPart int, metadata imessage.MessageMetadata) (resp *imessage.SendResponse, err error) {
+func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.EncryptedFileInfo, filename, caption string, evt *event.Event, messageReplyID string, messageReplyPart int) (resp *imessage.SendResponse, err error) {
 	var data []byte
 	data, err = portal.MainIntent().DownloadBytes(url)
 	if err != nil {
@@ -1928,7 +1926,7 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
-	resp, err = portal.bridge.IM.SendFile(portal.GUID, caption, filename, filePath, messageReplyID, messageReplyPart, mimeType, isVoiceMemo, metadata)
+	resp, err = portal.bridge.IM.SendFile(portal.GUID, caption, filename, filePath, messageReplyID, messageReplyPart, mimeType, isVoiceMemo)
 	return
 }
 
@@ -2147,14 +2145,18 @@ func (portal *Portal) HandleMatrixRedaction(evt *event.Event) {
 		}
 		portal.log.Debugln("Starting handling of Matrix redaction of text", evt.ID)
 
-		var err error
-		_, err = portal.bridge.IM.UnsendMessage(portal.GUID, redactedText.GUID, redactedText.Part)
+		_, err := portal.bridge.IM.UnsendMessage(portal.GUID, redactedText.GUID, redactedText.Part, portal.isLastBridgedPart(redactedText))
 
 		if err != nil {
 			portal.log.Errorfln("Failed to send unsend of message %s/%d: %v", redactedText.GUID, redactedText.Part, err)
 			portal.bridge.SendMessageErrorCheckpoint(evt, status.MsgStepRemote, err, true, 0)
 		} else {
-			redactedText.Delete()
+			// Delete only this part: the message's other parts stay on Matrix.
+			if err := redactedText.DeletePart(); err != nil {
+				// DeletePart logged it. The stale row only makes a later
+				// redaction of this event unsend the part again.
+				portal.log.Debugfln("Keeping mapping of redacted part %s/%d", redactedText.GUID, redactedText.Part)
+			}
 			portal.log.Debugfln("Handled Matrix redaction %s of iMessage message %s/%d", evt.ID, redactedText.GUID, redactedText.Part)
 			portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
 		}
@@ -2163,15 +2165,25 @@ func (portal *Portal) HandleMatrixRedaction(evt *event.Event) {
 	portal.sendUnsupportedCheckpoint(evt, status.MsgStepRemote, fmt.Errorf("can't redact unknown event"))
 }
 
-func (portal *Portal) UpdateAvatar(attachment *imessage.Attachment, intent *appservice.IntentAPI) *id.EventID {
-	if attachment.IsTemp && attachment.PathOnDisk != "" {
-		defer func() {
-			if err := attachment.Delete(); err != nil {
-				portal.log.Warnfln("Failed to delete temp avatar attachment: %v", err)
-			}
-		}()
+// isLastBridgedPart reports whether part is the only part of its message
+// left on Matrix. If the parts can't be read, it reports false.
+func (portal *Portal) isLastBridgedPart(part *database.Message) bool {
+	parts, err := portal.bridge.DB.Message.GetAllByGUID(portal.GUID, part.GUID)
+	if err != nil {
+		portal.log.Warnfln("Failed to get parts of %s: %v", part.GUID, err)
+		return false
 	}
-	data, err := attachment.Read()
+	for _, other := range parts {
+		if other.Part != part.Part && other.MXID != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (portal *Portal) UpdateAvatar(file *imessage.LocalFile, intent *appservice.IntentAPI) *id.EventID {
+	defer file.Remove()
+	data, err := file.Read()
 	if err != nil {
 		portal.log.Errorfln("Failed to read avatar attachment: %v", err)
 		return nil
@@ -2182,7 +2194,7 @@ func (portal *Portal) UpdateAvatar(attachment *imessage.Attachment, intent *apps
 		return nil
 	}
 	portal.AvatarHash = &hash
-	uploadResp, err := intent.UploadBytes(data, attachment.GetMimeType())
+	uploadResp, err := intent.UploadBytes(data, file.DetectMimeType())
 	if err != nil {
 		portal.AvatarHash = nil
 		portal.log.Errorfln("Failed to upload avatar attachment: %v", err)
@@ -2207,10 +2219,12 @@ func (portal *Portal) UpdateAvatar(attachment *imessage.Attachment, intent *apps
 	return nil
 }
 
-func (portal *Portal) isDuplicate(dbMessage *database.Message, msg *imessage.Message) bool {
-	dedupKey := msg.Text
-	if len(msg.Attachments) == 1 && msg.Attachments[0] != nil {
-		dedupKey = msg.Attachments[0].FileName
+// isDuplicate reports whether msg is the echo of a message sent from Matrix,
+// and if so stores it under the Matrix event.
+func (portal *Portal) isDuplicate(dbMessage *database.Message, msg *imessage.Text) bool {
+	dedupKey := msg.Body
+	if len(msg.Attachments) == 1 {
+		dedupKey = msg.Attachments[0].Name()
 	}
 	portal.messageDedupLock.Lock()
 	if portal.messageDedup == nil {
@@ -2239,17 +2253,16 @@ func (portal *Portal) isDuplicate(dbMessage *database.Message, msg *imessage.Mes
 	return false
 }
 
-func (portal *Portal) handleIMAvatarChange(msg *imessage.Message, intent *appservice.IntentAPI) *id.EventID {
-	switch msg.GroupActionType { //nolint:exhaustive // stage 4 splits GroupActionType into MemberChange/AvatarChange
-	case imessage.GroupActionSetAvatar:
-		if len(msg.Attachments) == 1 {
-			return portal.UpdateAvatar(msg.Attachments[0], intent)
-		}
-		portal.log.Debugfln("Unexpected number of attachments (%d) in set avatar group action", len(msg.Attachments))
-	case imessage.GroupActionRemoveAvatar:
+func (portal *Portal) handleIMAvatarChange(msg *imessage.AvatarChange, intent *appservice.IntentAPI) *id.EventID {
+	switch avatar := msg.Avatar.(type) {
+	case nil:
 		portal.zlog.Warn().Msg("Removing group avatars is not supported at this time")
-	default:
-		portal.log.Warnfln("Unexpected group action type %d in avatar change item", msg.GroupActionType)
+	case *imessage.LocalFile:
+		return portal.UpdateAvatar(avatar, intent)
+	case *imessage.FailedDownload:
+		portal.log.Errorfln("Failed to download new group avatar in %s: %s", msg.GUID, avatar.Err)
+	case *imessage.AttachmentStub:
+		portal.log.Warnfln("New group avatar in %s wasn't downloaded", msg.GUID)
 	}
 	return nil
 }
@@ -2287,48 +2300,43 @@ func (portal *Portal) setMembership(inviter *appservice.IntentAPI, puppet *Puppe
 	return &resp.EventID
 }
 
-func (portal *Portal) handleIMMemberChange(msg *imessage.Message, dbMessage *database.Message, intent *appservice.IntentAPI) *id.EventID {
-	if len(msg.Target.LocalID) == 0 {
-		portal.log.Debugfln("Ignoring member change item with empty target")
-		return nil
-	}
-	puppet := portal.bridge.GetPuppetByLocalID(msg.Target.LocalID)
+func (portal *Portal) handleIMMemberChange(msg *imessage.MemberChange, intent *appservice.IntentAPI) *id.EventID {
+	puppet := portal.bridge.GetPuppetByLocalID(msg.Member.LocalID)
 	puppet.Sync()
-	switch msg.GroupActionType { //nolint:exhaustive // stage 4 splits GroupActionType into MemberChange/AvatarChange
-	case imessage.GroupActionAddUser:
-		return portal.setMembership(intent, puppet, event.MembershipJoin, dbMessage.Timestamp)
-	case imessage.GroupActionRemoveUser:
-		return portal.setMembership(intent, puppet, event.MembershipLeave, dbMessage.Timestamp)
-	default:
-		portal.log.Warnfln("Unexpected group action type %d in member change item", msg.GroupActionType)
+	membership := event.MembershipJoin
+	switch msg.Action {
+	case imessage.MemberAdded:
+	case imessage.MemberRemoved:
+		membership = event.MembershipLeave
 	}
-	return nil
+	return portal.setMembership(intent, puppet, membership, msg.Time.UnixMilli())
 }
 
-func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessage.Attachment, intent *appservice.IntentAPI) (*event.MessageEventContent, map[string]interface{}, error) {
-	if attach.IsTemp {
-		defer func() {
-			if attach.PathOnDisk == "" {
-				return
-			}
-			err := attach.Delete()
-			if err != nil {
-				portal.log.Warnfln("Failed to delete attachment in %s: %v", msg.GUID, err)
-			}
-		}()
+// convertIMAttachment uploads att and returns its Matrix content. It deletes
+// the downloaded temp file.
+func (portal *Portal) convertIMAttachment(guid string, att imessage.Attachment, isAudioMessage bool, intent *appservice.IntentAPI) (*event.MessageEventContent, map[string]interface{}, error) {
+	var file *imessage.LocalFile
+	switch att := att.(type) {
+	case *imessage.LocalFile:
+		file = att
+	case *imessage.FailedDownload:
+		return nil, nil, fmt.Errorf("failed to download attachment: %s", att.Err)
+	case *imessage.AttachmentStub:
+		return nil, nil, errors.New("attachment wasn't downloaded")
 	}
-	data, err := attach.Read()
+	defer file.Remove()
+	data, err := file.Read()
 	if err != nil {
-		portal.log.Errorfln("Failed to read attachment in %s: %v", msg.GUID, err)
+		portal.log.Errorfln("Failed to read attachment in %s: %v", guid, err)
 		return nil, nil, fmt.Errorf("failed to read attachment: %w", err)
 	}
 
-	mimeType := attach.GetMimeType()
-	fileName := attach.GetFileName()
+	mimeType := file.DetectMimeType()
+	fileName := file.FileName
 	extraContent := map[string]interface{}{}
 	var audioDuration int
 
-	if msg.IsAudioMessage {
+	if isAudioMessage {
 		inputMime := mimeType
 		if inputMime == "" || inputMime == "application/octet-stream" {
 			inputMime = "audio/x-caf"
@@ -2345,7 +2353,7 @@ func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessag
 					audioMeta["waveform"] = waveform
 				}
 			} else {
-				portal.log.Warnfln("Failed to extract voice metadata for %s: %v", msg.GUID, metaErr)
+				portal.log.Warnfln("Failed to extract voice metadata for %s: %v", guid, metaErr)
 			}
 			extraContent["org.matrix.msc1767.audio"] = audioMeta
 			extraContent["org.matrix.msc3245.voice"] = map[string]interface{}{}
@@ -2374,12 +2382,12 @@ func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessag
 		ContentBytes: data,
 		ContentType:  uploadMime,
 	}
-	mxc, err := portal.uploadMedia(intent, req, msg.GUID)
+	mxc, err := portal.uploadMedia(intent, req, guid)
 	if err != nil {
 		if portal.bridge.Config.Homeserver.AsyncMedia {
-			portal.log.Errorfln("Failed to asynchronously upload attachment in %s: %v", msg.GUID, err)
+			portal.log.Errorfln("Failed to asynchronously upload attachment in %s: %v", guid, err)
 		} else {
-			portal.log.Errorfln("Failed to upload attachment in %s: %v", msg.GUID, err)
+			portal.log.Errorfln("Failed to upload attachment in %s: %v", guid, err)
 		}
 		return nil, nil, err
 	}
@@ -2416,11 +2424,11 @@ type ConvertedMessage struct {
 	Extra   map[string]any
 }
 
-func (portal *Portal) convertIMAttachments(msg *imessage.Message, intent *appservice.IntentAPI) []*ConvertedMessage {
-	converted := make([]*ConvertedMessage, len(msg.Attachments))
-	for index, attach := range msg.Attachments {
-		portal.log.Debugfln("Converting iMessage attachment %s.%d", msg.GUID, index)
-		content, extra, err := portal.convertIMAttachment(msg, attach, intent)
+func (portal *Portal) convertIMAttachments(guid string, attachments []imessage.Attachment, isAudioMessage bool, intent *appservice.IntentAPI) []*ConvertedMessage {
+	converted := make([]*ConvertedMessage, len(attachments))
+	for index, attach := range attachments {
+		portal.log.Debugfln("Converting iMessage attachment %s.%d", guid, index)
+		content, extra, err := portal.convertIMAttachment(guid, attach, isAudioMessage, intent)
 		if extra == nil {
 			extra = map[string]interface{}{}
 		}
@@ -2429,8 +2437,6 @@ func (portal *Portal) convertIMAttachments(msg *imessage.Message, intent *appser
 				MsgType: event.MsgNotice,
 				Body:    err.Error(),
 			}
-		} else if msg.Metadata != nil {
-			extra["com.beeper.message_metadata"] = msg.Metadata
 		}
 		converted[index] = &ConvertedMessage{
 			Type:    event.EventMessage,
@@ -2441,32 +2447,29 @@ func (portal *Portal) convertIMAttachments(msg *imessage.Message, intent *appser
 	return converted
 }
 
-func (portal *Portal) convertIMText(msg *imessage.Message) *ConvertedMessage {
-	msg.Text = strings.ReplaceAll(msg.Text, "\ufffc", "")
-	msg.Subject = strings.ReplaceAll(msg.Subject, "\ufffc", "")
-	if len(msg.Text) == 0 && len(msg.Subject) == 0 {
+func (portal *Portal) convertIMText(guid string, msg *imessage.MessageContent) *ConvertedMessage {
+	body := strings.ReplaceAll(msg.Body, "￼", "")
+	subject := strings.ReplaceAll(msg.Subject, "￼", "")
+	if len(body) == 0 && len(subject) == 0 {
 		return nil
 	}
 	content := &event.MessageEventContent{
 		MsgType: event.MsgText,
-		Body:    msg.Text,
+		Body:    body,
 	}
-	if len(msg.Subject) > 0 {
+	if len(subject) > 0 {
 		content.Format = event.FormatHTML
-		content.FormattedBody = fmt.Sprintf("<strong>%s</strong><br>%s", event.TextToHTML(msg.Subject), event.TextToHTML(content.Body))
-		content.Body = fmt.Sprintf("**%s**\n%s", msg.Subject, msg.Text)
+		content.FormattedBody = fmt.Sprintf("<strong>%s</strong><br>%s", event.TextToHTML(subject), event.TextToHTML(body))
+		content.Body = fmt.Sprintf("**%s**\n%s", subject, body)
 	}
 	extraAttrs := map[string]any{}
 	if msg.RichLink != nil {
-		portal.log.Debugfln("Handling rich link in iMessage %s", msg.GUID)
+		portal.log.Debugfln("Handling rich link in iMessage %s", guid)
 		linkPreview := portal.convertRichLinkToBeeper(msg.RichLink)
 		if linkPreview != nil {
 			extraAttrs["com.beeper.linkpreviews"] = []*BeeperLinkPreview{linkPreview}
-			portal.log.Debugfln("Link preview metadata converted for %s", msg.GUID)
+			portal.log.Debugfln("Link preview metadata converted for %s", guid)
 		}
-	}
-	if msg.Metadata != nil {
-		extraAttrs["com.beeper.message_metadata"] = msg.Metadata
 	}
 	return &ConvertedMessage{
 		Type:    event.EventMessage,
@@ -2484,11 +2487,8 @@ func parseEventContent(evt *event.Event) error {
 	return evt.Content.ParseRaw(evt.Type)
 }
 
-func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.Event) {
-	if len(msg.ReplyToGUID) == 0 {
-		return "", nil
-	}
-	message := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.ReplyToGUID, msg.ReplyToPart)
+func (portal *Portal) GetReplyEvent(replyTo imessage.PartRef) (id.EventID, *event.Event) {
+	message := portal.bridge.DB.Message.GetByGUID(portal.GUID, replyTo.GUID, replyTo.Part)
 	if message != nil {
 		evt, err := portal.MainIntent().GetEvent(portal.MXID, message.MXID)
 		if err != nil {
@@ -2516,137 +2516,116 @@ func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.E
 		return message.MXID, evt
 	}
 	if portal.bridge.Config.Homeserver.Software == bridgeconfig.SoftwareHungry {
-		portal.log.Debugfln("Using deterministic event ID for unknown reply target %s.%d", msg.ReplyToGUID, msg.ReplyToPart)
-		return portal.deterministicEventID(msg.ReplyToGUID, msg.ReplyToPart), nil
+		portal.log.Debugfln("Using deterministic event ID for unknown reply target %s.%d", replyTo.GUID, replyTo.Part)
+		return portal.deterministicEventID(replyTo.GUID, replyTo.Part), nil
 	}
-	portal.log.Debugfln("Unknown reply target %s.%d", msg.ReplyToGUID, msg.ReplyToPart)
+	portal.log.Debugfln("Unknown reply target %s.%d", replyTo.GUID, replyTo.Part)
 	return "", nil
 }
 
-func (portal *Portal) convertiMessage(msg *imessage.Message, intent *appservice.IntentAPI) []*ConvertedMessage {
-	attachments := portal.convertIMAttachments(msg, intent)
-	text := portal.convertIMText(msg)
-	if text != nil && len(attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage && attachments[0].Content.MsgType != event.MsgNotice {
-		attach := attachments[0].Content
+// convertContent converts msg into Matrix events: one per attachment, then
+// the text. With caption_in_message, the text of a single attachment goes
+// into the attachment's event instead.
+func (portal *Portal) convertContent(guid string, msg *imessage.MessageContent, isAudioMessage bool, intent *appservice.IntentAPI) []*ConvertedMessage {
+	parts := portal.convertIMAttachments(guid, msg.Attachments, isAudioMessage, intent)
+	text := portal.convertIMText(guid, msg)
+	if text != nil && len(parts) == 1 && portal.bridge.Config.Bridge.CaptionInMessage && parts[0].Content.MsgType != event.MsgNotice {
+		attach := parts[0].Content
 		attach.FileName = attach.Body
 		attach.Body = text.Content.Body
 		attach.Format = text.Content.Format
 		attach.FormattedBody = text.Content.FormattedBody
 	} else if text != nil {
-		attachments = append(attachments, text)
+		parts = append(parts, text)
 	}
-	if msg.ReplyToGUID != "" {
-		replyToMXID, replyToEvt := portal.GetReplyEvent(msg)
-		if replyToMXID != "" {
-			msg.ReplyProcessed = true
-			for _, part := range attachments {
-				if replyToEvt != nil {
-					part.Content.SetReply(replyToEvt)
-				} else {
-					part.Content.RelatesTo = (&event.RelatesTo{}).SetReplyTo(replyToMXID)
-				}
-			}
-		}
-	}
-	return attachments
+	return parts
 }
 
-func (portal *Portal) convertEditediMessage(msg *imessage.Message, dbMessage *database.Message, intent *appservice.IntentAPI) []*ConvertedMessage {
-	// When attachments and caption are bridged as separate events (caption_in_message: false,
-	// or 2+ attachments), target only the stored caption event instead of re-uploading media.
-	isSingleCombinedCaption := len(msg.Attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage
-	if len(msg.Attachments) > 0 && !isSingleCombinedCaption {
-		text := portal.convertIMText(msg)
-		if text == nil {
-			return nil
-		}
-		captionMsg := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, len(msg.Attachments))
-		if captionMsg == nil {
-			portal.log.Debugfln("Skipping edit for %s: no stored caption part at index %d", msg.GUID, len(msg.Attachments))
-			return nil
-		}
-		text.Content.SetEdit(captionMsg.MXID)
-		return []*ConvertedMessage{text}
-	}
-
-	parts := portal.convertiMessage(msg, intent)
-	if len(parts) == 1 {
-		parts[0].Content.SetEdit(dbMessage.MXID)
+func (portal *Portal) convertiMessage(msg *imessage.Text, intent *appservice.IntentAPI) []*ConvertedMessage {
+	parts := portal.convertContent(msg.GUID, &msg.MessageContent, msg.IsAudioMessage, intent)
+	if msg.ReplyTo == nil {
 		return parts
 	}
-	portal.log.Warnfln("Skipping edit for %s: converted into %d parts instead of 1", msg.GUID, len(parts))
-	return nil
+	replyToMXID, replyToEvt := portal.GetReplyEvent(*msg.ReplyTo)
+	if replyToMXID == "" {
+		return parts
+	}
+	for _, part := range parts {
+		if replyToEvt != nil {
+			part.Content.SetReply(replyToEvt)
+		} else {
+			part.Content.RelatesTo = (&event.RelatesTo{}).SetReplyTo(replyToMXID)
+		}
+	}
+	return parts
 }
 
-func (portal *Portal) handleNormaliMessage(msg *imessage.Message, dbMessage *database.Message, intent *appservice.IntentAPI, mxid *id.EventID) bool {
-	var parts []*ConvertedMessage
-	if mxid != nil {
-		parts = portal.convertEditediMessage(msg, dbMessage, intent)
-	} else {
-		parts = portal.convertiMessage(msg, intent)
+// convertEditediMessage converts msg to a single Matrix edit of dbMessage.
+// It returns nil if the edit can never be one (e.g. no stored caption part),
+// and an error if it can't be one now but may be on a replay.
+func (portal *Portal) convertEditediMessage(msg *imessage.Edit, dbMessage *database.Message, intent *appservice.IntentAPI) ([]*ConvertedMessage, error) {
+	// When attachments and caption are bridged as separate events (caption_in_message: false,
+	// 2+ attachments, or an attachment that failed when first bridged), target only the
+	// stored caption event instead of re-uploading media.
+	var captionPart *database.Message
+	if len(msg.Attachments) > 0 {
+		captionPart = portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, len(msg.Attachments))
 	}
-	if len(parts) == 0 {
-		if mxid == nil {
-			portal.log.Warnfln("iMessage %s doesn't contain any attachments nor text", msg.GUID)
-			return false
+	isSingleCombinedCaption := len(msg.Attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage && captionPart == nil
+	if len(msg.Attachments) > 0 && !isSingleCombinedCaption {
+		text := portal.convertIMText(msg.GUID, &msg.MessageContent)
+		if text == nil {
+			return nil, nil
 		}
-		// Intentionally skipped edits (e.g. no stored caption part) should be acknowledged
-		// so they are not replayed on every subsequent delivery/read update.
-		return true
+		if captionPart == nil {
+			portal.log.Debugfln("Skipping edit for %s: no stored caption part at index %d", msg.GUID, len(msg.Attachments))
+			return nil, nil
+		}
+		text.Content.SetEdit(captionPart.MXID)
+		return []*ConvertedMessage{text}, nil
 	}
+
+	parts := portal.convertContent(msg.GUID, &msg.MessageContent, false, intent)
+	if isSingleCombinedCaption && parts[0].Content.MsgType == event.MsgNotice {
+		// The attachment failed to download, read or upload, which may work
+		// on a replay.
+		return nil, fmt.Errorf("attachment failed: %s", parts[0].Content.Body)
+	} else if len(parts) == 1 {
+		parts[0].Content.SetEdit(dbMessage.MXID)
+		return parts, nil
+	}
+	portal.log.Warnfln("Skipping edit for %s: converted into %d parts instead of 1", msg.GUID, len(parts))
+	return nil, nil
+}
+
+// sendParts sends the converted parts of message guid. If dbMessage is set,
+// it stores each sent part as a new message. It reports whether all parts
+// sent.
+func (portal *Portal) sendParts(guid string, parts []*ConvertedMessage, intent *appservice.IntentAPI, ts int64, dbMessage *database.Message) bool {
 	allSucceeded := true
 	for index, converted := range parts {
-		portal.log.Debugfln("Sending iMessage attachment %s.%d", msg.GUID, index)
-		resp, err := portal.sendMessage(intent, converted.Type, converted.Content, converted.Extra, dbMessage.Timestamp)
+		portal.log.Debugfln("Sending iMessage attachment %s.%d", guid, index)
+		resp, err := portal.sendMessage(intent, converted.Type, converted.Content, converted.Extra, ts)
 		if err != nil {
 			allSucceeded = false
-			portal.log.Errorfln("Failed to send attachment %s.%d: %v", msg.GUID, index, err)
-		} else {
-			portal.log.Debugfln("Handled iMessage attachment %s.%d -> %s", msg.GUID, index, resp.EventID)
-			if mxid == nil {
-				dbMessage.MXID = resp.EventID
-				dbMessage.Part = index
-				dbMessage.Insert(nil)
-				dbMessage.Part++
-			}
+			portal.log.Errorfln("Failed to send attachment %s.%d: %v", guid, index, err)
+			continue
+		}
+		portal.log.Debugfln("Handled iMessage attachment %s.%d -> %s", guid, index, resp.EventID)
+		if dbMessage != nil {
+			dbMessage.MXID = resp.EventID
+			dbMessage.Part = index
+			dbMessage.Insert(nil)
 		}
 	}
 	return allSucceeded
 }
 
-func (portal *Portal) handleIMError(msg *imessage.Message, dbMessage *database.Message, intent *appservice.IntentAPI) {
-	if len(msg.ErrorNotice) > 0 {
-		content := &event.MessageEventContent{
-			MsgType: event.MsgNotice,
-			Body:    msg.ErrorNotice,
-		}
-		replyToMXID, replyToEvt := portal.GetReplyEvent(msg)
-		if replyToEvt != nil {
-			content.SetReply(replyToEvt)
-		} else if replyToMXID != "" {
-			content.RelatesTo = (&event.RelatesTo{}).SetReplyTo(replyToMXID)
-		}
-		extra := map[string]any{}
-		resp, err := portal.sendMessage(intent, event.EventMessage, content, extra, dbMessage.Timestamp)
-		if err != nil {
-			portal.log.Errorfln("Failed to send error notice %s: %v", msg.GUID, err)
-			return
-		}
-		portal.log.Debugfln("Handled iMessage error notice %s.%d -> %s", msg.GUID, dbMessage.Part, resp.EventID)
-		dbMessage.MXID = resp.EventID
-		dbMessage.Insert(nil)
-		dbMessage.Part++
-	}
-}
-
-func (portal *Portal) getIntentForMessage(msg *imessage.Message, dbMessage *database.Message) *appservice.IntentAPI {
+func (portal *Portal) getIntentForMessage(msg *imessage.MessageHeader) *appservice.IntentAPI {
 	if msg.IsFromMe {
 		intent := portal.bridge.user.getDoublePuppetIntent()
-		if dbMessage != nil && portal.isDuplicate(dbMessage, msg) {
-			return nil
-		} else if intent == nil {
+		if intent == nil {
 			portal.log.Debugfln("Dropping own message in %s as double puppeting is not initialized", msg.ChatGUID)
-			return nil
 		}
 		return intent
 	} else if len(msg.Sender.LocalID) > 0 {
@@ -2665,179 +2644,195 @@ func (portal *Portal) getIntentForMessage(msg *imessage.Message, dbMessage *data
 	return portal.MainIntent()
 }
 
-func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
-	defer msg.CleanupTempAttachments()
+// lastBridgedEdit returns when message guid was last edited on Matrix (Unix ms), or 0.
+func (portal *Portal) lastBridgedEdit(guid string) int64 {
+	return imessage.ParseEditTime(portal.bridge.DB.KV.Get(imessage.LastEditKey(guid)))
+}
 
-	var dbMessage *database.Message
-	var bridgeSuccess bool
-	var explicitResult bool
+func (portal *Portal) setLastBridgedEdit(guid string, editedAt int64) {
+	if editedAt > portal.lastBridgedEdit(guid) {
+		portal.bridge.DB.KV.Set(imessage.LastEditKey(guid), strconv.FormatInt(editedAt, 10))
+	}
+}
 
+// HandleiMessage bridges an incoming message. Run it in the portal's loop:
+// edit and unsend idempotence relies on handling one message at a time.
+func (portal *Portal) HandleiMessage(msg imessage.Message) {
+	defer imessage.RemoveTempFiles(msg)
+	header := msg.Header()
 	defer func() {
 		if err := recover(); err != nil {
-			portal.log.Errorfln("Panic while handling %s: %v\n%s", msg.GUID, err, string(debug.Stack()))
-			explicitResult = true
-			bridgeSuccess = false
+			portal.log.Errorfln("Panic while handling %s: %v\n%s", header.GUID, err, string(debug.Stack()))
 		}
-		success := dbMessage != nil && dbMessage.MXID != ""
-		if explicitResult {
-			success = bridgeSuccess
-		}
-		portal.bridge.IM.MessageBridged(msg, success)
 	}()
 
-	// Look up the message in the database
-	dbMessage = portal.bridge.DB.Message.GetLastByGUID(portal.GUID, msg.GUID)
-
-	portal.noteMessageService(msg.Service)
-
-	if portal.IsPrivateChat() && msg.ChatGUID != portal.LastSeenHandle {
-		portal.log.Debugfln("Updating last seen handle from %s to %s", portal.LastSeenHandle, msg.ChatGUID)
-		portal.LastSeenHandle = msg.ChatGUID
+	portal.noteMessageService(header.Service)
+	if portal.IsPrivateChat() && header.ChatGUID != portal.LastSeenHandle {
+		portal.log.Debugfln("Updating last seen handle from %s to %s", portal.LastSeenHandle, header.ChatGUID)
+		portal.LastSeenHandle = header.ChatGUID
 		portal.Update(nil)
 	}
 
-	// Handle message tapbacks
-	if msg.Tapback != nil {
+	switch msg := msg.(type) {
+	case *imessage.Text:
+		portal.handleIMText(msg)
+	case *imessage.Edit:
+		portal.handleIMEdit(msg)
+	case *imessage.Unsend:
+		portal.handleIMUnsend(msg)
+	case *imessage.Tapback:
 		portal.HandleiMessageTapback(msg)
-		return ""
+	case *imessage.Rename:
+		portal.handleIMGroupChange(header, func(intent *appservice.IntentAPI) *id.EventID {
+			return portal.UpdateName(msg.NewName, intent)
+		})
+	case *imessage.MemberChange:
+		portal.handleIMGroupChange(header, func(intent *appservice.IntentAPI) *id.EventID {
+			return portal.handleIMMemberChange(msg, intent)
+		})
+	case *imessage.AvatarChange:
+		portal.handleIMGroupChange(header, func(intent *appservice.IntentAPI) *id.EventID {
+			return portal.handleIMAvatarChange(msg, intent)
+		})
 	}
+}
 
-	// Always route explicit retractions through HandleMessageRevoke even when
-	// GetLastByGUID finds no mapping (either because the unsend already completed
-	// or because the DB is unreadable).
-	if msg.IsRetracted {
-		explicitResult = true
-		if portal.HandleMessageRevoke(*msg) {
-			portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Revoked message")
-			bridgeSuccess = true
-		} else {
-			portal.zlog.Warn().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Failed to revoke message")
-		}
-		return ""
+// isBridged reports whether message guid is already in the room.
+func (portal *Portal) isBridged(guid string) bool {
+	if existing := portal.bridge.DB.Message.GetLastByGUID(portal.GUID, guid); existing != nil && existing.MXID != "" {
+		portal.log.Debugln("Message", guid, "is already bridged")
+		return true
 	}
+	return false
+}
 
-	isEmpty := len(msg.Attachments) == 0 && len(msg.Text) == 0 && len(msg.Subject) == 0
-
-	// Some macOS versions unsend by editing the message to empty content instead
-	// of setting date_retracted. Without a bridged mapping (e.g. a Matrix-initiated
-	// unsend already deleted it, or the message was never bridged) there is nothing
-	// to post; complete it as a revoke so the edit is acknowledged and not replayed.
-	if msg.IsEdited && isEmpty && msg.ItemType == imessage.ItemTypeMessage && (dbMessage == nil || dbMessage.MXID == "") {
-		explicitResult = true
-		if portal.HandleMessageRevoke(*msg) {
-			bridgeSuccess = true
-			portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).
-				Msg("Treated empty edit of unbridged message as completed unsend")
-		} else {
-			portal.zlog.Warn().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).
-				Msg("Failed to revoke message for empty edit")
-		}
-		return ""
-	}
-
-	// If the message exists in the database, handle edits or retractions
-	if dbMessage != nil && dbMessage.MXID != "" {
-		// DEVNOTE: It seems sometimes the message is just edited to remove data instead of actually retracting it
-		explicitResult = true
-
-		if isEmpty {
-
-			// Retract existing message
-			if portal.HandleMessageRevoke(*msg) {
-				portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Revoked message")
-				bridgeSuccess = true
-			} else {
-				portal.zlog.Warn().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Failed to revoke message")
-			}
-		} else if msg.IsEdited {
-
-			// Edit existing message
-			intent := portal.getIntentForMessage(msg, nil)
-			if intent != nil {
-				bridgeSuccess = portal.handleNormaliMessage(msg, dbMessage, intent, &dbMessage.MXID)
-			} else {
-				// Intentionally dropped (e.g. double puppeting disabled): treat as done.
-				bridgeSuccess = true
-			}
-		} else if msg.IsRead && msg.IsFromMe {
-
-			// Send read receipt
-			err := portal.markRead(portal.MainIntent(), dbMessage.MXID, msg.ReadAt)
-			if err != nil {
-				portal.log.Warnfln("Failed to send read receipt for %s: %v", dbMessage.MXID, err)
-			} else {
-				bridgeSuccess = true
-			}
-		} else {
-			portal.log.Debugln("Ignoring duplicate message", msg.GUID)
-			// Send a success confirmation since it's a duplicate message
-			bridgeSuccess = true
-		}
-		return ""
-	}
-
-	// If the message is not found in the database, proceed with handling as usual
-	portal.log.Debugfln("Starting handling of iMessage %s (type: %d, attachments: %d, text: %d)", msg.GUID, msg.ItemType, len(msg.Attachments), len(msg.Text))
-	dbMessage = portal.bridge.DB.Message.New()
+func (portal *Portal) newDBMessage(msg *imessage.MessageHeader) *database.Message {
+	dbMessage := portal.bridge.DB.Message.New()
 	dbMessage.PortalGUID = portal.GUID
 	dbMessage.HandleGUID = msg.ChatGUID
 	dbMessage.SenderGUID = msg.Sender.String()
 	dbMessage.GUID = msg.GUID
 	dbMessage.Timestamp = msg.Time.UnixMilli()
-
-	intent := portal.getIntentForMessage(msg, dbMessage)
-	if intent == nil {
-		portal.log.Debugln("Handling of iMessage", msg.GUID, "was cancelled (didn't get an intent)")
-		return dbMessage.MXID
-	}
-
-	var groupUpdateEventID *id.EventID
-
-	switch msg.ItemType {
-	case imessage.ItemTypeMessage:
-		portal.handleNormaliMessage(msg, dbMessage, intent, nil)
-	case imessage.ItemTypeMember:
-		groupUpdateEventID = portal.handleIMMemberChange(msg, dbMessage, intent)
-	case imessage.ItemTypeName:
-		groupUpdateEventID = portal.UpdateName(msg.NewGroupName, intent)
-	case imessage.ItemTypeAvatar:
-		groupUpdateEventID = portal.handleIMAvatarChange(msg, intent)
-	case imessage.ItemTypeError:
-		// Handled below
-	default:
-		portal.log.Debugfln("Dropping message %s with unknown item type %d", msg.GUID, msg.ItemType)
-		return ""
-	}
-
-	portal.handleIMError(msg, dbMessage, intent)
-
-	if groupUpdateEventID != nil {
-		dbMessage.MXID = *groupUpdateEventID
-		dbMessage.Insert(nil)
-	}
-
-	if len(dbMessage.MXID) > 0 {
-		portal.sendDeliveryReceipt(dbMessage.MXID, false)
-		if !msg.IsFromMe && msg.IsRead {
-			err := portal.markRead(portal.bridge.user.getDoublePuppetIntent(), dbMessage.MXID, time.Time{})
-			if err != nil {
-				portal.log.Warnfln("Failed to mark %s as read after bridging: %v", dbMessage.MXID, err)
-			}
-		}
-	} else {
-		portal.log.Debugfln("Unhandled message %s", msg.GUID)
-	}
-	return dbMessage.MXID
+	return dbMessage
 }
 
-func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
-	portal.log.Debugln("Starting handling of iMessage tapback", msg.GUID, "to", msg.Tapback.TargetGUID)
-	target := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.Tapback.TargetGUID, msg.Tapback.TargetPart)
-	if target == nil {
-		portal.log.Debugfln("Unknown tapback target %s.%d", msg.Tapback.TargetGUID, msg.Tapback.TargetPart)
+// finishNewMessage sends receipts for a newly bridged message.
+func (portal *Portal) finishNewMessage(msg *imessage.MessageHeader, eventID id.EventID) {
+	portal.sendDeliveryReceipt(eventID, false)
+	if !msg.IsFromMe && msg.IsRead {
+		if err := portal.markRead(portal.bridge.user.getDoublePuppetIntent(), eventID, time.Time{}); err != nil {
+			portal.log.Warnfln("Failed to mark %s as read after bridging: %v", eventID, err)
+		}
+	}
+}
+
+func (portal *Portal) handleIMText(msg *imessage.Text) {
+	if portal.isBridged(msg.GUID) {
+		// Catch-up sends a message edited while disconnected as an edited
+		// snapshot. If the live original got here first, apply the snapshot
+		// as an edit of it.
+		if msg.EditedAt > 0 {
+			portal.handleIMEdit(&imessage.Edit{MessageHeader: msg.MessageHeader, MessageContent: msg.MessageContent, EditedAt: msg.EditedAt})
+		}
 		return
 	}
-	intent := portal.getIntentForMessage(msg, nil)
+	portal.log.Debugfln("Starting handling of iMessage %s (attachments: %d, text: %d)", msg.GUID, len(msg.Attachments), len(msg.Body))
+	dbMessage := portal.newDBMessage(&msg.MessageHeader)
+	if msg.IsFromMe && portal.isDuplicate(dbMessage, msg) {
+		return
+	}
+	intent := portal.getIntentForMessage(&msg.MessageHeader)
+	if intent == nil {
+		return
+	}
+	parts := portal.convertiMessage(msg, intent)
+	if len(parts) == 0 {
+		portal.log.Warnfln("iMessage %s doesn't contain any attachments nor text", msg.GUID)
+		return
+	}
+	// Each part is retried by the HTTP client, so a part that still fails
+	// isn't retried later: the parts that did send stay as they are.
+	allSent := portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, dbMessage)
+	if dbMessage.MXID == "" {
+		portal.log.Debugfln("Unhandled message %s", msg.GUID)
+		return
+	}
+	// A recorded edit time means the edit is fully on Matrix.
+	if allSent && msg.EditedAt > 0 {
+		portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)
+	}
+	portal.finishNewMessage(&msg.MessageHeader, dbMessage.MXID)
+}
+
+// handleIMEdit bridges an edit unless its message isn't in the room (never
+// bridged, or already unsent) or a newer edit already is. The edit time is
+// recorded only once the edit is on Matrix, so a failed edit is retried when
+// it's replayed.
+func (portal *Portal) handleIMEdit(msg *imessage.Edit) {
+	dbMessage := portal.bridge.DB.Message.GetLastByGUID(portal.GUID, msg.GUID)
+	if dbMessage == nil || dbMessage.MXID == "" {
+		portal.log.Debugfln("Dropping edit of unknown message %s", msg.GUID)
+		return
+	} else if msg.EditedAt <= portal.lastBridgedEdit(msg.GUID) {
+		portal.log.Debugfln("Ignoring already bridged edit of %s", msg.GUID)
+		return
+	}
+	// An own edit while double puppeting is off is dropped on purpose.
+	if intent := portal.getIntentForMessage(&msg.MessageHeader); intent != nil {
+		// An edit that can never be converted (e.g. no stored caption part)
+		// is skipped for good, so it isn't retried on every replay.
+		parts, err := portal.convertEditediMessage(msg, dbMessage, intent)
+		if err != nil {
+			portal.log.Warnfln("Failed to convert edit of %s, will retry on replay: %v", msg.GUID, err)
+			return
+		}
+		if !portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, nil) {
+			return
+		}
+	}
+	portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)
+}
+
+// handleIMUnsend redacts every part of the message. Parts that fail to redact
+// stay in the database, so a replay of the unsend retries them; once all are
+// gone a replay does nothing.
+func (portal *Portal) handleIMUnsend(msg *imessage.Unsend) {
+	if !portal.HandleMessageRevoke(&msg.MessageHeader) {
+		portal.zlog.Warn().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Failed to revoke message")
+		return
+	}
+	portal.bridge.DB.KV.Delete(imessage.LastEditKey(msg.GUID))
+	portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Revoked message")
+}
+
+// handleIMGroupChange bridges a group change with apply, which returns the
+// Matrix event it sent, if any.
+func (portal *Portal) handleIMGroupChange(msg *imessage.MessageHeader, apply func(intent *appservice.IntentAPI) *id.EventID) {
+	if portal.isBridged(msg.GUID) {
+		return
+	}
+	intent := portal.getIntentForMessage(msg)
+	if intent == nil {
+		return
+	}
+	eventID := apply(intent)
+	if eventID == nil {
+		return
+	}
+	dbMessage := portal.newDBMessage(msg)
+	dbMessage.MXID = *eventID
+	dbMessage.Insert(nil)
+	portal.finishNewMessage(msg, *eventID)
+}
+
+func (portal *Portal) HandleiMessageTapback(msg *imessage.Tapback) {
+	portal.log.Debugln("Starting handling of iMessage tapback", msg.GUID, "to", msg.Target.GUID)
+	target := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.Target.GUID, msg.Target.Part)
+	if target == nil {
+		portal.log.Debugfln("Unknown tapback target %s.%d", msg.Target.GUID, msg.Target.Part)
+		return
+	}
+	intent := portal.getIntentForMessage(&msg.MessageHeader)
 	if intent == nil {
 		return
 	}
@@ -2849,7 +2844,7 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		senderGUID: senderGUID,
 	}
 	existing := portal.bridge.DB.Tapback.GetByGUID(portal.GUID, target.GUID, target.Part, senderGUID)
-	if msg.Tapback.Remove {
+	if msg.Remove {
 		if existing == nil {
 			portal.redactReplacedTapbacks(key, intent, msg.SenderText())
 			return
@@ -2857,7 +2852,7 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		portal.redactReplacedTapbacks(key, intent, msg.SenderText(), existing.MXID)
 		existing.Delete()
 		return
-	} else if existing != nil && existing.Type == msg.Tapback.Type && existing.Emoji == msg.Tapback.CustomEmoji {
+	} else if existing != nil && existing.Type == msg.Type && existing.Emoji == msg.CustomEmoji {
 		portal.redactReplacedTapbacks(key, intent, msg.SenderText())
 		portal.log.Debugfln("Ignoring tapback from %s to %s: type is same", msg.SenderText(), target.GUID)
 		return
@@ -2867,7 +2862,7 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		RelatesTo: event.RelatesTo{
 			EventID: target.MXID,
 			Type:    event.RelAnnotation,
-			Key:     msg.Tapback.Emoji(),
+			Key:     msg.Emoji(),
 		},
 	}
 
@@ -2898,20 +2893,22 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		tapback.SenderGUID = senderGUID
 		tapback.HandleGUID = msg.ChatGUID
 		tapback.GUID = msg.GUID
-		tapback.Type = msg.Tapback.Type
-		tapback.Emoji = msg.Tapback.CustomEmoji
+		tapback.Type = msg.Type
+		tapback.Emoji = msg.CustomEmoji
 		tapback.MXID = resp.EventID
 		tapback.Insert(nil)
 	} else {
 		existing.GUID = msg.GUID
-		existing.Type = msg.Tapback.Type
-		existing.Emoji = msg.Tapback.CustomEmoji
+		existing.Type = msg.Type
+		existing.Emoji = msg.CustomEmoji
 		existing.MXID = resp.EventID
 		existing.Update()
 	}
 }
 
-func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
+// HandleMessageRevoke redacts every stored part of msg and deletes the parts
+// it redacted. It reports whether no parts remain.
+func (portal *Portal) HandleMessageRevoke(msg *imessage.MessageHeader) bool {
 	dbMessages, err := portal.bridge.DB.Message.GetAllByGUID(portal.GUID, msg.GUID)
 	if err != nil {
 		portal.log.Errorfln("Failed to load message parts for revoke %s: %v", msg.GUID, err)
@@ -2920,7 +2917,7 @@ func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
 	if len(dbMessages) == 0 {
 		return true
 	}
-	intent := portal.getIntentForMessage(&msg, nil)
+	intent := portal.getIntentForMessage(msg)
 	if intent == nil {
 		// e.g. own message retracted while double puppeting is disabled: the
 		// Matrix event still has to be redacted, so use the portal bot.

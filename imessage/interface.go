@@ -36,7 +36,11 @@ var ErrSendTimeout = errors.New("timed out waiting for remote server response; m
 //sumtype:decl
 type Event interface{ isEvent() }
 
-func (*Message) isEvent()            {}
+// MessageEvent is a message the connector pushes live (including catch-up
+// after a reconnect).
+type MessageEvent struct{ Message Message }
+
+func (MessageEvent) isEvent()        {}
 func (*ReadReceipt) isEvent()        {}
 func (*TypingNotification) isEvent() {}
 func (*ChatInfo) isEvent()           {}
@@ -51,12 +55,14 @@ type API interface {
 	Capabilities() Capabilities
 	Health() ConnectorHealth
 
-	GetMessagesSinceDate(chatID string, minDate time.Time) ([]*Message, error)
-	GetMessagesWithLimit(chatID string, limit int) ([]*Message, error)
+	// GetMessagesSinceDate and GetMessagesWithLimit return history oldest
+	// first. Edited messages come back as Text with EditedAt set.
+	GetMessagesSinceDate(chatID string, minDate time.Time) ([]Message, error)
+	GetMessagesWithLimit(chatID string, limit int) ([]Message, error)
 	GetChatsWithMessagesAfter(minDate time.Time) ([]ChatIdentifier, error)
-	GetMessage(guid string) (*Message, error)
 	GetChatInfo(chatID string) (*ChatInfo, error)
-	GetGroupAvatar(chatID string) (*Attachment, error)
+	// GetGroupAvatar returns nil if the group has no avatar.
+	GetGroupAvatar(chatID string) (*LocalFile, error)
 
 	GetContactInfo(identifier string) (*Contact, error)
 	GetContactList() ([]*Contact, error)
@@ -66,16 +72,16 @@ type API interface {
 	ResolveIdentifier(identifier string) (string, error)
 	CreateGroup(guids []string, initialMessage string) (*CreateGroupResponse, error)
 
-	SendMessage(chatID, text string, replyTo string, replyToPart int, metadata MessageMetadata) (*SendResponse, error)
-	SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool, metadata MessageMetadata) (*SendResponse, error)
+	SendMessage(chatID, text string, replyTo string, replyToPart int) (*SendResponse, error)
+	SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool) (*SendResponse, error)
 	SendTapback(chatID, targetGUID string, targetPart int, tapback TapbackType, remove bool) (*SendResponse, error)
 	SendCustomEmojiTapback(chatID, targetGUID string, targetPart int, emoji string, remove bool) (*SendResponse, error)
-	UnsendMessage(chatID, targetGUID string, targetPart int) (*SendResponse, error)
+	// UnsendMessage unsends one part of a message. wholeMessage reports
+	// whether it is the last part left, so the message is gone afterwards.
+	UnsendMessage(chatID, targetGUID string, targetPart int, wholeMessage bool) (*SendResponse, error)
 	EditMessage(chatID, targetGUID string, newText string, targetPart int) (*SendResponse, error)
 	SendReadReceipt(chatID, readUpTo string) error
 	SendTypingNotification(chatID string, typing bool) error
-	// MessageBridged acknowledges that msg was (or failed to be) bridged.
-	MessageBridged(msg *Message, success bool)
 
 	SetGroupName(chatID, name string) error
 	AddGroupParticipant(chatID, address string) error
@@ -103,7 +109,6 @@ type Bridge interface {
 	GetKV(key string) string
 	SetKV(key, value string)
 	DeleteKV(key string)
-	DeleteKVPrefixOlderThan(prefix string, cutoff int64) (int64, error)
 	IsCaptionInMessage() bool
 	IsPeriodicSyncEnabled() bool
 	OnCapabilitiesChanged()

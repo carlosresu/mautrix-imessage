@@ -63,7 +63,7 @@ func (portal *Portal) forwardBackfill() {
 		}
 	}()
 
-	var messages []*imessage.Message
+	var messages []imessage.Message
 	var err error
 	lastMessage := portal.bridge.DB.Message.GetLastInChat(portal.GUID)
 	if lastMessage == nil && portal.BackfillStartTS == 0 {
@@ -85,63 +85,67 @@ func (portal *Portal) forwardBackfill() {
 		portal.log.Errorln("Failed to fetch messages for backfilling:", err)
 		return
 	}
+	texts, tapbacks := portal.selectBackfill(messages)
+	if len(texts) == 0 && len(tapbacks) == 0 {
+		portal.log.Debugln("Nothing to backfill")
+		return
+	}
+	portal.sendBackfill(texts, tapbacks)
+}
+
+func tapbackKey(tb *imessage.Tapback) tapbackBatchKey {
+	return tapbackBatchKey{
+		targetGUID: tb.Target.GUID,
+		targetPart: tb.Target.Part,
+		senderGUID: tb.Sender.String(),
+	}
+}
+
+// selectBackfill picks the texts and tapbacks of a forward backfill batch
+// that aren't bridged yet. Other kinds of messages aren't backfilled.
+func (portal *Portal) selectBackfill(messages []imessage.Message) (texts []*imessage.Text, tapbacks []*imessage.Tapback) {
 	// Select the final tapback event (including removals) per (target, sender)
 	// before filtering by stored GUID so replaying a batch containing ❤️ then 👍
 	// does not drop 👍 and resurrect the superseded ❤️, and a batch containing
 	// [add ❤️, remove ❤️] does not resurrect the removed ❤️.
 	lastTapbackIdxByKey := make(map[tapbackBatchKey]int, len(messages))
 	for i, msg := range messages {
-		if msg.Tapback == nil {
-			continue
+		if tb, ok := msg.(*imessage.Tapback); ok {
+			lastTapbackIdxByKey[tapbackKey(tb)] = i
 		}
-		lastTapbackIdxByKey[tapbackBatchKey{
-			targetGUID: msg.Tapback.TargetGUID,
-			targetPart: msg.Tapback.TargetPart,
-			senderGUID: msg.Sender.String(),
-		}] = i
 	}
-
-	filtered := make([]*imessage.Message, 0, len(messages))
 	for i, msg := range messages {
-		if msg.Tapback != nil {
-			key := tapbackBatchKey{
-				targetGUID: msg.Tapback.TargetGUID,
-				targetPart: msg.Tapback.TargetPart,
-				senderGUID: msg.Sender.String(),
-			}
-			if lastTapbackIdxByKey[key] != i {
+		switch msg := msg.(type) {
+		case *imessage.Tapback:
+			switch {
+			case lastTapbackIdxByKey[tapbackKey(msg)] != i:
 				portal.log.Debugfln("Skipping superseded tapback %s in forward backfill batch", msg.GUID)
-				msg.CleanupTempAttachments()
-				continue
-			}
-			if msg.Tapback.Remove {
+			case msg.Remove:
 				// The final state for this (target, sender) is "no reaction".
 				// sendBackfill never emits removals, so apply it directly: this
 				// redacts any reaction stored before the batch (and retries
 				// pending redactions) without emitting the superseded add.
 				portal.HandleiMessageTapback(msg)
-				msg.CleanupTempAttachments()
-				continue
-			}
-			if portal.bridge.DB.Tapback.GetByTapbackGUID(portal.GUID, msg.GUID) != nil {
+			case portal.bridge.DB.Tapback.GetByTapbackGUID(portal.GUID, msg.GUID) != nil:
 				portal.retryPendingTapbackRedactions(msg, nil)
 				portal.log.Debugfln("Skipping duplicate tapback %s in forward backfill batch", msg.GUID)
-				msg.CleanupTempAttachments()
+			default:
+				tapbacks = append(tapbacks, msg)
+			}
+		case *imessage.Text:
+			if portal.bridge.DB.Message.GetByGUID(msg.ChatGUID, msg.GUID, 0) != nil ||
+				portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, 0) != nil {
+				portal.log.Debugfln("Skipping duplicate message %s in forward backfill batch", msg.GUID)
+				imessage.RemoveTempFiles(msg)
 				continue
 			}
-		} else if portal.bridge.DB.Message.GetByGUID(msg.ChatGUID, msg.GUID, 0) != nil ||
-			portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, 0) != nil {
-			portal.log.Debugfln("Skipping duplicate message %s in forward backfill batch", msg.GUID)
-			msg.CleanupTempAttachments()
-			continue
+			texts = append(texts, msg)
+		case *imessage.Edit, *imessage.Unsend, *imessage.Rename, *imessage.MemberChange, *imessage.AvatarChange:
+			portal.log.Debugln("Skipping", msg.Header().GUID, "in backfill (not a message)")
+			imessage.RemoveTempFiles(msg)
 		}
-		filtered = append(filtered, msg)
 	}
-	if len(filtered) == 0 {
-		portal.log.Debugln("Nothing to backfill")
-	} else {
-		portal.sendBackfill(filtered)
-	}
+	return texts, tapbacks
 }
 
 func (portal *Portal) deterministicEventID(messageID string, partIndex int) id.EventID {
@@ -151,7 +155,14 @@ func (portal *Portal) deterministicEventID(messageID string, partIndex int) id.E
 }
 
 type messageWithIndex struct {
-	*imessage.Message
+	*imessage.MessageHeader
+	// Tapback is set for tapbacks.
+	Tapback *imessage.Tapback
+	// EditedAt is the edit time of an edited text.
+	EditedAt int64
+	// PendingReply is a reply target that wasn't in the room when converting,
+	// which may be earlier in the same batch.
+	PendingReply    *imessage.PartRef
 	Intent          *appservice.IntentAPI
 	TapbackTarget   *database.Message
 	ExistingTapback *database.Tapback
@@ -163,23 +174,23 @@ type messageIndex struct {
 	Index int
 }
 
-func (portal *Portal) convertBackfill(messages []*imessage.Message) ([]*event.Event, []messageWithIndex, map[messageIndex]int, bool, error) {
+func (portal *Portal) convertBackfill(messages []*imessage.Text) ([]*event.Event, []messageWithIndex, map[messageIndex]int, bool, error) {
 	events := make([]*event.Event, 0, len(messages))
 	metas := make([]messageWithIndex, 0, len(messages))
 	metaIndexes := make(map[messageIndex]int, len(messages))
 	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
 	var isRead bool
 	for _, msg := range messages {
-		if msg.Tapback != nil {
-			continue
-		}
-
-		intent := portal.getIntentForMessage(msg, nil)
+		intent := portal.getIntentForMessage(&msg.MessageHeader)
 		if intent == nil {
 			continue
 		}
 		converted := portal.convertiMessage(msg, intent)
 		for index, conv := range converted {
+			var pendingReply *imessage.PartRef
+			if msg.ReplyTo != nil && conv.Content.RelatesTo == nil {
+				pendingReply = msg.ReplyTo
+			}
 			evt := &event.Event{
 				Sender:    intent.UserID,
 				Type:      conv.Type,
@@ -200,7 +211,13 @@ func (portal *Portal) convertBackfill(messages []*imessage.Message) ([]*event.Ev
 			}
 
 			events = append(events, evt)
-			metas = append(metas, messageWithIndex{Message: msg, Intent: intent, Index: index})
+			metas = append(metas, messageWithIndex{
+				MessageHeader: &msg.MessageHeader,
+				EditedAt:      msg.EditedAt,
+				PendingReply:  pendingReply,
+				Intent:        intent,
+				Index:         index,
+			})
 			metaIndexes[messageIndex{msg.GUID, index}] = len(metas) - 1
 		}
 		isRead = msg.IsRead || msg.IsFromMe || (unreadThreshold >= 0 && time.Since(msg.Time) > unreadThreshold)
@@ -338,25 +355,21 @@ func (portal *Portal) redactReplacedTapbacks(key tapbackBatchKey, intent *appser
 	portal.setPendingTapbackRedactions(key, stillPending)
 }
 
-func (portal *Portal) retryPendingTapbackRedactions(msg *imessage.Message, intent *appservice.IntentAPI) {
-	if msg == nil || msg.Tapback == nil || msg.Tapback.Remove {
+func (portal *Portal) retryPendingTapbackRedactions(msg *imessage.Tapback, intent *appservice.IntentAPI) {
+	if msg.Remove {
 		return
 	}
-	key := tapbackBatchKey{
-		targetGUID: msg.Tapback.TargetGUID,
-		targetPart: msg.Tapback.TargetPart,
-		senderGUID: msg.Sender.String(),
-	}
+	key := tapbackKey(msg)
 	if len(portal.getPendingTapbackRedactions(key)) == 0 {
 		return
 	}
 	if intent == nil {
-		intent = portal.getIntentForMessage(msg, nil)
+		intent = portal.getIntentForMessage(&msg.MessageHeader)
 	}
 	portal.redactReplacedTapbacks(key, intent, msg.SenderText())
 }
 
-func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Event, []messageWithIndex, map[messageIndex]int, bool, error) {
+func (portal *Portal) convertTapbacks(messages []*imessage.Tapback) ([]*event.Event, []messageWithIndex, map[messageIndex]int, bool, error) {
 	events := make([]*event.Event, 0, len(messages))
 	metas := make([]messageWithIndex, 0, len(messages))
 	metaIndexes := make(map[messageIndex]int, len(messages))
@@ -368,35 +381,20 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 	// or collide on the DB unique key.
 	lastIdxByKey := make(map[tapbackBatchKey]int, len(messages))
 	for i, msg := range messages {
-		if msg.Tapback == nil {
-			continue
-		}
-		lastIdxByKey[tapbackBatchKey{
-			targetGUID: msg.Tapback.TargetGUID,
-			targetPart: msg.Tapback.TargetPart,
-			senderGUID: msg.Sender.String(),
-		}] = i
+		lastIdxByKey[tapbackKey(msg)] = i
 	}
 
 	for i, msg := range messages {
-		//Only want tapbacks
-		if msg.Tapback == nil {
-			continue
-		}
-		key := tapbackBatchKey{
-			targetGUID: msg.Tapback.TargetGUID,
-			targetPart: msg.Tapback.TargetPart,
-			senderGUID: msg.Sender.String(),
-		}
-		if lastIdxByKey[key] != i {
+		key := tapbackKey(msg)
+		if lastIdxByKey[key] != i || msg.Remove {
 			continue
 		}
 
-		intent := portal.getIntentForMessage(msg, nil)
+		intent := portal.getIntentForMessage(&msg.MessageHeader)
 		if intent == nil {
 			continue
 		}
-		dbMessage := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.Tapback.TargetGUID, msg.Tapback.TargetPart)
+		dbMessage := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.Target.GUID, msg.Target.Part)
 		if dbMessage == nil {
 			//TODO BUG: This occurs when trying to find the target reaction for a rich link, related to #183
 			portal.log.Errorfln("Failed to get target message for tabpack, %+v", msg)
@@ -404,7 +402,7 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 		}
 
 		existing := portal.bridge.DB.Tapback.GetByGUID(portal.GUID, dbMessage.GUID, dbMessage.Part, key.senderGUID)
-		if existing != nil && existing.Type == msg.Tapback.Type && existing.Emoji == msg.Tapback.CustomEmoji {
+		if existing != nil && existing.Type == msg.Type && existing.Emoji == msg.CustomEmoji {
 			portal.retryPendingTapbackRedactions(msg, intent)
 			portal.log.Debugfln("Ignoring duplicate backfill tapback from %s to %s: type is same", msg.SenderText(), dbMessage.GUID)
 			continue
@@ -419,7 +417,7 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 					RelatesTo: event.RelatesTo{
 						Type:    event.RelAnnotation,
 						EventID: dbMessage.MXID,
-						Key:     msg.Tapback.Emoji(),
+						Key:     msg.Emoji(),
 					},
 				},
 			},
@@ -432,7 +430,8 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 
 		events = append(events, evt)
 		metas = append(metas, messageWithIndex{
-			Message:         msg,
+			MessageHeader:   &msg.MessageHeader,
+			Tapback:         msg,
 			Intent:          intent,
 			TapbackTarget:   dbMessage,
 			ExistingTapback: existing,
@@ -445,41 +444,21 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 	return events, metas, metaIndexes, isRead, nil
 }
 
-func (portal *Portal) sendBackfill(messages []*imessage.Message) {
+func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.Tapback) {
 	const forward, forwardIfNoMessages, markAsRead = true, false, false
 	defer func() {
-		for _, msg := range messages {
-			msg.CleanupTempAttachments()
+		for _, msg := range texts {
+			imessage.RemoveTempFiles(msg)
 		}
 	}()
 	batchSending := portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending)
 
-	var validMessages []*imessage.Message
-	for _, msg := range messages {
-		if msg.ItemType != imessage.ItemTypeMessage && msg.Tapback == nil {
-			portal.log.Debugln("Skipping", msg.GUID, "in backfill (not a message)")
-			continue
-		}
-		intent := portal.getIntentForMessage(msg, nil)
-		if intent == nil {
-			portal.log.Debugln("Skipping", msg.GUID, "in backfill (didn't get an intent)")
-			continue
-		}
-		if msg.Tapback != nil && msg.Tapback.Remove {
-			//If we don't process it, there won't be a reaction; at least for BB, we never have to remove a reaction
-			portal.log.Debugln("Skipping", msg.GUID, "in backfill (it was a remove tapback)")
-			continue
-		}
-
-		validMessages = append(validMessages, msg)
-	}
-
-	events, metas, metaIndexes, isRead, err := portal.convertBackfill(validMessages)
+	events, metas, metaIndexes, isRead, err := portal.convertBackfill(texts)
 	if err != nil {
 		portal.log.Errorfln("Failed to convert messages for backfill: %v", err)
 		return
 	}
-	portal.log.Debugfln("Converted %d messages into %d message events to backfill", len(messages), len(events))
+	portal.log.Debugfln("Converted %d messages into %d message events to backfill", len(texts), len(events))
 	if len(events) > 0 {
 		eventIDs, sendErr := portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
 		if sendErr != nil {
@@ -489,12 +468,12 @@ func (portal *Portal) sendBackfill(messages []*imessage.Message) {
 	}
 
 	//We have to process tapbacks after all other messages because we need texts in the DB in order to target them
-	events, metas, metaIndexes, isRead, err = portal.convertTapbacks(validMessages)
+	events, metas, metaIndexes, isRead, err = portal.convertTapbacks(tapbacks)
 	if err != nil {
 		portal.log.Errorfln("Failed to convert tapbacks for backfill: %v", err)
 		return
 	}
-	portal.log.Debugfln("Converted %d messages into %d tapbacks events to backfill", len(messages), len(events))
+	portal.log.Debugfln("Converted %d tapbacks into %d events to backfill", len(tapbacks), len(events))
 	if len(events) > 0 {
 		eventIDs, sendErr := portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
 		if sendErr != nil {
@@ -518,7 +497,7 @@ func (portal *Portal) sendBackfill(messages []*imessage.Message) {
 		portal.addBackfillToDB(metas, eventIDs)
 	}
 
-	portal.log.Infofln("Finished backfill of %d messages", len(messages))
+	portal.log.Infofln("Finished backfill of %d messages and %d tapbacks", len(texts), len(tapbacks))
 }
 
 func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.EventID) {
@@ -545,6 +524,11 @@ func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.Ev
 		return
 	}
 	committed = true
+	for _, meta := range metas {
+		if meta.EditedAt > 0 {
+			portal.setLastBridgedEdit(meta.GUID, meta.EditedAt)
+		}
+	}
 }
 
 func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead bool, events []*event.Event, metas []messageWithIndex,
@@ -569,8 +553,8 @@ func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardI
 		for i, evt := range events {
 			meta := metas[i]
 			// Fill reply metadata for messages we just sent
-			if meta.ReplyToGUID != "" && !meta.ReplyProcessed {
-				replyIndex, ok := metaIndexes[messageIndex{meta.ReplyToGUID, meta.ReplyToPart}]
+			if meta.PendingReply != nil {
+				replyIndex, ok := metaIndexes[messageIndex{meta.PendingReply.GUID, meta.PendingReply.Part}]
 				if ok && replyIndex >= 0 && replyIndex < len(eventIDs) && len(eventIDs[replyIndex]) > 0 {
 					evt.Content.AsMessage().RelatesTo = (&event.RelatesTo{}).SetReplyTo(eventIDs[replyIndex])
 				}
@@ -600,9 +584,6 @@ func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardI
 func (portal *Portal) finishBackfill(txn dbutil.Transaction, eventIDs []id.EventID, metas []messageWithIndex) {
 	for i, info := range metas {
 		if info.Tapback != nil {
-			if info.Tapback.Remove {
-				continue
-			}
 			if info.ExistingTapback != nil {
 				existing := info.ExistingTapback
 				existing.GUID = info.GUID

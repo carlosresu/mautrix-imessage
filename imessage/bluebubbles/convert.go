@@ -43,147 +43,239 @@ func countEffectiveAttachments(attachments []Attachment) int {
 	return n
 }
 
-func (bb *blueBubbles) convertBBMessageToiMessage(bbMessage Message) (*imessage.Message, error) {
-	return bb.convertBBMessageToiMessageWithOptions(bbMessage, true)
+// BlueBubbles item types: group changes arrive as messages with an item type.
+const (
+	itemTypeMessage = 0
+	itemTypeMember  = 1
+	itemTypeName    = 2
+	itemTypeAvatar  = 3
+)
+
+// BlueBubbles group action types, which depend on the item type.
+const (
+	groupActionAddMember    = 0
+	groupActionRemoveMember = 1
+	groupActionSetAvatar    = 1
+	groupActionRemoveAvatar = 2
+)
+
+// errNotBridged marks a message the bridge deliberately doesn't bridge.
+var errNotBridged = errors.New("message isn't bridged")
+
+// convertMode says how convertMessage treats an edited message.
+type convertMode int
+
+const (
+	// asNew converts an edited message to Text, as for a message Matrix
+	// hasn't seen yet.
+	asNew convertMode = iota
+	// asEdit converts an edited message to Edit, downloading only an
+	// attachment that caption_in_message merges with the caption.
+	asEdit
+)
+
+// isUnsend reports whether raw is retracted. Some macOS versions unsend by
+// editing a message to empty content instead of setting date_retracted.
+func isUnsend(raw Message) bool {
+	return raw.DateRetracted != 0 || isEmptyEditedMessage(raw)
 }
 
-func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, downloadAttachments bool) (*imessage.Message, error) {
-	if len(bbMessage.Chats) == 0 || bbMessage.Chats[0].GUID == "" {
-		return nil, fmt.Errorf("BlueBubbles message %s has no chat GUID", bbMessage.GUID)
+// isEmptyEditedMessage reports whether raw is an empty-content edit, which
+// some macOS versions use for an unsend (date_retracted stays 0).
+func isEmptyEditedMessage(raw Message) bool {
+	return raw.DateEdited != 0 &&
+		raw.DateRetracted == 0 &&
+		raw.ItemType == itemTypeMessage &&
+		raw.Text == "" &&
+		raw.Subject == "" &&
+		countEffectiveAttachments(raw.Attachments) == 0 &&
+		raw.AssociatedMessageGUID == ""
+}
+
+// convertMessage converts raw into the kind of message it is. It returns
+// errNotBridged for messages the bridge skips.
+func (bb *blueBubbles) convertMessage(raw Message, mode convertMode) (imessage.Message, error) {
+	header, err := bb.convertHeader(raw)
+	if err != nil {
+		return nil, err
 	}
-
-	var message imessage.Message
-
-	// Convert bluebubbles.Message to imessage.Message
-	message.GUID = bbMessage.GUID
-	message.Time = time.UnixMilli(bbMessage.DateCreated)
-	message.Subject = bbMessage.Subject
-	message.Text = bbMessage.Text
-	message.ChatGUID = bbMessage.Chats[0].GUID
-
-	// bbMessage.Handle seems to always be the other person,
-	// so the sender/target depends on whether the message is from you
-	if bbMessage.IsFromMe {
-		message.JSONTargetGUID = bbMessage.Handle.Address
-		message.Target = imessage.Identifier{
-			LocalID: bbMessage.Handle.Address,
-			Service: bbMessage.Handle.Service,
-			IsGroup: false,
-		}
-	} else {
-		message.JSONSenderGUID = bbMessage.Handle.Address
-		message.Sender = imessage.Identifier{
-			LocalID: bbMessage.Handle.Address,
-			Service: bbMessage.Handle.Service,
-			IsGroup: false,
-		}
+	if tapback := bb.convertTapback(raw, header); tapback != nil {
+		return tapback, nil
 	}
-
-	message.Service = bbMessage.Handle.Service
-	if message.Service == "" {
-		message.Service = imessage.ParseIdentifier(message.ChatGUID).Service
+	switch raw.ItemType {
+	case itemTypeMessage:
+	case itemTypeMember:
+		return convertMemberChange(raw, header)
+	case itemTypeName:
+		return &imessage.Rename{MessageHeader: header, NewName: raw.GroupTitle}, nil
+	case itemTypeAvatar:
+		return bb.convertAvatarChange(raw, header)
+	default:
+		return nil, fmt.Errorf("%w: unknown item type %d", errNotBridged, raw.ItemType)
 	}
-	bb.services.set(message.ChatGUID, message.Service)
-	message.IsFromMe = bbMessage.IsFromMe
-	message.IsRead = bbMessage.DateRead != 0
-	if message.IsRead {
-		message.ReadAt = time.UnixMilli(bbMessage.DateRead)
+	switch {
+	case isUnsend(raw):
+		return &imessage.Unsend{MessageHeader: header}, nil
+	case mode == asEdit && raw.DateEdited != 0:
+		download := countEffectiveAttachments(raw.Attachments) == 1 && bb.bridge.IsCaptionInMessage()
+		return &imessage.Edit{
+			MessageHeader:  header,
+			MessageContent: bb.convertContent(raw, download),
+			EditedAt:       raw.DateEdited,
+		}, nil
 	}
-	message.IsDelivered = bbMessage.DateDelivered != 0
-	message.IsSent = bbMessage.DateCreated != 0 // assume yes because we made it to this part of the code
-	message.IsEmote = false                     // emojis seem to send either way, and BB doesn't say whether there is one or not
-	message.IsAudioMessage = bbMessage.IsAudioMessage
-	message.IsEdited = bbMessage.DateEdited != 0
-	message.IsRetracted = bbMessage.DateRetracted != 0
-
-	message.ReplyToGUID = bbMessage.ThreadOriginatorGUID
-	if bbMessage.ThreadOriginatorPart != "" {
-		replyPart, err := parseThreadOriginatorPart(bbMessage.ThreadOriginatorPart)
+	text := &imessage.Text{
+		MessageHeader:  header,
+		MessageContent: bb.convertContent(raw, true),
+		IsAudioMessage: raw.IsAudioMessage,
+		EditedAt:       raw.DateEdited,
+	}
+	if raw.ThreadOriginatorGUID != "" {
+		part, err := parseThreadOriginatorPart(raw.ThreadOriginatorPart)
 		if err != nil {
-			bb.log.Debug().Err(err).Str("threadOriginatorPart", bbMessage.ThreadOriginatorPart).Msg("Unable to parse ThreadOriginatorPart")
-		} else {
-			message.ReplyToPart = replyPart
+			bb.log.Debug().Err(err).Str("threadOriginatorPart", raw.ThreadOriginatorPart).Msg("Unable to parse ThreadOriginatorPart")
 		}
+		text.ReplyTo = &imessage.PartRef{GUID: raw.ThreadOriginatorGUID, Part: part}
 	}
+	return text, nil
+}
 
-	message.Tapback = bb.convertTapback(bbMessage)
-	message.Attachments = bb.convertAttachments(bbMessage.Attachments, downloadAttachments)
-
-	// Group name, member, and avatar changes all come through as messages
-	// with a special ItemType to denote it isn't a regular message
-	message.ItemType = imessage.ItemType(bbMessage.ItemType)
-
-	// Changes based on the ItemType, but denotes user or icon add vs remove actions
-	message.GroupActionType = imessage.GroupActionType(bbMessage.GroupActionType)
-	message.NewGroupName = bbMessage.GroupTitle
-
-	if parsedRL := parseRichLinkPayload(bbMessage); parsedRL != nil {
-		bb.applyRichLinkAttachments(bbMessage, parsedRL, &message)
+func (bb *blueBubbles) convertHeader(raw Message) (imessage.MessageHeader, error) {
+	if len(raw.Chats) == 0 || raw.Chats[0].GUID == "" {
+		return imessage.MessageHeader{}, fmt.Errorf("BlueBubbles message %s has no chat GUID", raw.GUID)
 	}
+	chatGUID := raw.Chats[0].GUID
+	header := imessage.MessageHeader{
+		GUID:     raw.GUID,
+		ChatGUID: chatGUID,
+		ThreadID: raw.Chats[0].GroupID,
+		IsFromMe: raw.IsFromMe,
+		IsRead:   raw.DateRead != 0,
+		Service:  raw.Handle.Service,
+		Time:     time.UnixMilli(raw.DateCreated),
+	}
+	// The handle is always the other person, so it's only the sender of
+	// messages that aren't from me.
+	if !raw.IsFromMe {
+		header.Sender = imessage.Identifier{LocalID: raw.Handle.Address, Service: raw.Handle.Service}
+	}
+	if header.Service == "" {
+		header.Service = imessage.ParseIdentifier(chatGUID).Service
+	}
+	bb.services.set(chatGUID, header.Service)
+	return header, nil
+}
 
+// convertMemberChange converts a member change made by me; its handle is the
+// member. Changes by others name the actor rather than the member, so they
+// aren't bridged (participant events resync the member list instead).
+func convertMemberChange(raw Message, header imessage.MessageHeader) (imessage.Message, error) {
+	if !raw.IsFromMe || raw.Handle.Address == "" {
+		return nil, fmt.Errorf("%w: member change without a known member", errNotBridged)
+	}
+	change := &imessage.MemberChange{
+		MessageHeader: header,
+		Member:        imessage.Identifier{LocalID: raw.Handle.Address, Service: raw.Handle.Service},
+	}
+	switch raw.GroupActionType {
+	case groupActionAddMember:
+		change.Action = imessage.MemberAdded
+	case groupActionRemoveMember:
+		change.Action = imessage.MemberRemoved
+	default:
+		return nil, fmt.Errorf("%w: unknown member action %d", errNotBridged, raw.GroupActionType)
+	}
+	return change, nil
+}
+
+func (bb *blueBubbles) convertAvatarChange(raw Message, header imessage.MessageHeader) (imessage.Message, error) {
+	switch raw.GroupActionType {
+	case groupActionRemoveAvatar:
+		return &imessage.AvatarChange{MessageHeader: header}, nil
+	case groupActionSetAvatar:
+		if len(raw.Attachments) != 1 {
+			return nil, fmt.Errorf("%w: avatar change with %d attachments", errNotBridged, len(raw.Attachments))
+		}
+		avatar := bb.convertAttachments(raw.Attachments, true)[0]
+		if avatar == nil {
+			return nil, fmt.Errorf("%w: avatar change without an avatar", errNotBridged)
+		}
+		return &imessage.AvatarChange{MessageHeader: header, Avatar: avatar}, nil
+	}
+	return nil, fmt.Errorf("%w: unknown avatar action %d", errNotBridged, raw.GroupActionType)
+}
+
+// convertContent converts the text, attachments and rich link of raw.
+func (bb *blueBubbles) convertContent(raw Message, download bool) imessage.MessageContent {
+	content := imessage.MessageContent{Body: raw.Text, Subject: raw.Subject}
+	attachments := bb.convertAttachments(raw.Attachments, download)
+	if parsed := parseRichLinkPayload(raw); parsed != nil {
+		content.RichLink = parsed.richLink
+		attachments = bb.applyRichLinkAttachments(raw, parsed, attachments)
+	}
 	// Rich-link processing above needs the original attachment indices. Only now
-	// remove the nil slots belonging to skipped empty plugin payloads (in both
-	// download and metadata-only modes so edit attachment counts match delivery).
-	message.Attachments = slices.DeleteFunc(message.Attachments, func(a *imessage.Attachment) bool { return a == nil })
-	if len(message.Attachments) == 0 {
-		message.Attachments = nil
+	// remove the nil slots belonging to skipped empty plugin payloads (also when
+	// not downloading, so edit attachment counts match delivery).
+	attachments = slices.DeleteFunc(attachments, func(a imessage.Attachment) bool { return a == nil })
+	if len(attachments) > 0 {
+		content.Attachments = attachments
 	}
-
-	message.ThreadID = bbMessage.Chats[0].GroupID
-
-	return &message, nil
+	return content
 }
 
 // convertTapback returns the tapback (classic, or iOS 18 / macOS Sequoia
-// custom emoji) bbMessage carries, if any.
-func (bb *blueBubbles) convertTapback(bbMessage Message) *imessage.Tapback {
-	if bbMessage.AssociatedMessageGUID == "" || (bbMessage.AssociatedMessageType == "" && bbMessage.AssociatedMessageEmoji == "") {
+// custom emoji) raw carries, if any.
+func (bb *blueBubbles) convertTapback(raw Message, header imessage.MessageHeader) *imessage.Tapback {
+	if raw.AssociatedMessageGUID == "" || (raw.AssociatedMessageType == "" && raw.AssociatedMessageEmoji == "") {
 		return nil
 	}
-	tbType, customEmoji := bb.convertBBTapbackToImessageTapback(string(bbMessage.AssociatedMessageType), bbMessage.AssociatedMessageEmoji)
-	isRemove := tbType >= 3000 && tbType < 4000
-	isCustomEmoji := tbType == imessage.TapbackCustomEmoji || tbType == imessage.TapbackCustomEmoji+imessage.TapbackRemoveOffset
-	if tbType == 0 || (isCustomEmoji && customEmoji == "" && !isRemove) {
+	tbType, customEmoji := bb.convertBBTapbackToImessageTapback(string(raw.AssociatedMessageType), raw.AssociatedMessageEmoji)
+	remove := tbType >= 3000 && tbType < 4000
+	if remove {
+		tbType -= imessage.TapbackRemoveOffset
+	}
+	if tbType == 0 || (tbType == imessage.TapbackCustomEmoji && customEmoji == "" && !remove) {
 		return nil
 	}
-	tb := &imessage.Tapback{
-		TargetGUID:  bbMessage.AssociatedMessageGUID,
-		Type:        tbType,
-		CustomEmoji: customEmoji,
-	}
-	if _, err := tb.Parse(); err != nil && !errors.Is(err, imessage.ErrUnknownTapbackTargetType) {
-		bb.log.Debug().Err(err).Str("associatedMessageGuid", bbMessage.AssociatedMessageGUID).Msg("Failed to parse tapback target GUID")
+	target, err := imessage.ParseTapbackTarget(raw.AssociatedMessageGUID)
+	switch {
+	case errors.Is(err, imessage.ErrUnknownTapbackTargetType):
+		// An unprefixed target is the GUID of the whole message.
+		target = imessage.PartRef{GUID: raw.AssociatedMessageGUID}
+	case err != nil:
+		bb.log.Debug().Err(err).Str("associatedMessageGuid", raw.AssociatedMessageGUID).Msg("Failed to parse tapback target GUID")
 		return nil
 	}
-	return tb
+	return &imessage.Tapback{
+		MessageHeader: header,
+		Target:        target,
+		Type:          tbType,
+		CustomEmoji:   customEmoji,
+		Remove:        remove,
+	}
 }
 
 // convertAttachments keeps each attachment at its source part index, even when
 // its download fails, so surviving parts don't shift and attachment-only
 // messages aren't mistaken for retractions. Empty hidden plugin payloads leave
 // a nil slot until rich-link substitute indices have been resolved.
-func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download bool) []*imessage.Attachment {
+func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download bool) []imessage.Attachment {
 	if len(bbAttachments) == 0 {
 		return nil
 	}
-	out := make([]*imessage.Attachment, len(bbAttachments))
+	out := make([]imessage.Attachment, len(bbAttachments))
 	for i, bbAttachment := range bbAttachments {
 		if isEmptyHiddenPluginPayload(bbAttachment) {
 			continue
 		}
-		listed := &imessage.Attachment{
-			GUID:     bbAttachment.GUID,
-			FileName: bbAttachment.TransferName,
-			MimeType: bbAttachment.MimeType,
-		}
-		out[i] = listed
 		if !download {
+			out[i] = &imessage.AttachmentStub{FileName: bbAttachment.TransferName, MimeType: bbAttachment.MimeType}
 			continue
 		}
 		downloaded, err := bb.downloadAttachment(bbAttachment.GUID, &bbAttachment)
 		if err != nil {
 			bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
-			listed.DownloadError = err.Error()
+			out[i] = &imessage.FailedDownload{FileName: bbAttachment.TransferName, Err: err.Error()}
 			continue
 		}
 		out[i] = downloaded
@@ -264,19 +356,18 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) *imessage.ChatIn
 	bb.services.set(bbChat.GUID, service)
 
 	return &imessage.ChatInfo{
-		JSONChatGUID: bbChat.GUID,
-		Identifier:   parsed,
-		DisplayName:  bbChat.DisplayName,
-		Members:      members,
-		ThreadID:     bbChat.GroupID,
-		Service:      service,
+		Identifier:  parsed,
+		DisplayName: bbChat.DisplayName,
+		Members:     members,
+		ThreadID:    bbChat.GroupID,
+		Service:     service,
 	}
 }
 
 // downloadAttachment saves attachment guid to a temp file. metadata is the
 // attachment as listed on its message, if known; it improves the log when the
 // download fails.
-func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*imessage.Attachment, error) {
+func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*imessage.LocalFile, error) {
 	info, err := call[Attachment](bb, apiRequest{method: http.MethodGet, path: "/api/v1/attachment/" + guid, quiet: true})
 	if err != nil {
 		return nil, bb.downloadFailed(guid, metadata, nil, err, "Failed to get attachment from BlueBubbles")
@@ -311,12 +402,10 @@ func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*i
 		bb.log.Error().Err(closeErr).Str("guid", guid).Msg("Error closing temp file")
 		return nil, closeErr
 	}
-	return &imessage.Attachment{
-		GUID:       guid,
-		PathOnDisk: tempFile.Name(),
-		FileName:   info.Data.TransferName,
-		MimeType:   info.Data.MimeType,
-		IsTemp:     true,
+	return &imessage.LocalFile{
+		Path:     tempFile.Name(),
+		FileName: info.Data.TransferName,
+		MimeType: info.Data.MimeType,
 	}, nil
 }
 
@@ -349,11 +438,4 @@ func (bb *blueBubbles) downloadFailed(guid string, metadata, info *Attachment, e
 	}
 	bb.log.Warn().Err(err).Str("attachmentGUID", guid).Str("fileName", fileName).Int("transferState", transferState).Msg(warnMsg)
 	return err
-}
-
-func timeToFloat(time time.Time) float64 {
-	if time.IsZero() {
-		return 0
-	}
-	return float64(time.Unix()) + float64(time.Nanosecond())/1e9
 }

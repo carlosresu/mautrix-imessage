@@ -39,54 +39,31 @@ const (
 
 var ClassicTapbacks = []TapbackType{TapbackLove, TapbackLike, TapbackDislike, TapbackLaugh, TapbackEmphasis, TapbackQuestion}
 
-type Tapback struct {
-	TargetGUID  string      `json:"target_guid"`
-	TargetPart  int         `json:"-"`
-	Remove      bool        `json:"-"`
-	Type        TapbackType `json:"type"`
-	CustomEmoji string      `json:"custom_emoji,omitempty"`
-}
-
-func (tapback *Tapback) Emoji() string {
-	if tapback == nil {
-		return ""
-	}
-	if tapback.Type == TapbackCustomEmoji && tapback.CustomEmoji != "" {
-		return tapback.CustomEmoji
-	}
-	return tapback.Type.Emoji()
-}
-
 var (
 	ErrUnknownNormalTapbackTarget = errors.New("unrecognized formatting of normal tapback target")
 	ErrInvalidTapbackTargetPart   = errors.New("tapback target part index is invalid")
 	ErrUnknownTapbackTargetType   = errors.New("unrecognized tapback target type")
 )
 
-func (tapback *Tapback) Parse() (*Tapback, error) {
-	if tapback.Type >= 3000 && tapback.Type < 4000 {
-		tapback.Type -= TapbackRemoveOffset
-		tapback.Remove = true
+// ParseTapbackTarget parses an associated message GUID: "p:<part>/<guid>" for
+// a message part, or "bp:<guid>" for a whole message.
+func ParseTapbackTarget(target string) (PartRef, error) {
+	if guid, ok := strings.CutPrefix(target, "bp:"); ok {
+		return PartRef{GUID: guid}, nil
 	}
-	if guid, ok := strings.CutPrefix(tapback.TargetGUID, "bp:"); ok {
-		tapback.TargetGUID = guid
-		return tapback, nil
-	}
-	target, ok := strings.CutPrefix(tapback.TargetGUID, "p:")
+	rest, ok := strings.CutPrefix(target, "p:")
 	if !ok {
-		return nil, fmt.Errorf("%w: '%s'", ErrUnknownTapbackTargetType, tapback.TargetGUID)
+		return PartRef{}, fmt.Errorf("%w: '%s'", ErrUnknownTapbackTargetType, target)
 	}
-	part, guid, ok := strings.Cut(target, "/")
+	part, guid, ok := strings.Cut(rest, "/")
 	if !ok || strings.Contains(guid, "/") {
-		return nil, fmt.Errorf("%w: '%s'", ErrUnknownNormalTapbackTarget, tapback.TargetGUID)
+		return PartRef{}, fmt.Errorf("%w: '%s'", ErrUnknownNormalTapbackTarget, target)
 	}
-	var err error
-	tapback.TargetPart, err = strconv.Atoi(part)
+	partIndex, err := strconv.Atoi(part)
 	if err != nil {
-		return nil, fmt.Errorf("%w: '%s' (%w)", ErrInvalidTapbackTargetPart, tapback.TargetGUID, err)
+		return PartRef{}, fmt.Errorf("%w: '%s' (%w)", ErrInvalidTapbackTargetPart, target, err)
 	}
-	tapback.TargetGUID = guid
-	return tapback, nil
+	return PartRef{GUID: guid, Part: partIndex}, nil
 }
 
 type TapbackType int

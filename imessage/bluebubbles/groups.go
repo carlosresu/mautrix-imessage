@@ -33,7 +33,7 @@ func (bb *blueBubbles) GetChatInfo(chatID string) (*imessage.ChatInfo, error) {
 	return bb.convertBBChatToiMessageChat(*chat), nil
 }
 
-func (bb *blueBubbles) GetGroupAvatar(chatID string) (*imessage.Attachment, error) {
+func (bb *blueBubbles) GetGroupAvatar(chatID string) (*imessage.LocalFile, error) {
 	chat, err := bb.getChat(chatID)
 	if err != nil {
 		return nil, err

@@ -64,10 +64,7 @@ func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
 
 			// When downloadAttachments is false, no HTTP requests are made and
 			// skipped empty plugin payloads are filtered consistently with delivery.
-			metaOnly, err := bb.convertBBMessageToiMessageWithOptions(raw, false)
-			if err != nil {
-				t.Fatal(err)
-			}
+			metaOnly := bb.convertContent(raw, false)
 			mu.Lock()
 			if len(requests) != 0 {
 				mu.Unlock()
@@ -78,15 +75,12 @@ func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
 				if metaOnly.Attachments != nil {
 					t.Fatalf("downloadAttachments=false kept skipped payload: %#v", metaOnly.Attachments)
 				}
-			} else if len(metaOnly.Attachments) != 1 || metaOnly.Attachments[0].GUID != "test" {
+			} else if len(metaOnly.Attachments) != 1 || metaOnly.Attachments[0].Name() != tc.att.TransferName {
 				t.Fatalf("downloadAttachments=false lost metadata: %+v", metaOnly.Attachments)
 			}
 
-			msg, err := bb.convertBBMessageToiMessage(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer msg.CleanupTempAttachments()
+			msg := convert[*imessage.Text](t, bb, raw)
+			defer imessage.RemoveTempFiles(msg)
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -98,10 +92,10 @@ func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
 				if len(requests) != 2 || requests[0] != "/api/v1/attachment/test" || requests[1] != "/api/v1/attachment/test/download" {
 					t.Fatalf("expected info and download requests, got %v", requests)
 				}
-				if len(msg.Attachments) != 1 || msg.Attachments[0].DownloadError != "" {
+				if len(msg.Attachments) != 1 {
 					t.Fatalf("expected surviving attachment, got %+v", msg.Attachments)
 				}
-				data, err := os.ReadFile(msg.Attachments[0].PathOnDisk)
+				data, err := os.ReadFile(localPath(t, msg.Attachments[0]))
 				if err != nil || string(data) != "abc" {
 					t.Fatalf("download data = %q, err = %v", data, err)
 				}
@@ -161,14 +155,11 @@ func TestEmptyHiddenPluginPayloadJSONTotalBytes(t *testing.T) {
 			defer srv.Close()
 
 			bb, _ := newTestConnector(t, srv.URL)
-			msg, err := bb.convertBBMessageToiMessage(Message{
+			msg := convert[*imessage.Text](t, bb, Message{
 				Chats:       []Chat{{GUID: "iMessage;-;+15551234567"}},
 				Attachments: []Attachment{att},
 			})
-			if err != nil {
-				t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-			}
-			defer msg.CleanupTempAttachments()
+			defer imessage.RemoveTempFiles(msg)
 
 			mu.Lock()
 			gotReqs := len(requests)
@@ -177,7 +168,7 @@ func TestEmptyHiddenPluginPayloadJSONTotalBytes(t *testing.T) {
 				if gotReqs != 0 || msg.Attachments != nil {
 					t.Fatalf("expected skipped attachment with 0 requests and nil attachments, got reqs=%d atts=%#v", gotReqs, msg.Attachments)
 				}
-			} else if gotReqs != 2 || len(msg.Attachments) != 1 || msg.Attachments[0].GUID != "att-1" {
+			} else if gotReqs != 2 || len(msg.Attachments) != 1 || msg.Attachments[0].Name() != att.TransferName {
 				t.Fatalf("expected attachment to be downloaded, got reqs=%d atts=%+v", gotReqs, msg.Attachments)
 			}
 		})
@@ -255,18 +246,15 @@ func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.
 							"icon":  map[string]any{"richLinkImageAttachmentSubstituteIndex": layout.iconIdx},
 						})
 					}
-					msg, err := bb.convertBBMessageToiMessage(raw)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer msg.CleanupTempAttachments()
+					msg := convert[*imessage.Text](t, bb, raw)
+					defer imessage.RemoveTempFiles(msg)
 
 					if richLink {
 						if msg.RichLink == nil || msg.RichLink.Image == nil || msg.RichLink.Image.Source == nil ||
 							!bytes.Equal(msg.RichLink.Image.Source.Data, hero) {
 							t.Fatalf("preview substitute indices lost alignment: %+v", msg.RichLink)
 						}
-						if len(msg.Attachments) != 1 || msg.Attachments[0].GUID != "real" {
+						if len(msg.Attachments) != 1 || msg.Attachments[0].Name() != realAtt.TransferName {
 							t.Fatalf("expected only real attachment after rich link folding, got %+v", msg.Attachments)
 						}
 					} else {
@@ -274,7 +262,7 @@ func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.
 							t.Fatalf("expected 3 non-skipped attachments, got %+v", msg.Attachments)
 						}
 						for _, att := range msg.Attachments {
-							if att.GUID == "empty" {
+							if att.Name() == emptyAtt.TransferName {
 								t.Fatal("skipped empty payload remained in message.Attachments")
 							}
 						}
@@ -282,8 +270,8 @@ func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.
 
 					var realSurviving string
 					for _, att := range msg.Attachments {
-						if att.GUID == "real" {
-							realSurviving = att.PathOnDisk
+						if att.Name() == realAtt.TransferName {
+							realSurviving = localPath(t, att)
 						}
 					}
 					data, err := os.ReadFile(realSurviving)
@@ -375,27 +363,28 @@ func TestAttachmentDownloadFailureWarnings(t *testing.T) {
 				if mixed {
 					raw.Attachments = append(raw.Attachments, Attachment{GUID: "surviving", TransferName: "real.txt", TransferState: 5})
 				}
-				msg, err := bb.convertBBMessageToiMessage(raw)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer msg.CleanupTempAttachments()
+				msg := convert[*imessage.Text](t, bb, raw)
+				defer imessage.RemoveTempFiles(msg)
 
-				if len(msg.Attachments) != len(raw.Attachments) || msg.Attachments[0].GUID != "failed" || msg.Attachments[0].DownloadError == "" {
+				if len(msg.Attachments) != len(raw.Attachments) {
+					t.Fatalf("failed attachment slot was lost: %+v", msg.Attachments)
+				}
+				if failed, ok := msg.Attachments[0].(*imessage.FailedDownload); !ok || failed.FileName != "photo.heic" || failed.Err == "" {
 					t.Fatalf("failed attachment slot was lost: %+v", msg.Attachments)
 				}
 				if mixed {
-					if msg.Attachments[1].GUID != "surviving" || msg.Attachments[1].DownloadError != "" {
+					surviving, ok := msg.Attachments[1].(*imessage.LocalFile)
+					if !ok {
 						t.Fatalf("surviving part shifted or failed: %+v", msg.Attachments)
 					}
-					data, err := os.ReadFile(msg.Attachments[1].PathOnDisk)
+					data, err := os.ReadFile(surviving.Path)
 					if err != nil || string(data) != "real file" {
 						t.Fatalf("surviving data = %q, error = %v", data, err)
 					}
 				} else if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
 					t.Fatalf("failed download left temp files: %v, error = %v", entries, err)
 				}
-				if strings.Contains(logs.String(), "secret-pw") || strings.Contains(msg.Attachments[0].DownloadError, "secret-pw") {
+				if strings.Contains(logs.String(), "secret-pw") || strings.Contains(msg.Attachments[0].(*imessage.FailedDownload).Err, "secret-pw") {
 					t.Fatal("attachment error leaked password")
 				}
 
@@ -539,12 +528,9 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 			}
 
 			// Delivery conversion and edit conversion must agree on the filtered attachment list.
-			delivered, err := bb.convertBBMessageToiMessage(editMsg)
-			if err != nil {
-				t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-			}
-			defer delivered.CleanupTempAttachments()
-			if len(delivered.Attachments) != 1 || delivered.Attachments[0].GUID != realPhoto.GUID {
+			delivered := convert[*imessage.Text](t, bb, editMsg)
+			defer imessage.RemoveTempFiles(delivered)
+			if len(delivered.Attachments) != 1 || delivered.Attachments[0].Name() != realPhoto.TransferName {
 				t.Fatalf("expected 1 filtered attachment (%s) on delivery, got %+v", realPhoto.GUID, delivered.Attachments)
 			}
 			mu.Lock()
@@ -555,15 +541,10 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 				t.Fatalf("handleMessageUpdated failed: %v", err)
 			}
 
-			var forwarded *imessage.Message
-			if got, ok := recvEvent[*imessage.Message](bb, nil); ok {
-				forwarded = got
-			} else {
-				t.Fatal("expected edited message to be enqueued")
-			}
-			defer forwarded.CleanupTempAttachments()
+			forwarded := mustRecvMessage[*imessage.Edit](t, bb)
+			defer imessage.RemoveTempFiles(forwarded)
 
-			if len(forwarded.Attachments) != 1 || forwarded.Attachments[0].GUID != realPhoto.GUID {
+			if len(forwarded.Attachments) != 1 || forwarded.Attachments[0].Name() != realPhoto.TransferName {
 				t.Fatalf("expected 1 filtered attachment (%s) on edit, got %+v", realPhoto.GUID, forwarded.Attachments)
 			}
 
@@ -575,12 +556,13 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 					t.Fatalf("empty hidden plugin payload must never be requested: %v", paths)
 				}
 			}
+			_, downloaded := forwarded.Attachments[0].(*imessage.LocalFile)
 			if captionInMessage {
-				if len(paths) != 2 || forwarded.Attachments[0].PathOnDisk == "" {
+				if len(paths) != 2 || !downloaded {
 					t.Fatalf("captionInMessage=true edit with 1 effective attachment must download it; paths=%v att=%+v", paths, forwarded.Attachments[0])
 				}
 			} else {
-				if len(paths) != 0 || forwarded.Attachments[0].PathOnDisk != "" {
+				if len(paths) != 0 || downloaded {
 					t.Fatalf("captionInMessage=false edit must stay metadata-only; paths=%v att=%+v", paths, forwarded.Attachments[0])
 				}
 			}

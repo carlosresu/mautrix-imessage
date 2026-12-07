@@ -1,6 +1,7 @@
 package bluebubbles
 
 import (
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -78,14 +79,17 @@ func defaultMessageQueryWith() []MessageQueryWith {
 }
 
 // convertChatQueryMessages converts newest-first query results to oldest-first messages.
-func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Message) []*imessage.Message {
-	resp := make([]*imessage.Message, 0, len(messages))
+func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Message) []imessage.Message {
+	resp := make([]imessage.Message, 0, len(messages))
 	for _, msg := range messages {
 		if len(msg.Chats) == 0 {
 			msg.Chats = []Chat{{GUID: chatID}}
 		}
-		converted, err := bb.convertBBMessageToiMessage(msg)
-		if err != nil {
+		converted, err := bb.convertMessage(msg, asNew)
+		if errors.Is(err, errNotBridged) {
+			bb.log.Debug().Err(err).Str("guid", msg.GUID).Msg("Not bridging message")
+			continue
+		} else if err != nil {
 			bb.log.Warn().Err(err).Str("guid", msg.GUID).Msg("Failed to convert message from BlueBubbles format to Matrix format")
 			continue
 		}
@@ -95,7 +99,7 @@ func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Messag
 	return resp
 }
 
-func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([]*imessage.Message, error) {
+func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([]imessage.Message, error) {
 	after := minDate.UnixMilli()
 	messages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
@@ -110,7 +114,7 @@ func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([
 	return bb.convertChatQueryMessages(chatID, messages), nil
 }
 
-func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]*imessage.Message, error) {
+func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessage.Message, error) {
 	messages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    min(limit, maxQueryPage),
@@ -138,14 +142,6 @@ func (bb *blueBubbles) getMessage(guid, with string) (*Message, error) {
 		return nil, err
 	}
 	return &res.Data, nil
-}
-
-func (bb *blueBubbles) GetMessage(guid string) (*imessage.Message, error) {
-	message, err := bb.getMessage(guid, "chats")
-	if err != nil {
-		return nil, err
-	}
-	return bb.convertBBMessageToiMessage(*message)
 }
 
 // queryChats lists chats newest-activity first. With stopBeforeCreatedMs set,

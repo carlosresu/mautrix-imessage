@@ -45,8 +45,8 @@ func (imh *iMessageHandler) Start() {
 		case evt := <-events:
 			start := time.Now()
 			switch evt := evt.(type) {
-			case *imessage.Message:
-				imh.HandleMessage(evt)
+			case imessage.MessageEvent:
+				imh.HandleMessage(evt.Message)
 			case *imessage.ReadReceipt:
 				imh.routeToPortal(evt.ChatGUID, evt)
 			case *imessage.SendMessageStatus:
@@ -84,29 +84,34 @@ func (imh *iMessageHandler) updateChatGUIDByThreadID(portal *Portal, threadID st
 	return portal
 }
 
-func (imh *iMessageHandler) HandleMessage(msg *imessage.Message) {
+func (imh *iMessageHandler) HandleMessage(msg imessage.Message) {
 	imh.handleMessage(msg, false)
 }
 
-func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
-	imh.log.Debugfln("Received incoming message %s in %s (%s)", msg.GUID, msg.ChatGUID, msg.ThreadID)
-	// TODO trace log
-	//imh.log.Debugfln("Received incoming message: %+v", msg)
-	portal := imh.updateChatGUIDByThreadID(imh.bridge.GetPortalByGUID(msg.ChatGUID), msg.ThreadID)
+func (imh *iMessageHandler) handleMessage(msg imessage.Message, retried bool) {
+	header := msg.Header()
+	imh.log.Debugfln("Received incoming %T %s in %s (%s)", msg, header.GUID, header.ChatGUID, header.ThreadID)
+	portal := imh.updateChatGUIDByThreadID(imh.bridge.GetPortalByGUID(header.ChatGUID), header.ThreadID)
 	if len(portal.MXID) == 0 && !portal.Identifier.IsGroup && portal.Identifier.Service == "any" {
-		if bound := imh.bridge.bindExistingDMPortal(msg.ChatGUID, msg.Service); bound != nil {
+		if bound := imh.bridge.bindExistingDMPortal(header.ChatGUID, header.Service); bound != nil {
 			portal = bound
 		}
 	}
-	if msg.ThreadID != "" && msg.ThreadID != portal.ThreadID {
-		portal.log.Infofln("Found portal thread ID in message: %s (prev: %s)", msg.ThreadID, portal.ThreadID)
-		portal.ThreadID = msg.ThreadID
+	if header.ThreadID != "" && header.ThreadID != portal.ThreadID {
+		portal.log.Infofln("Found portal thread ID in message: %s (prev: %s)", header.ThreadID, portal.ThreadID)
+		portal.ThreadID = header.ThreadID
 		if len(portal.MXID) > 0 {
 			portal.Update(nil)
 			portal.UpdateBridgeInfo()
 		}
 	}
 	if len(portal.MXID) == 0 {
+		if !startsRoom(msg) {
+			// It refers to a message, which can't be in a room that doesn't exist.
+			imh.log.Debugfln("Dropping %T %s: %s has no Matrix room", msg, header.GUID, header.ChatGUID)
+			imh.dropMessage(msg)
+			return
+		}
 		portal.log.Infoln("Creating Matrix room to handle message")
 		err := portal.CreateMatrixRoom(nil, nil)
 		if err != nil {
@@ -115,21 +120,33 @@ func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
 			return
 		}
 	}
-	ok, stopped := portal.enqueue(msg, PortalBufferTimeout)
+	ok, stopped := portal.enqueue(imessage.MessageEvent{Message: msg}, PortalBufferTimeout)
 	switch {
 	case ok:
 	case stopped:
 		imh.handleStoppedPortalMessage(portal, msg, retried)
 	default:
-		imh.log.Errorfln("Portal message buffer is still full after 10 seconds, dropping message %s", msg.GUID)
+		imh.log.Errorfln("Portal message buffer is still full after 10 seconds, dropping message %s", header.GUID)
 		imh.dropMessage(msg)
 	}
+}
+
+// startsRoom reports whether msg can be the first event of a Matrix room.
+// Edits, unsends and tapbacks refer to a message, so they can't.
+func startsRoom(msg imessage.Message) bool {
+	switch msg.(type) {
+	case *imessage.Text, *imessage.Rename, *imessage.MemberChange, *imessage.AvatarChange:
+		return true
+	case *imessage.Edit, *imessage.Unsend, *imessage.Tapback:
+		return false
+	}
+	return false
 }
 
 // handleStoppedPortalMessage routes a message whose portal stopped before it
 // could be queued: into the portal's redirect target if it has one, otherwise
 // through one more full routing attempt.
-func (imh *iMessageHandler) handleStoppedPortalMessage(portal *Portal, msg *imessage.Message, retried bool) {
+func (imh *iMessageHandler) handleStoppedPortalMessage(portal *Portal, msg imessage.Message, retried bool) {
 	if target := portal.resolveRedirectTarget(); target == nil || target == portal {
 		if !retried {
 			// Portal was deleted or replaced without an explicit merge redirect;
@@ -141,25 +158,27 @@ func (imh *iMessageHandler) handleStoppedPortalMessage(portal *Portal, msg *imes
 	} else if imh.enqueueInRedirectTarget(target, msg) {
 		return
 	}
-	imh.log.Debugfln("Portal %s stopped before message %s could be queued", portal.GUID, msg.GUID)
+	imh.log.Debugfln("Portal %s stopped before message %s could be queued", portal.GUID, msg.Header().GUID)
 	imh.dropMessage(msg)
 }
 
-func (imh *iMessageHandler) enqueueInRedirectTarget(target *Portal, msg *imessage.Message) bool {
+func (imh *iMessageHandler) enqueueInRedirectTarget(target *Portal, msg imessage.Message) bool {
 	if len(target.MXID) == 0 {
+		if !startsRoom(msg) {
+			return false
+		}
 		if err := target.CreateMatrixRoom(nil, nil); err != nil {
 			imh.log.Warnfln("Failed to create Matrix room for redirect target %s: %v", target.GUID, err)
 			return false
 		}
 	}
-	ok, _ := target.enqueue(msg, PortalBufferTimeout)
+	ok, _ := target.enqueue(imessage.MessageEvent{Message: msg}, PortalBufferTimeout)
 	return ok
 }
 
 // dropMessage releases a message that won't be bridged.
-func (imh *iMessageHandler) dropMessage(msg *imessage.Message) {
-	msg.CleanupTempAttachments()
-	imh.bridge.IM.MessageBridged(msg, false)
+func (imh *iMessageHandler) dropMessage(msg imessage.Message) {
+	imessage.RemoveTempFiles(msg)
 }
 
 // routeToPortal queues a receipt or status for an existing portal room,
@@ -200,25 +219,12 @@ func (imh *iMessageHandler) HandleTypingNotification(notif *imessage.TypingNotif
 }
 
 func (imh *iMessageHandler) HandleChat(chat *imessage.ChatInfo) {
-	chat.Identifier = imessage.ParseIdentifier(chat.JSONChatGUID)
-	if chat.Delete {
-		portal := imh.bridge.GetPortalByGUIDIfExists(chat.String())
-		if portal != nil {
-			portal.zlog.Info().Msg("Received delete command, deleting and cleaning up portal...")
-			portal.Delete()
-			portal.Cleanup(false)
-			portal.zlog.Info().Msg("Portal cleanup completed")
-		} else {
-			imh.log.Warnfln("Received delete command for unknown portal %s", chat.String())
-		}
-		return
-	}
 	portal := imh.bridge.GetPortalByGUID(chat.String())
 	portal = imh.updateChatGUIDByThreadID(portal, chat.ThreadID)
 	if len(portal.MXID) > 0 {
 		portal.log.Infoln("Syncing Matrix room to handle chat command")
 		portal.SyncWithInfo(chat)
-	} else if !chat.NoCreateRoom {
+	} else {
 		portal.log.Infoln("Creating Matrix room to handle chat command")
 		err := portal.CreateMatrixRoom(chat, nil)
 		if err != nil {
