@@ -82,7 +82,7 @@ func buildSendResponse(chatID string, msg Message) *imessage.SendResponse {
 	}
 }
 
-func (bb *blueBubbles) SendMessage(chatID, text string, replyTo string, replyToPart int, _ imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (bb *blueBubbles) SendMessage(chatID, text string, replyTo string, replyToPart int) (*imessage.SendResponse, error) {
 	bb.log.Trace().Str("chatID", chatID).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Msg("SendMessage")
 
 	privateAPI := bb.usingPrivateAPI.Load()
@@ -125,13 +125,9 @@ func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int) 
 		bb.echoes.forget("unsend:"+targetGUID, "")
 		return nil, err
 	}
+	// A retraction echoes as a retraction, not an empty edit. An empty-edit
+	// echo stays expected until it arrives (live or in catch-up) or expires.
 	if msg.DateRetracted != 0 {
-		bb.echoes.forget("unsend:"+targetGUID, "")
-	} else if isEmptyEditedMessage(msg) {
-		bb.markEdited(targetGUID, msg.DateEdited)
-		if msg.GUID != "" && msg.GUID != targetGUID {
-			bb.markEdited(msg.GUID, msg.DateEdited)
-		}
 		bb.echoes.forget("unsend:"+targetGUID, "")
 	}
 	return buildSendResponse(chatID, msg), nil
@@ -162,18 +158,15 @@ func (bb *blueBubbles) EditMessage(chatID string, targetGUID string, newText str
 		return nil, err
 	}
 
-	// Mark this edit as processed so its echo doesn't come back as a duplicate m.replace.
+	// Record the edit so its echo doesn't come back as a duplicate m.replace.
 	if msg.DateEdited != 0 {
-		bb.markEdited(targetGUID, msg.DateEdited)
-		if msg.GUID != "" && msg.GUID != targetGUID {
-			bb.markEdited(msg.GUID, msg.DateEdited)
-		}
+		bb.noteOwnEdit(targetGUID, msg.DateEdited)
 		bb.echoes.forget("edit:"+targetGUID, newText)
 	}
 	return buildSendResponse(chatID, msg), nil
 }
 
-func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, _ string, voiceMemo bool, _ imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, _ string, voiceMemo bool) (*imessage.SendResponse, error) {
 	bb.log.Trace().Str("chatID", chatID).Str("filename", filename).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Bool("voiceMemo", voiceMemo).Msg("SendFile")
 
 	data, err := os.ReadFile(pathOnDisk) //nolint:gosec // G304: pathOnDisk is the bridge's own temp file from SendFilePrepare
@@ -214,7 +207,7 @@ func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string
 
 	// AppleScript can't send a caption with the file, so send it as a second message.
 	if !privateAPI && text != "" {
-		if _, err := bb.SendMessage(chatID, text, replyTo, replyToPart, nil); err != nil {
+		if _, err := bb.SendMessage(chatID, text, replyTo, replyToPart); err != nil {
 			bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to send caption text after attachment")
 		}
 	}

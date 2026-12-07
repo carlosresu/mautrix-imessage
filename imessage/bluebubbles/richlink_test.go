@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 func makeTestPNG(t *testing.T, w, h int) []byte {
@@ -110,16 +112,16 @@ func TestSendMessageDDScanAndCapabilities(t *testing.T) {
 	bb.usingPrivateAPI.Store(true)
 
 	// 1. Private API enabled + URL => ddScan: true
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0, nil); err != nil {
+	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0); err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 	// 2. Private API enabled + no URL => ddScan omitted
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Just a normal message", "", 0, nil); err != nil {
+	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Just a normal message", "", 0); err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 	// 3. Private API disabled + URL => ddScan omitted (apple-script method)
 	bb.usingPrivateAPI.Store(false)
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0, nil); err != nil {
+	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0); err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 
@@ -669,10 +671,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 		}
 
-		msg, err := bb.convertBBMessageToiMessage(bbMsg)
-		if err != nil {
-			t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-		}
+		msg := convert[*imessage.Text](t, bb, bbMsg)
 		if len(msg.Attachments) != 0 {
 			t.Fatalf("expected consumed preview attachments to be excluded, got %d attachments", len(msg.Attachments))
 		}
@@ -720,27 +719,24 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 		}
 
-		msg, err := bb.convertBBMessageToiMessage(bbMsg)
-		if err != nil {
-			t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-		}
+		msg := convert[*imessage.Text](t, bb, bbMsg)
 		if msg.RichLink == nil || msg.RichLink.Image == nil || msg.RichLink.Image.Source == nil {
 			t.Fatalf("expected hidden image attachment to populate RichLink.Image")
 		}
 		if !bytes.Equal(msg.RichLink.Image.Source.Data, heroBytes) {
 			t.Fatalf("expected RichLink.Image bytes to match heroBytes")
 		}
-		if len(msg.Attachments) != 1 || msg.Attachments[0].GUID != "att-visible" {
+		if len(msg.Attachments) != 1 || msg.Attachments[0].Name() != "notes.txt" {
 			t.Fatalf("expected only att-visible to remain in message.Attachments, got %+v", msg.Attachments)
 		}
 		mu.Lock()
-		downloadedPaths["visible"] = msg.Attachments[0].PathOnDisk
+		downloadedPaths["visible"] = localPath(t, msg.Attachments[0])
 		mu.Unlock()
-		if _, err := os.Stat(msg.Attachments[0].PathOnDisk); err != nil {
+		if _, err := os.Stat(localPath(t, msg.Attachments[0])); err != nil {
 			t.Fatalf("expected regular visible attachment temp file to remain intact: %v", err)
 		}
 		// Clean up the surviving visible attachment temp file and confirm no others exist.
-		msg.CleanupTempAttachments()
+		imessage.RemoveTempFiles(msg)
 
 		entries, err := os.ReadDir(tmpDir)
 		if err != nil {
@@ -773,10 +769,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 		}
 
-		msg, err := bb.convertBBMessageToiMessage(bbMsg)
-		if err != nil {
-			t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-		}
+		msg := convert[*imessage.Text](t, bb, bbMsg)
 		if len(msg.Attachments) != 0 {
 			t.Fatalf("expected failed pluginPayloadAttachment to be excluded, got %+v", msg.Attachments)
 		}
@@ -804,10 +797,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 		}
 
-		msg, err := bb.convertBBMessageToiMessageWithOptions(bbMsg, false)
-		if err != nil {
-			t.Fatalf("convertBBMessageToiMessageWithOptions failed: %v", err)
-		}
+		msg := bb.convertContent(bbMsg, false)
 		if len(msg.Attachments) != 0 {
 			t.Fatalf("expected preview attachment to be excluded even when downloadAttachments=false, got %+v", msg.Attachments)
 		}
@@ -832,15 +822,12 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 		}
 
-		msg, err := bb.convertBBMessageToiMessage(bbMsg)
-		if err != nil {
-			t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-		}
-		defer msg.CleanupTempAttachments()
+		msg := convert[*imessage.Text](t, bb, bbMsg)
+		defer imessage.RemoveTempFiles(msg)
 		if msg.RichLink != nil {
 			t.Fatalf("expected RichLink to be nil for app extension balloon, got %+v", msg.RichLink)
 		}
-		if len(msg.Attachments) != 1 || msg.Attachments[0].GUID != "att-hero" {
+		if len(msg.Attachments) != 1 || msg.Attachments[0].Name() != "hero.pluginPayloadAttachment" {
 			t.Fatalf("expected app extension attachment to stay untouched, got %+v", msg.Attachments)
 		}
 	})
@@ -873,16 +860,13 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 		}
 
-		msg, err := bb.convertBBMessageToiMessage(bbMsg)
-		if err != nil {
-			t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-		}
-		defer msg.CleanupTempAttachments()
+		msg := convert[*imessage.Text](t, bb, bbMsg)
+		defer imessage.RemoveTempFiles(msg)
 
-		if len(msg.Attachments) != 1 || msg.Attachments[0].GUID != "att-visible" {
+		if len(msg.Attachments) != 1 || msg.Attachments[0].Name() != "notes.txt" {
 			t.Fatalf("expected real visible attachment att-visible to be preserved, got %+v", msg.Attachments)
 		}
-		if _, err := os.Stat(msg.Attachments[0].PathOnDisk); err != nil {
+		if _, err := os.Stat(localPath(t, msg.Attachments[0])); err != nil {
 			t.Fatalf("expected real visible attachment temp file to remain intact: %v", err)
 		}
 		if msg.RichLink == nil || msg.RichLink.Image == nil || msg.RichLink.Image.Source == nil || !bytes.Equal(msg.RichLink.Image.Source.Data, heroBytes) {
@@ -909,10 +893,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 		}
 
-		msg, err := bb.convertBBMessageToiMessage(bbMsg)
-		if err != nil {
-			t.Fatalf("convertBBMessageToiMessage failed: %v", err)
-		}
+		msg := convert[*imessage.Text](t, bb, bbMsg)
 		if len(msg.Attachments) != 0 {
 			t.Fatalf("expected oversized preview attachment to be excluded, got %+v", msg.Attachments)
 		}

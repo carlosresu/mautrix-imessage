@@ -35,16 +35,6 @@ const (
 	defaultCatchUpExtraMargin     = 30 * time.Second
 	defaultEditRetractLookback    = 20 * time.Minute
 	defaultCatchUpChatScanWindow  = 24 * time.Hour
-	defaultEditKVTTL              = 30 * 24 * time.Hour
-	defaultEditKVCleanupInterval  = 24 * time.Hour
-	defaultInflightOpTTL          = 10 * time.Minute
-	// defaultRetractionTombstoneTTL bounds how long the highest successfully
-	// completed retraction op ID is remembered per GUID, so a late ack for an
-	// older (already evicted) edit can't re-mark the retracted message as edited.
-	defaultRetractionTombstoneTTL = 24 * time.Hour
-	kvEditedPrefix                = "bb_edit:"
-	maxTrackedEditedMessages      = 10000
-	maxTrackedInflightOps         = 10000
 )
 
 var _ imessage.API = (*blueBubbles)(nil)
@@ -65,17 +55,7 @@ type blueBubbles struct {
 	contacts               []Contact
 	contactRefreshInterval time.Duration
 
-	editedLock       sync.Mutex
-	lastEdited       map[string]int64
-	inflightOps      map[string][]inflightMessageOp
-	nextInflightOpID uint64
-	inflightOpTTL    time.Duration
-	inflightOpCap    int
-	// retractedOps holds, per GUID, the highest op ID of a successfully
-	// completed retraction. Bounded by retractionTombstoneTTL and inflightOpCap.
-	retractedOps           map[string]retractionTombstone
-	retractionTombstoneTTL time.Duration
-	echoes                 pendingEchoes
+	echoes pendingEchoes
 
 	httpClient      *http.Client
 	probeHTTPClient *http.Client
@@ -118,9 +98,6 @@ type blueBubbles struct {
 	catchUpOverlap        time.Duration
 	catchUpChatScanWindow time.Duration
 
-	editKVTTL             time.Duration
-	editKVCleanupInterval time.Duration
-
 	usingPrivateAPI atomic.Bool
 }
 
@@ -135,8 +112,6 @@ func New(bridge imessage.Bridge) imessage.API {
 		events: make(chan imessage.Event, 256),
 
 		contactRefreshInterval: defaultContactRefreshInterval,
-		lastEdited:             make(map[string]int64),
-		inflightOps:            make(map[string][]inflightMessageOp),
 
 		httpClient:      &http.Client{Timeout: defaultHTTPTimeout},
 		probeHTTPClient: &http.Client{Timeout: defaultProbeHTTPTimeout},
@@ -151,8 +126,6 @@ func New(bridge imessage.Bridge) imessage.API {
 		reconnectBaseDelay:    defaultReconnectBaseDelay,
 		reconnectMaxDelay:     defaultReconnectMaxDelay,
 		catchUpChatScanWindow: defaultCatchUpChatScanWindow,
-		editKVTTL:             defaultEditKVTTL,
-		editKVCleanupInterval: defaultEditKVCleanupInterval,
 
 		ctx:    ctx,
 		cancel: cancel,
@@ -308,7 +281,6 @@ func (bb *blueBubbles) Start() error {
 	if !bb.bridge.IsPeriodicSyncEnabled() {
 		go bb.contactRefreshLoop()
 	}
-	go bb.editKVCleanupLoop()
 	go bb.readReceiptLoop()
 
 	return nil

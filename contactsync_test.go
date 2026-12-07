@@ -72,7 +72,7 @@ func (f *fakeContactSyncIMAPI) GetChatInfo(chatID string) (*imessage.ChatInfo, e
 	return nil, errors.New("not implemented")
 }
 
-func (f *fakeContactSyncIMAPI) GetGroupAvatar(chatID string) (*imessage.Attachment, error) {
+func (f *fakeContactSyncIMAPI) GetGroupAvatar(chatID string) (*imessage.LocalFile, error) {
 	return nil, nil
 }
 

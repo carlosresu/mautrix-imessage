@@ -260,16 +260,11 @@ func TestConvertIMAttachmentDeletesTemp(t *testing.T) {
 	if err := os.WriteFile(tmpPath, []byte("hello"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	att := &imessage.Attachment{
-		GUID:          "att-temp-1",
-		PathOnDisk:    tmpPath,
-		FileName:      "test.bin",
-		MimeType:      "application/octet-stream",
-		IsTemp:        true,
-		DownloadError: "stop-before-upload",
-	}
-	if _, _, err := portal.convertIMAttachment(&imessage.Message{GUID: "m1"}, att, portal.MainIntent()); err == nil {
-		t.Fatal("expected converting a failed download to return an error")
+	att := &imessage.LocalFile{Path: tmpPath, FileName: "test.bin", MimeType: "application/octet-stream"}
+	// The fake homeserver has no media repo, so the upload fails; the temp
+	// file must be deleted anyway.
+	if _, _, err := portal.convertIMAttachment("m1", att, false, portal.MainIntent()); err == nil {
+		t.Fatal("expected the upload to the fake homeserver to fail")
 	}
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Fatalf("expected temp attachment to be deleted even when delete_media_after_upload=false, stat err=%v", err)

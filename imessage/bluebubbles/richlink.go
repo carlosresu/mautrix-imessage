@@ -340,11 +340,11 @@ func (p *parsedRichLink) applySpecialization(spec map[string]any) bool {
 	return firstNonEmptyString(spec, "siteName", "store", "publisher") != ""
 }
 
-func isRichLinkPreviewAttachment(bbAtt Attachment, downloaded *imessage.Attachment) bool {
+func isRichLinkPreviewAttachment(bbAtt Attachment, converted imessage.Attachment) bool {
 	return bbAtt.HideAttachment ||
 		strings.HasSuffix(strings.ToLower(bbAtt.TransferName), ".pluginpayloadattachment") ||
 		strings.Contains(strings.ToLower(bbAtt.UTI), "pluginpayloadattachment") ||
-		(downloaded != nil && strings.HasSuffix(strings.ToLower(downloaded.FileName), ".pluginpayloadattachment"))
+		(converted != nil && strings.HasSuffix(strings.ToLower(converted.Name()), ".pluginpayloadattachment"))
 }
 
 func detectPreviewImageMimeType(declaredMime string, data []byte) string {
@@ -381,21 +381,22 @@ func readFileCapped(path string, maxBytes int64) ([]byte, error) {
 
 // readAndDeletePreviewAttachment reads a downloaded preview image and deletes
 // its temp file. It returns no data unless the file is a readable image.
-func (bb *blueBubbles) readAndDeletePreviewAttachment(bbAtt Attachment, att *imessage.Attachment) ([]byte, string) {
-	defer bb.deletePreviewAttachment(att)
-	if att == nil || att.DownloadError != "" || att.PathOnDisk == "" {
+func (bb *blueBubbles) readAndDeletePreviewAttachment(bbAtt Attachment, att imessage.Attachment) ([]byte, string) {
+	file, ok := att.(*imessage.LocalFile)
+	if !ok {
 		return nil, ""
 	}
+	defer file.Remove()
 	if bbAtt.TotalBytes > maxInlineDataBytes {
-		bb.log.Warn().Int64("totalBytes", bbAtt.TotalBytes).Str("attachmentGUID", att.GUID).Msg("Skipping oversized rich link preview attachment")
+		bb.log.Warn().Int64("totalBytes", bbAtt.TotalBytes).Str("attachmentGUID", bbAtt.GUID).Msg("Skipping oversized rich link preview attachment")
 		return nil, ""
 	}
-	data, err := readFileCapped(att.PathOnDisk, maxInlineDataBytes)
+	data, err := readFileCapped(file.Path, maxInlineDataBytes)
 	if err != nil {
-		bb.log.Warn().Err(err).Str("attachmentGUID", att.GUID).Msg("Failed to read rich link preview attachment")
+		bb.log.Warn().Err(err).Str("attachmentGUID", bbAtt.GUID).Msg("Failed to read rich link preview attachment")
 		return nil, ""
 	}
-	declaredMime := att.MimeType
+	declaredMime := file.MimeType
 	if declaredMime == "" {
 		declaredMime = bbAtt.MimeType
 	}
@@ -406,29 +407,25 @@ func (bb *blueBubbles) readAndDeletePreviewAttachment(bbAtt Attachment, att *ime
 	return data, mimeType
 }
 
-func (bb *blueBubbles) deletePreviewAttachment(att *imessage.Attachment) {
-	if att == nil || !att.IsTemp || att.PathOnDisk == "" {
-		return
-	}
-	if err := att.Delete(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		bb.log.Warn().Err(err).Str("attachmentGUID", att.GUID).Msg("Failed to delete consumed rich link preview temp file")
+func deletePreviewAttachment(att imessage.Attachment) {
+	if file, ok := att.(*imessage.LocalFile); ok {
+		file.Remove()
 	}
 }
 
-// applyRichLinkAttachments sets message.RichLink and moves its preview images
-// out of message.Attachments, so Matrix doesn't get raw .pluginPayloadAttachment
-// files (and CaptionInMessage doesn't merge the link text onto a preview image).
-// The remaining attachments are compacted, so a plain rich-link message has its
-// text at part 0.
-func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parsedRichLink, message *imessage.Message) {
-	message.RichLink = parsed.richLink
-	n := min(len(message.Attachments), len(bbMessage.Attachments))
+// applyRichLinkAttachments moves the rich link's preview images out of
+// attachments (indexed like bbMessage.Attachments) into parsed.richLink, so
+// Matrix doesn't get raw .pluginPayloadAttachment files (and CaptionInMessage
+// doesn't merge the link text onto a preview image). It returns the remaining
+// attachments, so a plain rich-link message has its text at part 0.
+func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parsedRichLink, attachments []imessage.Attachment) []imessage.Attachment {
+	n := min(len(attachments), len(bbMessage.Attachments))
 	if n == 0 {
-		return
+		return attachments
 	}
 	consumed := make(map[int]bool)
 	isPreview := func(idx int) bool {
-		return idx >= 0 && idx < n && !consumed[idx] && isRichLinkPreviewAttachment(bbMessage.Attachments[idx], message.Attachments[idx])
+		return idx >= 0 && idx < n && !consumed[idx] && isRichLinkPreviewAttachment(bbMessage.Attachments[idx], attachments[idx])
 	}
 	// useImage consumes preview attachment idx, taking it as the link image
 	// when overwrite is set or no image data is known yet. A payload index
@@ -439,11 +436,11 @@ func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parse
 		}
 		consumed[idx] = true
 		if !overwrite && hasAssetData(parsed.richLink.Image) {
-			bb.deletePreviewAttachment(message.Attachments[idx])
+			deletePreviewAttachment(attachments[idx])
 			return
 		}
 		bbAtt := bbMessage.Attachments[idx]
-		data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
+		data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, attachments[idx])
 		if len(data) == 0 {
 			return
 		}
@@ -465,7 +462,7 @@ func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parse
 	// The site icon isn't bridged, but its attachment is still a preview file.
 	if isPreview(parsed.iconSubIdx) {
 		consumed[parsed.iconSubIdx] = true
-		bb.deletePreviewAttachment(message.Attachments[parsed.iconSubIdx])
+		deletePreviewAttachment(attachments[parsed.iconSubIdx])
 	}
 	for _, idx := range parsed.extraImageSubIdxs {
 		useImage(idx, false)
@@ -474,14 +471,11 @@ func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parse
 		useImage(i, false)
 	}
 
-	remaining := message.Attachments[:0]
-	for i, att := range message.Attachments {
+	remaining := attachments[:0]
+	for i, att := range attachments {
 		if !consumed[i] {
 			remaining = append(remaining, att)
 		}
 	}
-	message.Attachments = remaining
-	if len(remaining) == 0 {
-		message.Attachments = nil
-	}
+	return remaining
 }

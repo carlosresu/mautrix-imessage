@@ -122,76 +122,68 @@ func (bb *blueBubbles) handleEvent(name string, payload json.RawMessage) error {
 }
 
 // emit hands evt to the bridge without blocking the websocket reader.
-func (bb *blueBubbles) emit(evt imessage.Event) {
+func (bb *blueBubbles) emit(evt imessage.Event) bool {
 	select {
 	case bb.events <- evt:
+		return true
 	default:
 		bb.log.Warn().Type("event", evt).Msg("Incoming event buffer is full, dropping event")
+		return false
 	}
 }
 
-// emitReceiptOrDelivery reports that message was read or, failing that, delivered.
-func (bb *blueBubbles) emitReceiptOrDelivery(message *imessage.Message) {
+// emitMessage converts raw and hands it to the bridge without blocking.
+func (bb *blueBubbles) emitMessage(raw Message, mode convertMode) error {
+	msg, err := bb.convertMessage(raw, mode)
+	if errors.Is(err, errNotBridged) {
+		bb.log.Debug().Err(err).Str("guid", raw.GUID).Msg("Not bridging message")
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if !bb.emit(imessage.MessageEvent{Message: msg}) {
+		imessage.RemoveTempFiles(msg)
+	}
+	return nil
+}
+
+// emitReceiptOrDelivery reports that raw was read or, failing that, delivered.
+func (bb *blueBubbles) emitReceiptOrDelivery(raw Message) {
+	if len(raw.Chats) == 0 || raw.Chats[0].GUID == "" {
+		return
+	}
+	chatGUID := raw.Chats[0].GUID
 	switch {
-	case message.IsRead:
+	case raw.DateRead != 0:
 		bb.emit(&imessage.ReadReceipt{
-			SenderGUID: message.ChatGUID,
-			IsFromMe:   !message.IsFromMe,
-			ChatGUID:   message.ChatGUID,
-			ReadUpTo:   message.GUID,
-			ReadAt:     message.ReadAt,
+			SenderGUID: chatGUID,
+			IsFromMe:   !raw.IsFromMe,
+			ChatGUID:   chatGUID,
+			ReadUpTo:   raw.GUID,
+			ReadAt:     time.UnixMilli(raw.DateRead),
 		})
-	case message.IsDelivered:
+	case raw.DateDelivered != 0:
 		bb.emit(&imessage.SendMessageStatus{
-			GUID:     message.GUID,
-			ChatGUID: message.ChatGUID,
+			GUID:     raw.GUID,
+			ChatGUID: chatGUID,
 			Status:   "delivered",
-			Service:  imessage.ParseIdentifier(message.ChatGUID).Service,
+			Service:  imessage.ParseIdentifier(chatGUID).Service,
 		})
 	}
-}
-
-// isEmptyEditedMessage reports whether raw is an empty-content edit used by
-// some macOS versions to represent an unsend (date_retracted stays 0).
-func isEmptyEditedMessage(raw Message) bool {
-	return raw.DateEdited != 0 &&
-		raw.DateRetracted == 0 &&
-		imessage.ItemType(raw.ItemType) == imessage.ItemTypeMessage &&
-		raw.Text == "" &&
-		raw.Subject == "" &&
-		countEffectiveAttachments(raw.Attachments) == 0 &&
-		raw.AssociatedMessageGUID == ""
-}
-
-// messageOp classifies data for in-flight edit tracking.
-func messageOp(data Message) (inflightMessageOpKind, int64) {
-	switch {
-	case data.DateRetracted != 0:
-		return inflightOpRetraction, 0
-	case data.DateEdited != 0:
-		return inflightOpEdit, data.DateEdited
-	}
-	return inflightOpMessage, 0
 }
 
 func (bb *blueBubbles) handleNewMessage(data Message) error {
-	if imessage.ItemType(data.ItemType) == imessage.ItemTypeName && len(data.Chats) > 0 &&
+	if data.ItemType == itemTypeName && len(data.Chats) > 0 &&
 		bb.echoes.consume("rename:"+data.Chats[0].GUID, data.GroupTitle) {
 		bb.log.Debug().Str("chatGUID", data.Chats[0].GUID).Str("groupTitle", data.GroupTitle).Msg("Suppressing echo of Matrix-initiated group rename")
 		return nil
 	}
-
-	message, err := bb.convertBBMessageToiMessage(data)
-	if err != nil {
+	if err := bb.emitMessage(data, asNew); err != nil {
 		return err
 	}
-	kind, editTS := messageOp(data)
-	if ok, err := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
-		bb.log.Warn().Err(err).Msg("Incoming message buffer is full")
-	}
 	// Edits and unsends are handled as messages; only plain messages carry receipts.
-	if !message.IsEdited && !message.IsRetracted {
-		bb.emitReceiptOrDelivery(message)
+	if data.DateEdited == 0 && data.DateRetracted == 0 {
+		bb.emitReceiptOrDelivery(data)
 	}
 	return nil
 }
@@ -219,42 +211,46 @@ func (bb *blueBubbles) handleMessageSendError(data Message) {
 	})
 }
 
+// staleEditAge bounds how old an edit on an updated-message event can be and
+// still be bridged. Older edits are delivery or read updates of messages
+// edited long ago, whose last bridged edit may not be recorded.
+const staleEditAge = 30 * 24 * time.Hour
+
+// handleMessageUpdated handles a delivery, read, edit or unsend of a message.
+// The portal skips edits it already bridged; the checks here only avoid
+// downloading and queueing them.
 func (bb *blueBubbles) handleMessageUpdated(data Message) error {
-	isRetracted := data.DateRetracted != 0
-	isEmptyEdit := isEmptyEditedMessage(data)
-	isNewEdit := false
-	if data.DateEdited != 0 {
-		switch {
-		case bb.echoes.consume("edit:"+data.GUID, data.Text):
-			// Echo of our own Matrix-initiated edit (arrived before HTTP response or without dateEdited in response).
-			bb.markEdited(data.GUID, data.DateEdited)
-		case isEmptyEdit && bb.echoes.consume("unsend:"+data.GUID, ""):
-			// Echo of our own Matrix-initiated unsend on macOS versions that edit to empty.
-			bb.markEdited(data.GUID, data.DateEdited)
-		default:
-			isNewEdit = bb.isNewEdit(data.GUID, data.DateEdited)
+	switch {
+	case isUnsend(data):
+		if isEmptyEditedMessage(data) && bb.echoes.consume("unsend:"+data.GUID, "") {
+			bb.log.Debug().Str("guid", data.GUID).Msg("Suppressing echo of Matrix-initiated unsend")
+			return nil
+		}
+		return bb.emitMessage(data, asEdit)
+	case data.DateEdited == 0:
+	case bb.echoes.consume("edit:"+data.GUID, data.Text):
+		// Echo of an edit made from Matrix, which may arrive before the HTTP
+		// response or without dateEdited in it.
+		bb.noteOwnEdit(data.GUID, data.DateEdited)
+	case data.DateEdited > bb.lastBridgedEdit(data.GUID) && time.Since(time.UnixMilli(data.DateEdited)) < staleEditAge:
+		if err := bb.emitMessage(data, asEdit); err != nil {
+			return err
 		}
 	}
-
-	// Only download attachments when forwarding a genuine new edit that may re-upload
-	// a single combined attachment+caption; delivery/read/retract updates, suppressed
-	// echoes, and caption-only edits do not need media fetched to disk.
-	downloadAttachments := isNewEdit && !isRetracted && bb.shouldDownloadEditAttachments(countEffectiveAttachments(data.Attachments))
-	message, err := bb.convertBBMessageToiMessageWithOptions(data, downloadAttachments)
-	if err != nil {
-		return err
-	}
-
-	if isNewEdit || isRetracted {
-		kind, editTS := messageOp(data)
-		if ok, err := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
-			bb.log.Warn().Err(err).Msg("Incoming message buffer is full")
-		}
-	}
-	if !isRetracted && !isEmptyEdit {
-		bb.emitReceiptOrDelivery(message)
-	}
+	bb.emitReceiptOrDelivery(data)
 	return nil
+}
+
+// lastBridgedEdit returns when guid was last edited on Matrix (Unix ms), or 0.
+func (bb *blueBubbles) lastBridgedEdit(guid string) int64 {
+	return imessage.ParseEditTime(bb.bridge.GetKV(imessage.LastEditKey(guid)))
+}
+
+// noteOwnEdit records an edit made from Matrix, so it isn't bridged back.
+func (bb *blueBubbles) noteOwnEdit(guid string, editedAt int64) {
+	if guid != "" && editedAt > bb.lastBridgedEdit(guid) {
+		bb.bridge.SetKV(imessage.LastEditKey(guid), strconv.FormatInt(editedAt, 10))
+	}
 }
 
 func (bb *blueBubbles) handleChatChanged(data Message) error {
@@ -278,13 +274,11 @@ func (bb *blueBubbles) handleChatReadStatusChanged(rec MessageReadResponse) {
 		return
 	}
 	// chat-read-status-changed fires when the local BlueBubbles user marks a chat read/unread.
-	now := time.Now()
 	bb.emit(&imessage.ReadReceipt{
-		SenderGUID:     rec.ChatGUID,
-		IsFromMe:       true,
-		ChatGUID:       rec.ChatGUID,
-		ReadUpTo:       chat.LastMessage.GUID,
-		ReadAt:         now,
-		JSONUnixReadAt: timeToFloat(now),
+		SenderGUID: rec.ChatGUID,
+		IsFromMe:   true,
+		ChatGUID:   rec.ChatGUID,
+		ReadUpTo:   chat.LastMessage.GUID,
+		ReadAt:     time.Now(),
 	})
 }

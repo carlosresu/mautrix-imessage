@@ -17,138 +17,23 @@
 package imessage
 
 import (
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/gabriel-vasile/mimetype"
-	log "maunium.net/go/maulogger/v2"
 )
 
-type Message struct {
-	RowID int `json:"-"`
-
-	GUID           string     `json:"guid"`
-	Time           time.Time  `json:"-"`
-	JSONUnixTime   float64    `json:"timestamp"`
-	Subject        string     `json:"subject"`
-	Text           string     `json:"text"`
-	ChatGUID       string     `json:"chat_guid"`
-	JSONSenderGUID string     `json:"sender_guid"`
-	Sender         Identifier `json:"-"`
-	JSONTargetGUID string     `json:"target_guid"`
-	Target         Identifier `json:"-"`
-
-	// The service from the sender_guid is extracted and stored here.
-	Service string `json:"service"`
-
-	IsFromMe       bool      `json:"is_from_me"`
-	IsRead         bool      `json:"is_read"`
-	ReadAt         time.Time `json:"-"`
-	JSONUnixReadAt float64   `json:"read_at"`
-	IsDelivered    bool
-	IsSent         bool
-	IsEmote        bool
-	IsAudioMessage bool `json:"is_audio_message"`
-	IsEdited       bool
-	IsRetracted    bool
-
-	ReplyToGUID string   `json:"thread_originator_guid,omitempty"`
-	ReplyToPart int      `json:"thread_originator_part,omitempty"`
-	Tapback     *Tapback `json:"associated_message,omitempty"`
-
-	ReplyProcessed bool `json:"-"`
-
-	// Deprecated: use attachments array
-	Attachment *Attachment `json:"attachment,omitempty"`
-
-	Attachments []*Attachment `json:"attachments,omitempty"`
-
-	ErrorNotice string `json:"error_notice,omitempty"`
-
-	ItemType        ItemType        `json:"item_type,omitempty"`
-	GroupActionType GroupActionType `json:"group_action_type,omitempty"`
-	NewGroupName    string          `json:"new_group_title,omitempty"`
-
-	RichLink *RichLink `json:"rich_link,omitempty"`
-
-	Metadata MessageMetadata `json:"metadata,omitempty"`
-
-	ThreadID string `json:"thread_id,omitempty"`
-
-	// BridgeOperationID optionally identifies this specific queued message
-	// delivery for connectors that track multiple in-flight operations sharing
-	// the same GUID (such as an original message followed by an edit or retraction).
-	BridgeOperationID uint64 `json:"-"`
-
-	// BridgeEditTimestamp carries the connector's edit timestamp for a queued
-	// edit delivery so an exact acknowledgment can still persist it even if the
-	// connector's in-flight tracking entry expired or was evicted.
-	BridgeEditTimestamp int64 `json:"-"`
-}
-
-type MessageMetadata = map[string]interface{}
-
-func (msg *Message) SenderText() string {
-	if msg.IsFromMe {
-		return "self"
-	}
-	return msg.Sender.LocalID
-}
-
-// CleanupTempAttachments removes any temporary on-disk attachment files created
-// by a connector (e.g. BlueBubbles downloads), ignoring already-deleted files.
-func (msg *Message) CleanupTempAttachments() {
-	if msg == nil {
-		return
-	}
-	for _, att := range msg.Attachments {
-		if att != nil && att.IsTemp && att.PathOnDisk != "" {
-			if err := att.Delete(); err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.DefaultLogger.Warnfln("Failed to delete temp attachment %s in %s: %v", att.PathOnDisk, msg.GUID, err)
-			}
-		}
-	}
-}
-
 type ReadReceipt struct {
-	SenderGUID string `json:"sender_guid"`
-	IsFromMe   bool   `json:"is_from_me"`
-	ChatGUID   string `json:"chat_guid"`
-	ReadUpTo   string `json:"read_up_to"`
-
-	ReadAt         time.Time `json:"-"`
-	JSONUnixReadAt float64   `json:"read_at"`
+	SenderGUID string
+	IsFromMe   bool
+	ChatGUID   string
+	ReadUpTo   string
+	ReadAt     time.Time
 }
 
 type TypingNotification struct {
-	ChatGUID string `json:"chat_guid"`
-	Typing   bool   `json:"typing"`
+	ChatGUID string
+	Typing   bool
 }
-
-type GroupActionType int
-
-const (
-	GroupActionAddUser    GroupActionType = 0
-	GroupActionRemoveUser GroupActionType = 1
-
-	GroupActionSetAvatar    GroupActionType = 1
-	GroupActionRemoveAvatar GroupActionType = 2
-)
-
-type ItemType int
-
-const (
-	ItemTypeMessage ItemType = iota
-	ItemTypeMember
-	ItemTypeName
-	ItemTypeAvatar
-
-	ItemTypeError ItemType = -100
-)
 
 type Contact struct {
 	FirstName string   `json:"first_name,omitempty"`
@@ -187,68 +72,17 @@ func (contact *Contact) Name() string {
 	}
 }
 
-type Attachment struct {
-	GUID          string `json:"guid,omitempty"`
-	PathOnDisk    string `json:"path_on_disk"`
-	FileName      string `json:"file_name"`
-	MimeType      string `json:"mime_type,omitempty"`
-	DownloadError string `json:"-"`
-	IsTemp        bool   `json:"-"`
-	triedMagic    bool
-}
-
-func (attachment *Attachment) GetMimeType() string {
-	if attachment.MimeType == "" {
-		if attachment.triedMagic {
-			return ""
-		}
-		attachment.triedMagic = true
-		mime, err := mimetype.DetectFile(attachment.PathOnDisk)
-		if err != nil {
-			log.DefaultLogger.Warnfln("Failed to detect mime type from %s: %v", attachment.PathOnDisk, err)
-			return ""
-		}
-		attachment.MimeType = mime.String()
-	}
-	return attachment.MimeType
-}
-
-func (attachment *Attachment) GetFileName() string {
-	return attachment.FileName
-}
-
-func (attachment *Attachment) Read() ([]byte, error) {
-	if attachment.DownloadError != "" {
-		return nil, fmt.Errorf("failed to download attachment: %s", attachment.DownloadError)
-	}
-	if strings.HasPrefix(attachment.PathOnDisk, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get home directory: %w", err)
-		}
-		attachment.PathOnDisk = filepath.Join(home, attachment.PathOnDisk[2:])
-	}
-	return os.ReadFile(attachment.PathOnDisk)
-}
-
-func (attachment *Attachment) Delete() error {
-	return os.Remove(attachment.PathOnDisk)
-}
-
 type ChatIdentifier struct {
-	ChatGUID string `json:"chat_guid"`
-	ThreadID string `json:"thread_id,omitempty"`
+	ChatGUID string
+	ThreadID string
 }
 
 type ChatInfo struct {
-	JSONChatGUID string `json:"chat_guid"`
-	Identifier   `json:"-"`
-	DisplayName  string   `json:"title"`
-	Members      []string `json:"members"`
-	NoCreateRoom bool     `json:"no_create_room"`
-	ThreadID     string   `json:"thread_id,omitempty"`
-	Delete       bool     `json:"delete,omitempty"`
-	Service      string   `json:"service,omitempty"`
+	Identifier
+	DisplayName string
+	Members     []string
+	ThreadID    string
+	Service     string
 }
 
 type Identifier struct {
@@ -292,16 +126,15 @@ func (id Identifier) String() string {
 }
 
 type SendResponse struct {
-	GUID     string    `json:"guid"`
-	Service  string    `json:"service"`
-	ChatGUID string    `json:"chat_guid"`
-	Time     time.Time `json:"-"`
-	UnixTime float64   `json:"timestamp"`
+	GUID     string
+	Service  string
+	ChatGUID string
+	Time     time.Time
 }
 
 type CreateGroupResponse struct {
-	GUID     string `json:"guid"`
-	ThreadID string `json:"thread_id"`
+	GUID     string
+	ThreadID string
 }
 
 type ConnectorHealth struct {
@@ -324,12 +157,12 @@ type ConnectorHealth struct {
 }
 
 type SendMessageStatus struct {
-	GUID       string `json:"guid"`
-	ChatGUID   string `json:"chat_guid"`
-	Status     string `json:"status"`
-	Service    string `json:"service"`
-	Message    string `json:"message,omitempty"`
-	StatusCode string `json:"status_code,omitempty"`
+	GUID       string
+	ChatGUID   string
+	Status     string
+	Service    string
+	Message    string
+	StatusCode string
 }
 
 // RichLinkAsset is a link preview's image.
