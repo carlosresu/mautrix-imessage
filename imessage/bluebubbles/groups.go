@@ -143,9 +143,8 @@ func normalizeParticipantAddress(address string) string {
 	return trimmed
 }
 
-// groupAdmin sends a group-management request for chatID after checking the
-// chat can be managed at all.
-func (bb *blueBubbles) groupAdmin(action, chatID string, r apiRequest) error {
+// checkGroupAdmin reports why chatID can't be managed, if it can't.
+func (bb *blueBubbles) checkGroupAdmin(action, chatID string) error {
 	if err := bb.requirePrivateAPI(action); err != nil {
 		return err
 	}
@@ -156,6 +155,19 @@ func (bb *blueBubbles) groupAdmin(action, chatID string, r apiRequest) error {
 	if parsed.Service == "SMS" || (parsed.Service == "any" && bb.services.get(chatID) == "SMS") {
 		return errors.New("SMS/MMS group chats cannot be modified")
 	}
+	return nil
+}
+
+// groupAdmin sends a group-management request for chatID after checking the
+// chat can be managed at all.
+func (bb *blueBubbles) groupAdmin(action, chatID string, r apiRequest) error {
+	if err := bb.checkGroupAdmin(action, chatID); err != nil {
+		return err
+	}
+	return bb.sendGroupAdmin(action, chatID, r)
+}
+
+func (bb *blueBubbles) sendGroupAdmin(action, chatID string, r apiRequest) error {
 	r.path = "/api/v1/chat/" + chatID + r.path
 	res, err := call[any](bb, r)
 	if err != nil {
@@ -168,8 +180,14 @@ func (bb *blueBubbles) groupAdmin(action, chatID string, r apiRequest) error {
 }
 
 func (bb *blueBubbles) SetGroupName(chatID, name string) error {
+	const action = "rename group chat"
+	// Check first: a rename rejected locally must not displace the pending
+	// echo of an earlier rename that did go through.
+	if err := bb.checkGroupAdmin(action, chatID); err != nil {
+		return err
+	}
 	bb.echoes.expect("rename:"+chatID, name)
-	err := bb.groupAdmin("rename group chat", chatID, apiRequest{method: http.MethodPut, body: UpdateChatRequest{DisplayName: name}})
+	err := bb.sendGroupAdmin(action, chatID, apiRequest{method: http.MethodPut, body: UpdateChatRequest{DisplayName: name}})
 	if err != nil {
 		bb.echoes.forget("rename:"+chatID, name)
 	}

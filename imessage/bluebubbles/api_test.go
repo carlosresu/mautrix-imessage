@@ -1619,6 +1619,13 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 	if gotRename.DisplayName != "Weekend Trip" {
 		t.Fatalf("unexpected rename payload: %+v", gotRename)
 	}
+	// A second rename rejected locally before the echo arrives must not
+	// displace the first rename's pending echo.
+	bb.usingPrivateAPI.Store(false)
+	if err := bb.SetGroupName("iMessage;+;chat123", "Rejected"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported without Private API, got %v", err)
+	}
+	bb.usingPrivateAPI.Store(true)
 	renameEcho := json.RawMessage(`{"guid":"rn-1","itemType":2,"groupTitle":"Weekend Trip","dateCreated":1700000000000,"chats":[{"guid":"iMessage;+;chat123"}]}`)
 	if err := bb.handleEvent(NewMessage, renameEcho); err != nil {
 		t.Fatalf("handleNewMessage rename echo failed: %v", err)
