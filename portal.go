@@ -2567,7 +2567,10 @@ func (portal *Portal) convertEditediMessage(msg *imessage.Edit, dbMessage *datab
 	// When attachments and caption are bridged as separate events (caption_in_message: false,
 	// 2+ attachments, or an attachment that failed when first bridged), target only the
 	// stored caption event instead of re-uploading media.
-	captionPart := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, len(msg.Attachments))
+	var captionPart *database.Message
+	if len(msg.Attachments) > 0 {
+		captionPart = portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, len(msg.Attachments))
+	}
 	isSingleCombinedCaption := len(msg.Attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage && captionPart == nil
 	if len(msg.Attachments) > 0 && !isSingleCombinedCaption {
 		text := portal.convertIMText(msg.GUID, &msg.MessageContent)
@@ -2595,15 +2598,12 @@ func (portal *Portal) convertEditediMessage(msg *imessage.Edit, dbMessage *datab
 	return nil, nil
 }
 
-// sendParts sends converted parts of message guid, skipping nil ones. If
-// dbMessage is set, it stores each sent part as a new message. It reports
-// whether all parts sent.
+// sendParts sends the converted parts of message guid. If dbMessage is set,
+// it stores each sent part as a new message. It reports whether all parts
+// sent.
 func (portal *Portal) sendParts(guid string, parts []*ConvertedMessage, intent *appservice.IntentAPI, ts int64, dbMessage *database.Message) bool {
 	allSucceeded := true
 	for index, converted := range parts {
-		if converted == nil {
-			continue
-		}
 		portal.log.Debugfln("Sending iMessage attachment %s.%d", guid, index)
 		resp, err := portal.sendMessage(intent, converted.Type, converted.Content, converted.Extra, ts)
 		if err != nil {
