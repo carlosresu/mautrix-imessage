@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,41 @@ func (bb *blueBubbles) contactRefreshLoop() {
 	}
 }
 
+// contactMatch reports whether contact c has address exactly, or else which of
+// its phone numbers matches address by suffix (as with and without a country
+// code).
+func contactMatch(c Contact, address string) (exact bool, suffixNumber string) {
+	if strings.Contains(address, "@") {
+		trimmed := strings.TrimSpace(address)
+		return slices.ContainsFunc(c.Emails, func(e Email) bool {
+			return strings.EqualFold(strings.TrimSpace(e.Address), trimmed)
+		}), ""
+	}
+	numericAddress := numericOnly(address)
+	if numericAddress == "" {
+		return false, ""
+	}
+	for _, p := range c.PhoneNumbers {
+		numericPhone := numericOnly(p.Address)
+		switch {
+		case numericPhone == "":
+		case numericPhone == numericAddress:
+			return true, ""
+		case suffixNumber != "":
+		case len(numericPhone) >= 7 && len(numericPhone) <= 15 && strings.HasSuffix(numericAddress, numericPhone),
+			// Require at least 10 digits on the incoming address for reverse suffix matching
+			// so SMS short codes (e.g. 262966) don't falsely match contacts' phone numbers.
+			len(numericAddress) >= 10 && len(numericAddress) <= 15 && strings.HasSuffix(numericPhone, numericAddress):
+			suffixNumber = numericPhone
+		}
+	}
+	return false, suffixNumber
+}
+
+// matchHandleToContact finds the contact for address. Exact matches beat
+// suffix matches, and contacts from the Mac's database ("db") beat others.
+// Ambiguous suffix matches stay unresolved, so contact order can't pick the
+// wrong person's name or avatar.
 func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 	bb.contactsLock.RLock()
 	defer bb.contactsLock.RUnlock()
@@ -43,101 +79,35 @@ func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 		contact       Contact
 		matchedNumber string
 	}
-
-	var (
-		exactDB    *Contact
-		exactOther *Contact
-		suffixDB   []suffixCandidate
-		suffixAPI  []suffixCandidate
-	)
-
-	isEmail := strings.Contains(address, "@")
-	trimmedEmail := strings.TrimSpace(address)
-	numericAddress := numericOnly(address)
-
+	var exactOther *Contact
+	var suffixDB, suffixAPI []suffixCandidate
 	for _, c := range bb.contacts {
-		exactMatch := false
-		var suffixMatchedNumber string
-
-		if isEmail {
-			for _, e := range c.Emails {
-				if strings.EqualFold(strings.TrimSpace(e.Address), trimmedEmail) {
-					exactMatch = true
-					break
-				}
-			}
-		} else if numericAddress != "" {
-			for _, p := range c.PhoneNumbers {
-				numericPhone := numericOnly(p.Address)
-				if numericPhone == "" {
-					continue
-				}
-				if numericPhone == numericAddress {
-					exactMatch = true
-					break
-				}
-				if len(numericPhone) >= 7 && len(numericPhone) <= 15 && strings.HasSuffix(numericAddress, numericPhone) {
-					if suffixMatchedNumber == "" {
-						suffixMatchedNumber = numericPhone
-					}
-					continue
-				}
-				// Require at least 10 digits on the incoming address for reverse suffix matching
-				// so SMS short codes (e.g. 262966) don't falsely match contacts' phone numbers.
-				if len(numericAddress) >= 10 && len(numericAddress) <= 15 && strings.HasSuffix(numericPhone, numericAddress) {
-					if suffixMatchedNumber == "" {
-						suffixMatchedNumber = numericPhone
-					}
-				}
-			}
-		}
-
-		if exactMatch {
-			if c.SourceType == "db" {
-				copied := c
-				exactDB = &copied
-				return exactDB
-			}
-			if exactOther == nil {
-				copied := c
-				exactOther = &copied
-			}
-			continue
-		}
-
-		if suffixMatchedNumber != "" {
-			cand := suffixCandidate{contact: c, matchedNumber: suffixMatchedNumber}
-			if c.SourceType == "db" {
-				suffixDB = append(suffixDB, cand)
-			} else {
-				suffixAPI = append(suffixAPI, cand)
-			}
+		exact, suffixNumber := contactMatch(c, address)
+		switch {
+		case exact && c.SourceType == "db":
+			return &c
+		case exact && exactOther == nil:
+			exactOther = &c
+		case exact:
+		case suffixNumber != "" && c.SourceType == "db":
+			suffixDB = append(suffixDB, suffixCandidate{c, suffixNumber})
+		case suffixNumber != "":
+			suffixAPI = append(suffixAPI, suffixCandidate{c, suffixNumber})
 		}
 	}
 
-	// Exact matches across all sources always beat suffix matches; "db" breaks ties
-	// between exact matches (handled via immediate return above).
-	if exactOther != nil {
+	switch {
+	case exactOther != nil:
 		return exactOther
-	}
-
-	// Suffix-only fallback: leave ambiguous suffixes unresolved so contact order
-	// cannot pick the wrong person's name or avatar.
-	if len(suffixDB) > 1 {
-		return nil
-	}
-	if len(suffixDB) == 1 {
+	case len(suffixDB) == 1:
 		for _, apiCand := range suffixAPI {
 			if apiCand.matchedNumber != suffixDB[0].matchedNumber {
 				return nil
 			}
 		}
-		copied := suffixDB[0].contact
-		return &copied
-	}
-	if len(suffixAPI) == 1 {
-		copied := suffixAPI[0].contact
-		return &copied
+		return &suffixDB[0].contact
+	case len(suffixDB) == 0 && len(suffixAPI) == 1:
+		return &suffixAPI[0].contact
 	}
 	return nil
 }

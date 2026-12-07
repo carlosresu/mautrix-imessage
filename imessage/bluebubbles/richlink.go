@@ -541,26 +541,7 @@ func parseRichLinkPayload(bbMessage Message) *parsedRichLink {
 	hasSiteName := firstNonEmptyString(meta, "siteName") != ""
 	parsed := &parsedRichLink{richLink: rl, imageSubIdx: -1, iconSubIdx: -1}
 
-	for _, key := range []string{"image", "imageMetadata"} {
-		asset, idx := parseRichLinkAsset(meta[key])
-		mergeRichLinkAsset(&rl.Image, asset)
-		if parsed.imageSubIdx < 0 {
-			parsed.imageSubIdx = idx
-		}
-	}
-	for _, key := range []string{"icon", "iconMetadata"} {
-		if _, idx := parseRichLinkAsset(meta[key]); parsed.iconSubIdx < 0 {
-			parsed.iconSubIdx = idx
-		}
-	}
-	for _, listKey := range []string{"images", "alternateImages"} {
-		list, _ := meta[listKey].([]any)
-		for _, item := range list {
-			if _, idx := parseRichLinkAsset(item); idx >= 0 {
-				parsed.extraImageSubIdxs = append(parsed.extraImageSubIdxs, idx)
-			}
-		}
-	}
+	parsed.collectImages(meta)
 	if spec, ok := meta["specialization"].(map[string]any); ok && !isAppExtensionObject(spec) {
 		hasSiteName = parsed.applySpecialization(spec) || hasSiteName
 	}
@@ -579,6 +560,31 @@ func parseRichLinkPayload(bbMessage Message) *parsedRichLink {
 		return nil
 	}
 	return parsed
+}
+
+// collectImages reads the link image's metadata and the attachment indices of
+// the image, the icon and any alternate images.
+func (p *parsedRichLink) collectImages(meta map[string]any) {
+	for _, key := range []string{"image", "imageMetadata"} {
+		asset, idx := parseRichLinkAsset(meta[key])
+		mergeRichLinkAsset(&p.richLink.Image, asset)
+		if p.imageSubIdx < 0 {
+			p.imageSubIdx = idx
+		}
+	}
+	for _, key := range []string{"icon", "iconMetadata"} {
+		if _, idx := parseRichLinkAsset(meta[key]); p.iconSubIdx < 0 {
+			p.iconSubIdx = idx
+		}
+	}
+	for _, listKey := range []string{"images", "alternateImages"} {
+		list, _ := meta[listKey].([]any)
+		for _, item := range list {
+			if _, idx := parseRichLinkAsset(item); idx >= 0 {
+				p.extraImageSubIdxs = append(p.extraImageSubIdxs, idx)
+			}
+		}
+	}
 }
 
 // applySpecialization fills gaps from Apple Music, Maps, Podcasts, App Store

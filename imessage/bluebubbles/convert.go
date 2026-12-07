@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -105,64 +106,8 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 		}
 	}
 
-	// Tapbacks (classic 6 + iOS 18 / macOS Sequoia custom emoji tapbacks)
-	if bbMessage.AssociatedMessageGUID != "" &&
-		(bbMessage.AssociatedMessageType != "" || bbMessage.AssociatedMessageEmoji != "") {
-		tbType, customEmoji := bb.convertBBTapbackToImessageTapback(string(bbMessage.AssociatedMessageType), bbMessage.AssociatedMessageEmoji)
-		if tbType != 0 {
-			isRemove := tbType >= 3000 && tbType < 4000
-			isCustomEmoji := tbType == imessage.TapbackCustomEmoji || tbType == imessage.TapbackCustomEmoji+imessage.TapbackRemoveOffset
-			if !isCustomEmoji || customEmoji != "" || isRemove {
-				tb := &imessage.Tapback{
-					TargetGUID:  bbMessage.AssociatedMessageGUID,
-					Type:        tbType,
-					CustomEmoji: customEmoji,
-				}
-				if _, parseErr := tb.Parse(); parseErr != nil {
-					if !errors.Is(parseErr, imessage.ErrUnknownTapbackTargetType) {
-						bb.log.Debug().Err(parseErr).Str("associatedMessageGuid", bbMessage.AssociatedMessageGUID).Msg("Failed to parse tapback target GUID")
-						tb = nil
-					}
-				}
-				message.Tapback = tb
-			}
-		}
-	}
-
-	// Attachments: preserve exact source part indices even when a download fails
-	// so surviving parts do not shift and attachment-only messages are not mistaken
-	// for retractions. (Rich link preview attachments are stripped below once
-	// folded into message.RichLink.)
-	if len(bbMessage.Attachments) > 0 {
-		message.Attachments = make([]*imessage.Attachment, len(bbMessage.Attachments))
-		for i, bbAttachment := range bbMessage.Attachments {
-			if isEmptyHiddenPluginPayload(bbAttachment) {
-				// Leave a nil slot until rich-link substitute indices have been resolved.
-				continue
-			}
-			if !downloadAttachments {
-				message.Attachments[i] = &imessage.Attachment{
-					GUID:     bbAttachment.GUID,
-					FileName: bbAttachment.TransferName,
-					MimeType: bbAttachment.MimeType,
-				}
-				continue
-			}
-			downloaded, err := bb.downloadAttachment(bbAttachment.GUID, &bbAttachment)
-			if err != nil {
-				bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
-				message.Attachments[i] = &imessage.Attachment{
-					GUID:          bbAttachment.GUID,
-					FileName:      bbAttachment.TransferName,
-					MimeType:      bbAttachment.MimeType,
-					DownloadError: err.Error(),
-				}
-				continue
-			}
-
-			message.Attachments[i] = downloaded
-		}
-	}
+	message.Tapback = bb.convertTapback(bbMessage)
+	message.Attachments = bb.convertAttachments(bbMessage.Attachments, downloadAttachments)
 
 	// Group name, member, and avatar changes all come through as messages
 	// with a special ItemType to denote it isn't a regular message
@@ -179,23 +124,71 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 	// Rich-link processing above needs the original attachment indices. Only now
 	// remove the nil slots belonging to skipped empty plugin payloads (in both
 	// download and metadata-only modes so edit attachment counts match delivery).
-	if len(message.Attachments) > 0 {
-		remaining := message.Attachments[:0]
-		for _, attachment := range message.Attachments {
-			if attachment != nil {
-				remaining = append(remaining, attachment)
-			}
-		}
-		if len(remaining) == 0 {
-			message.Attachments = nil
-		} else {
-			message.Attachments = remaining
-		}
+	message.Attachments = slices.DeleteFunc(message.Attachments, func(a *imessage.Attachment) bool { return a == nil })
+	if len(message.Attachments) == 0 {
+		message.Attachments = nil
 	}
 
 	message.ThreadID = bbMessage.Chats[0].GroupID
 
 	return &message, nil
+}
+
+// convertTapback returns the tapback (classic, or iOS 18 / macOS Sequoia
+// custom emoji) bbMessage carries, if any.
+func (bb *blueBubbles) convertTapback(bbMessage Message) *imessage.Tapback {
+	if bbMessage.AssociatedMessageGUID == "" || (bbMessage.AssociatedMessageType == "" && bbMessage.AssociatedMessageEmoji == "") {
+		return nil
+	}
+	tbType, customEmoji := bb.convertBBTapbackToImessageTapback(string(bbMessage.AssociatedMessageType), bbMessage.AssociatedMessageEmoji)
+	isRemove := tbType >= 3000 && tbType < 4000
+	isCustomEmoji := tbType == imessage.TapbackCustomEmoji || tbType == imessage.TapbackCustomEmoji+imessage.TapbackRemoveOffset
+	if tbType == 0 || (isCustomEmoji && customEmoji == "" && !isRemove) {
+		return nil
+	}
+	tb := &imessage.Tapback{
+		TargetGUID:  bbMessage.AssociatedMessageGUID,
+		Type:        tbType,
+		CustomEmoji: customEmoji,
+	}
+	if _, err := tb.Parse(); err != nil && !errors.Is(err, imessage.ErrUnknownTapbackTargetType) {
+		bb.log.Debug().Err(err).Str("associatedMessageGuid", bbMessage.AssociatedMessageGUID).Msg("Failed to parse tapback target GUID")
+		return nil
+	}
+	return tb
+}
+
+// convertAttachments keeps each attachment at its source part index, even when
+// its download fails, so surviving parts don't shift and attachment-only
+// messages aren't mistaken for retractions. Empty hidden plugin payloads leave
+// a nil slot until rich-link substitute indices have been resolved.
+func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download bool) []*imessage.Attachment {
+	if len(bbAttachments) == 0 {
+		return nil
+	}
+	out := make([]*imessage.Attachment, len(bbAttachments))
+	for i, bbAttachment := range bbAttachments {
+		if isEmptyHiddenPluginPayload(bbAttachment) {
+			continue
+		}
+		listed := &imessage.Attachment{
+			GUID:     bbAttachment.GUID,
+			FileName: bbAttachment.TransferName,
+			MimeType: bbAttachment.MimeType,
+		}
+		out[i] = listed
+		if !download {
+			continue
+		}
+		downloaded, err := bb.downloadAttachment(bbAttachment.GUID, &bbAttachment)
+		if err != nil {
+			bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
+			listed.DownloadError = err.Error()
+			continue
+		}
+		out[i] = downloaded
+	}
+	return out
 }
 
 func (bb *blueBubbles) convertBBTapbackToImessageTapback(associatedMessageType, associatedMessageEmoji string) (tbType imessage.TapbackType, customEmoji string) {

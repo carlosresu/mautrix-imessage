@@ -1,6 +1,7 @@
 package bluebubbles
 
 import (
+	"slices"
 	"time"
 )
 
@@ -103,99 +104,40 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 	chatID := chat.GUID
 	sinceMs := since.UnixMilli()
 	after := editLookback.UnixMilli()
-	request := MessageQueryRequest{
+	rawMessages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    100,
-		Offset:   0,
 		With:     defaultMessageQueryWith(),
 		After:    &after,
 		Sort:     MessageQuerySortDesc,
-	}
-
-	rawMessages, err := bb.queryChatMessages(request, true)
+	}, true)
 	if err != nil {
 		return 0, err
 	}
-
-	// Build chronological candidate list (oldest -> newest) so replies and tapbacks
-	// follow their target messages. Also include a pre-lookback LastMessage if it was
-	// edited or retracted during the disconnect window.
-	candidates := make([]Message, 0, len(rawMessages)+1)
-	seenCandidateGUIDs := make(map[string]struct{}, len(rawMessages)+1)
-	if chat.LastMessage != nil && chat.LastMessage.GUID != "" &&
-		(chat.LastMessage.DateRetracted >= sinceMs || chat.LastMessage.DateEdited >= sinceMs) {
-		inRaw := false
-		for _, r := range rawMessages {
-			if r.GUID == chat.LastMessage.GUID {
-				inRaw = true
-				break
-			}
-		}
-		if !inRaw {
-			lm := *chat.LastMessage
-			if full, fetchErr := bb.getMessage(chat.LastMessage.GUID, messageDetails); fetchErr == nil && full != nil && full.GUID != "" {
-				lm = *full
-			}
-			if len(lm.Chats) == 0 {
-				lm.Chats = []Chat{{GUID: chatID, GroupID: chat.GroupID}}
-			}
-			candidates = append(candidates, lm)
-			seenCandidateGUIDs[lm.GUID] = struct{}{}
-		}
-	}
-	for i := len(rawMessages) - 1; i >= 0; i-- {
-		raw := rawMessages[i]
-		if _, dup := seenCandidateGUIDs[raw.GUID]; dup {
-			continue
-		}
-		seenCandidateGUIDs[raw.GUID] = struct{}{}
-		candidates = append(candidates, raw)
-	}
+	candidates := bb.catchUpCandidates(chat, rawMessages, sinceMs)
 	if len(candidates) == 0 {
 		return 0, nil
 	}
 
-	// Build a set of already-bridged message GUIDs so we skip downloading attachments
-	// for messages that already arrived before/during the overlap window.
+	// Already-bridged messages from before/during the overlap window are only
+	// replayed for edits and retractions, without re-downloading attachments.
 	seenGUIDs := make(map[string]struct{})
-	if bb.bridge != nil {
-		for _, guid := range bb.bridge.GetMessagesSince(chatID, editLookback.Add(-5*time.Minute)) {
-			seenGUIDs[guid] = struct{}{}
-		}
+	for _, guid := range bb.bridge.GetMessagesSince(chatID, editLookback.Add(-5*time.Minute)) {
+		seenGUIDs[guid] = struct{}{}
 	}
 
 	enqueued := 0
 	for _, raw := range candidates {
-		if bb.context().Err() != nil {
-			return enqueued, bb.context().Err()
+		if err := bb.context().Err(); err != nil {
+			return enqueued, err
 		}
 		if len(raw.Chats) == 0 {
 			raw.Chats = []Chat{{GUID: chatID, GroupID: chat.GroupID}}
 		}
-
 		_, alreadySeen := seenGUIDs[raw.GUID]
 		isRetracted := raw.DateRetracted != 0
-		isNewEdit := false
-		if raw.DateEdited != 0 {
-			if bb.echoes.consume("edit:"+raw.GUID, raw.Text) {
-				bb.markEdited(raw.GUID, raw.DateEdited)
-			} else if raw.DateEdited >= sinceMs {
-				// Inside the explicit reconnect disconnect window: allow recovering unseen
-				// edits even when the disconnect lasted longer than editKVTTL.
-				isNewEdit = bb.isUnseenEdit(raw.GUID, raw.DateEdited)
-			} else {
-				isNewEdit = bb.isNewEdit(raw.GUID, raw.DateEdited)
-			}
-		}
-
-		if raw.DateCreated < sinceMs {
-			// Pre-window message: only replay if it was retracted or newly edited during the disconnect window.
-			retractedInWindow := raw.DateRetracted >= sinceMs
-			editedInWindow := raw.DateEdited >= sinceMs && isNewEdit
-			if !retractedInWindow && !editedInWindow {
-				continue
-			}
-		} else if alreadySeen && !isRetracted && !isNewEdit {
+		isNewEdit := bb.isCatchUpEdit(raw, sinceMs)
+		if !shouldReplay(raw, sinceMs, alreadySeen, isNewEdit) {
 			continue
 		}
 
@@ -205,20 +147,67 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 			bb.log.Warn().Err(convErr).Str("guid", raw.GUID).Str("chatGUID", chatID).Msg("Failed to convert catch-up message")
 			continue
 		}
-
-		kind := inflightOpMessage
-		var editTS int64
-		if isRetracted {
-			kind = inflightOpRetraction
-		} else if raw.DateEdited != 0 {
-			kind = inflightOpEdit
-			editTS = raw.DateEdited
-		}
+		kind, editTS := messageOp(raw)
 		if ok, sendErr := bb.enqueueIncomingMessage(converted, kind, editTS, true); !ok {
 			return enqueued, sendErr
 		}
 		enqueued++
 	}
-
 	return enqueued, nil
+}
+
+// catchUpCandidates orders rawMessages (newest first) oldest first, so replies
+// and tapbacks follow their targets. It prepends the chat's last message if
+// that predates the query but was edited or retracted during the disconnect.
+func (bb *blueBubbles) catchUpCandidates(chat Chat, rawMessages []Message, sinceMs int64) []Message {
+	candidates := make([]Message, 0, len(rawMessages)+1)
+	seen := make(map[string]struct{}, len(rawMessages)+1)
+	lm := chat.LastMessage
+	if lm != nil && lm.GUID != "" && (lm.DateRetracted >= sinceMs || lm.DateEdited >= sinceMs) &&
+		!slices.ContainsFunc(rawMessages, func(r Message) bool { return r.GUID == lm.GUID }) {
+		last := *lm
+		if full, err := bb.getMessage(lm.GUID, messageDetails); err == nil && full.GUID != "" {
+			last = *full
+		}
+		if len(last.Chats) == 0 {
+			last.Chats = []Chat{{GUID: chat.GUID, GroupID: chat.GroupID}}
+		}
+		candidates = append(candidates, last)
+		seen[last.GUID] = struct{}{}
+	}
+	for i := len(rawMessages) - 1; i >= 0; i-- {
+		raw := rawMessages[i]
+		if _, dup := seen[raw.GUID]; dup {
+			continue
+		}
+		seen[raw.GUID] = struct{}{}
+		candidates = append(candidates, raw)
+	}
+	return candidates
+}
+
+// isCatchUpEdit reports whether raw carries an edit Matrix hasn't seen yet.
+func (bb *blueBubbles) isCatchUpEdit(raw Message, sinceMs int64) bool {
+	switch {
+	case raw.DateEdited == 0:
+		return false
+	case bb.echoes.consume("edit:"+raw.GUID, raw.Text):
+		bb.markEdited(raw.GUID, raw.DateEdited)
+		return false
+	case raw.DateEdited >= sinceMs:
+		// Inside the explicit reconnect disconnect window: allow recovering unseen
+		// edits even when the disconnect lasted longer than editKVTTL.
+		return bb.isUnseenEdit(raw.GUID, raw.DateEdited)
+	}
+	return bb.isNewEdit(raw.GUID, raw.DateEdited)
+}
+
+// shouldReplay reports whether catch-up should bridge raw. A message created
+// before the disconnect window is replayed only if it was retracted or newly
+// edited during it; a newer one unless it was already bridged unchanged.
+func shouldReplay(raw Message, sinceMs int64, alreadySeen, isNewEdit bool) bool {
+	if raw.DateCreated < sinceMs {
+		return raw.DateRetracted >= sinceMs || (raw.DateEdited >= sinceMs && isNewEdit)
+	}
+	return !alreadySeen || raw.DateRetracted != 0 || isNewEdit
 }
