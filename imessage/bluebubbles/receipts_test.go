@@ -250,13 +250,20 @@ func TestReadReceiptWorkerLifecycle(t *testing.T) {
 	firstDone, secondStarted, restartedDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	secondCancelled := make(chan struct{})
 	f.on("POST "+readPath("iMessage;-;chat-1"), readRoute(firstDone, nil))
-	f.on("POST "+readPath("iMessage;-;chat-2"), func(*bbRequest) (int, any) {
+	f.on("POST "+readPath("iMessage;-;chat-2"), func(req *bbRequest) (int, any) {
 		close(secondStarted)
-		<-secondCancelled
+		<-req.Ctx.Done() // only Stop ends it
+		close(secondCancelled)
 		return http.StatusOK, nil
 	})
 	f.on("POST "+readPath("iMessage;-;chat-restarted"), readRoute(restartedDone, nil))
-	bb, _, _ := f.started(t)
+	bb, _ := f.connector()
+	// Long enough that only Stop can end the request within waitFor.
+	bb.readReceiptTimeout = time.Minute
+	if err := bb.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bb.Stop)
 
 	if err := bb.SendReadReceipt("iMessage;-;chat-1", "m1"); err != nil {
 		t.Fatal(err)
@@ -270,7 +277,7 @@ func TestReadReceiptWorkerLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	bb.Stop()
-	close(secondCancelled)
+	waitFor(t, secondCancelled, "Stop to cancel the receipt in flight")
 	bb.readReceiptMu.Lock()
 	remaining := len(bb.readReceiptOrder)
 	bb.readReceiptMu.Unlock()
