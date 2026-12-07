@@ -227,6 +227,12 @@ func (bb *blueBubbles) handleMessageUpdated(data Message) error {
 			return nil
 		}
 		return bb.emitMessage(data, asEdit)
+	case bb.isPartial(data.GUID):
+		// Some parts never reached Matrix: send the whole message again so
+		// the portal can fill them in.
+		if err := bb.emitMessage(data, asNew); err != nil {
+			return err
+		}
 	case data.DateEdited == 0:
 	case bb.echoes.consume("edit:"+data.GUID, data.Text):
 		// Echo of an edit made from Matrix, which may arrive before the HTTP
@@ -239,6 +245,11 @@ func (bb *blueBubbles) handleMessageUpdated(data Message) error {
 	}
 	bb.emitReceiptOrDelivery(data)
 	return nil
+}
+
+// isPartial reports whether only some parts of message guid reached Matrix.
+func (bb *blueBubbles) isPartial(guid string) bool {
+	return bb.bridge.GetKV(imessage.PartialMessageKey(guid)) != ""
 }
 
 // lastBridgedEdit returns when guid was last edited on Matrix (Unix ms), or 0.

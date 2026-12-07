@@ -4682,6 +4682,17 @@ func TestHandleiMessagePartialEditFailuresAreRetried(t *testing.T) {
 		t.Fatalf("expected a partly sent edited message not to record its edit, got %d", got)
 	}
 
+	// An edit of it, as catch-up used to send for a seen message, must not
+	// record the edit while the caption is missing.
+	portal.HandleiMessage(&imessage.Edit{
+		MessageHeader:  snapshot().MessageHeader,
+		MessageContent: imessage.MessageContent{Body: "caption", Attachments: []imessage.Attachment{&imessage.AttachmentStub{FileName: "photo.jpg"}}},
+		EditedAt:       7000,
+	})
+	if got := portal.lastBridgedEdit("msg-partial"); got != 0 {
+		t.Fatalf("expected an edit of a partly sent message not to be recorded, got %d", got)
+	}
+
 	// A replay sends only the missing caption, then records the edit; a
 	// further replay sends nothing.
 	portal.HandleiMessage(snapshot())

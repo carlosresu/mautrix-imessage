@@ -238,6 +238,13 @@ func LastEditKey(guid string) string {
 	return "bb_edit:" + guid
 }
 
+// PartialMessageKey is the kv_store key marking a message only some of whose
+// parts reached Matrix. The portal writes it; the connector reads it to send
+// the whole message again, so the portal can fill in the missing parts.
+func PartialMessageKey(guid string) string {
+	return "partial_message:" + guid
+}
+
 // ParseEditTime parses a LastEditKey value, returning 0 if it's unset or invalid.
 func ParseEditTime(raw string) int64 {
 	ts, err := strconv.ParseInt(raw, 10, 64)

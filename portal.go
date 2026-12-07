@@ -2153,7 +2153,7 @@ func (portal *Portal) HandleMatrixRedaction(evt *event.Event) {
 		} else {
 			// Stop resuming a partly sent message the user is deleting, so a
 			// replay doesn't bring the redacted part back.
-			portal.bridge.DB.KV.Delete(partialMessageKey(redactedText.GUID))
+			portal.bridge.DB.KV.Delete(imessage.PartialMessageKey(redactedText.GUID))
 			// Delete only this part: the message's other parts stay on Matrix.
 			if err := redactedText.DeletePart(); err != nil {
 				// DeletePart logged it. The stale row only makes a later
@@ -2727,12 +2727,8 @@ func (portal *Portal) finishNewMessage(msg *imessage.MessageHeader, eventID id.E
 	}
 }
 
-// partialMessageKey marks a message only some of whose parts reached Matrix,
-// so a replay sends the rest.
-func partialMessageKey(guid string) string { return "partial_message:" + guid }
-
 func (portal *Portal) handleIMText(msg *imessage.Text) {
-	partial := portal.bridge.DB.KV.Get(partialMessageKey(msg.GUID)) != ""
+	partial := portal.bridge.DB.KV.Get(imessage.PartialMessageKey(msg.GUID)) != ""
 	if !partial && portal.isBridged(msg.GUID) {
 		// Catch-up sends a message edited while disconnected as an edited
 		// snapshot. If the live original got here first, apply the snapshot
@@ -2767,9 +2763,9 @@ func (portal *Portal) handleIMText(msg *imessage.Text) {
 	allSent := portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, dbMessage)
 	switch {
 	case !allSent:
-		portal.bridge.DB.KV.Set(partialMessageKey(msg.GUID), "1")
+		portal.bridge.DB.KV.Set(imessage.PartialMessageKey(msg.GUID), "1")
 	case partial:
-		portal.bridge.DB.KV.Delete(partialMessageKey(msg.GUID))
+		portal.bridge.DB.KV.Delete(imessage.PartialMessageKey(msg.GUID))
 	}
 	if dbMessage.MXID == "" {
 		portal.log.Debugfln("Unhandled message %s", msg.GUID)
@@ -2793,6 +2789,12 @@ func (portal *Portal) handleIMEdit(msg *imessage.Edit) {
 		return
 	} else if msg.EditedAt <= portal.lastBridgedEdit(msg.GUID) {
 		portal.log.Debugfln("Ignoring already bridged edit of %s", msg.GUID)
+		return
+	} else if portal.bridge.DB.KV.Get(imessage.PartialMessageKey(msg.GUID)) != "" {
+		// Some parts never reached Matrix. The connector sends the whole
+		// message again (as a Text), which fills them in and records the
+		// edit; recording it here would lose them.
+		portal.log.Debugfln("Deferring edit of partly sent message %s", msg.GUID)
 		return
 	}
 	// An own edit while double puppeting is off is dropped on purpose.
@@ -2820,7 +2822,7 @@ func (portal *Portal) handleIMUnsend(msg *imessage.Unsend) {
 		return
 	}
 	portal.bridge.DB.KV.Delete(imessage.LastEditKey(msg.GUID))
-	portal.bridge.DB.KV.Delete(partialMessageKey(msg.GUID))
+	portal.bridge.DB.KV.Delete(imessage.PartialMessageKey(msg.GUID))
 	portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Revoked message")
 }
 
