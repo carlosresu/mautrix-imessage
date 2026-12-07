@@ -137,6 +137,8 @@ func newFakeHS(t *testing.T) *fakeHS {
 		"PATCH " + c + "profile/{user}":          "profile",
 		"GET " + c + "profile/{user}/{type}":     "profile",
 		"PUT " + c + "profile/{user}/{type}":     "profile",
+
+		// Beeper extensions and media.
 		"POST /_matrix/client/unstable/com.beeper.backfill/rooms/{room}/batch_send": "batch_send",
 		"POST /_matrix/client/unstable/com.beeper.yeet/rooms/{room}/delete":         "delete_room",
 		"POST /_matrix/media/v1/create":                                             "create_mxc",
