@@ -59,54 +59,13 @@ appservice:
 
 # iMessage connection config
 imessage:
-    # Available platforms:
-    # * mac: Standard Mac connector, requires full disk access and will ask for AppleScript and contacts permission.
-    # * ios: Jailbreak iOS connector when using with Brooklyn.
-    # * android: Equivalent to ios, but for use with the Android SMS wrapper app.
-    # * mac-nosip: Mac without SIP connector, runs Barcelona as a subprocess.
-    platform: mac
-    # Path to the Barcelona executable for the mac-nosip connector
-    imessage_rest_path: darwin-barcelona-mautrix
-    # Additional arguments to pass to the mac-nosip connector
-    imessage_rest_args: []
-    # The mode for fetching contacts in the no-SIP connector.
-    # The default mode is `ipc` which will ask Barcelona. However, recent versions of Barcelona have removed contact support.
-    # You can specify `mac` to use Contacts.framework directly instead of through Barcelona.
-    # You can also specify `disable` to not try to use contacts at all.
-    contacts_mode: ipc
-    # Whether to log the contents of IPC payloads
-    log_ipc_payloads: false
-    # For the no-SIP connector, hackily set the user account locale before starting Barcelona.
-    hacky_set_locale: null
-    # A list of environment variables to add for the Barcelona process (as NAME=value strings)
-    environment: []
-    # Path to unix socket for Barcelona communication.
-    unix_socket: mautrix-imessage.sock
-    # Interval to ping Barcelona at. The process will exit if Barcelona doesn't respond in time.
-    ping_interval_seconds: 15
-    # Should media on disk be deleted after bridging to Matrix?
-    delete_media_after_upload: false
-
-    bluebubbles_url:
+    # URL and password of the BlueBubbles server.
+    bluebubbles_url: http://localhost:1234
     bluebubbles_password:
     # Enable outbound custom emoji reactions for BlueBubbles servers/forks whose
     # /api/v1/message/react validator accepts custom emoji (upstream currently only
     # accepts the 6 classic tapback names). Inbound custom emoji reactions are always active.
     bluebubbles_custom_emoji_reactions: false
-
-# Segment settings for collecting some debug data.
-segment:
-    key: null
-    user_id: null
-
-hacky_startup_test:
-    identifier: null
-    message: null
-    response_message: null
-    key: null
-    echo_mode: false
-    send_on_startup: false
-    periodic_resolve: -1
 
 # Bridge config
 bridge:
@@ -137,9 +96,6 @@ bridge:
     # homeserver which could cause confusion in the chat history on the remote
     # network. Set to 0 to disable.
     max_handle_seconds: 0
-    # Device ID to include in m.bridge data, read by client-integrated Android SMS.
-    # Not relevant for standalone bridges nor iMessage.
-    device_id: null
     # Whether or not to update the m.direct account data event when double puppeting is enabled.
     # Note that updating the m.direct event is not atomic (except with mautrix-asmux)
     # and is therefore prone to race conditions.
@@ -163,57 +119,8 @@ bridge:
         # Set to -1 to let any chat be unread.
         unread_hours_threshold: 720
 
-        #########################################################################
-        # The settings below are only applicable if you are:                    #
-        #                                                                       #
-        # 1. Using batch sending, which is no longer supported in Synapse.      #
-        # 2. Running the bridge in backfill-only mode connecting to another     #
-        #    instance for portal creation via websocket commands.               #
-        #                                                                       #
-        # In other words, unless you are Beeper, the rest of the backfill       #
-        # section very likely does not apply to you.                            #
-        #########################################################################
-        # Is this bridge only meant for backfilling chats?
-        only_backfill: false
-
-        # Settings for immediate backfills. These backfills should generally be small and their main purpose is
-        # to populate each of the initial chats (as configured by max_initial_conversations) with a few messages
-        # so that you can continue conversations without losing context.
-        immediate:
-            # The maximum number of events to backfill initially.
-            max_events: 25
-        # Settings for deferred backfills. The purpose of these backfills are to fill in the rest of
-        # the chat history that was not covered by the immediate backfills.
-        # These backfills generally should happen at a slower pace so as not to overload the homeserver.
-        # Each deferred backfill config should define a "stage" of backfill (i.e. the last week of messages).
-        # The fields are as follows:
-        # - start_days_ago: the number of days ago to start backfilling from.
-        #     To indicate the start of time, use -1. For example, for a week ago, use 7.
-        # - max_batch_events: the number of events to send per batch.
-        # - batch_delay: the number of seconds to wait before backfilling each batch.
-        deferred:
-            # Last Week
-            - start_days_ago: 7
-              max_batch_events: 50
-              batch_delay: 5
-            # Last Month
-            - start_days_ago: 30
-              max_batch_events: 100
-              batch_delay: 10
-            # Last 3 months
-            - start_days_ago: 90
-              max_batch_events: 250
-              batch_delay: 10
-            # The start of time
-            - start_days_ago: -1
-              max_batch_events: 500
-              batch_delay: 10
-
     # Whether or not the bridge should periodically resync chat and contact info.
     periodic_sync: true
-    # Should the bridge look through joined rooms to find existing portals if the database has none?
-    # This can be used to recover from bridge database loss.
-    find_portals_if_db_empty: false
     # Media viewer settings. See https://gitlab.com/beeper/media-viewer for more info.
     # Used to send media viewer links instead of full files for attachments that are too big for MMS.
     media_viewer:
@@ -230,24 +137,9 @@ bridge:
         # Template text when inserting media viewer URLs.
         # %s is replaced with the actual URL.
         template: "Full size attachment: %s"
-    # Should we convert heif images to jpeg before re-uploading? This increases
-    # compatibility, but adds generation loss (reduces quality).
-    # Only takes effect when the bridge was built with libheif; otherwise heif
-    # images are always sent as-is.
-    convert_heif: true
     # Should we convert tiff images to jpeg before re-uploading? This increases
     # compatibility, but adds generation loss (reduces quality).
     convert_tiff: true
-    # Modern Apple devices tend to use h265 encoding for video, which is a licensed standard and therefore not
-    # supported by most major browsers. If enabled, all video attachments will be converted according to the
-    # ffmpeg args.
-    convert_video:
-        enabled: false
-        # Convert to h264 format (supported by all major browsers) at decent quality while retaining original
-        # audio. Modify these args to do whatever encoding/quality you want.
-        ffmpeg_args: ["-c:v", "libx264", "-preset", "faster", "-crf", "22", "-c:a", "copy"]
-        extension: "mp4"
-        mime_type: "video/mp4"
     # The prefix for commands.
     command_prefix: "!im"
     # Should we rewrite the sender in a DM to match the chat GUID?
@@ -256,9 +148,6 @@ bridge:
     force_uniform_dm_senders: true
     # Should SMS chats always be in the same room as iMessage chats with the same phone number?
     disable_sms_portals: false
-    # iMessage has weird IDs for group chats, so getting all messages in the same MMS group chat into the same Matrix room
-    # may require rerouting some messages based on the fake ReplyToGUID that iMessage adds.
-    reroute_mms_group_replies: false
     # Whether or not created rooms should have federation enabled.
     # If false, created portal rooms will never be federated.
     federate_rooms: true
@@ -341,22 +230,6 @@ bridge:
             # Disable rotating keys when a user's devices change?
             # You should not enable this option unless you understand all the implications.
             disable_device_change_key_rotation: false
-
-    # Settings for relay mode
-    relay:
-        # Whether relay mode should be allowed.
-        enabled: false
-        # A list of user IDs and server names who are allowed to be relayed through this bridge. Use * to allow everyone.
-        whitelist: []
-        # The formats to use when relaying messages to iMessage.
-        message_formats:
-            m.text: "{{ .Sender.Displayname }}: {{ .Message }}"
-            m.notice: "{{ .Sender.Displayname }}: {{ .Message }}"
-            m.emote: "* {{ .Sender.Displayname }} {{ .Message }}"
-            m.file: "{{ .Sender.Displayname }} sent a file: {{ .FileName }}"
-            m.image: "{{ .Sender.Displayname }} sent an image: {{ .FileName }}"
-            m.audio: "{{ .Sender.Displayname }} sent an audio file: {{ .FileName }}"
-            m.video: "{{ .Sender.Displayname }} sent a video: {{ .FileName }}"
 
 # Logging config. See https://github.com/tulir/zeroconfig for details.
 logging:

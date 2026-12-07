@@ -37,6 +37,8 @@ const (
 	TapbackRemoveOffset = 1000
 )
 
+var ClassicTapbacks = []TapbackType{TapbackLove, TapbackLike, TapbackDislike, TapbackLaugh, TapbackEmphasis, TapbackQuestion}
+
 type Tapback struct {
 	TargetGUID  string      `json:"target_guid"`
 	TargetPart  int         `json:"-"`
@@ -163,27 +165,6 @@ func ReactionFromEmoji(emoji string, custom bool) (TapbackType, string) {
 			return 0, ""
 		}
 		return TapbackCustomEmoji, emoji
-	}
-}
-
-func TapbackFromName(name string) TapbackType {
-	switch name {
-	case "love":
-		return TapbackLove
-	case "like":
-		return TapbackLike
-	case "dislike":
-		return TapbackDislike
-	case "laugh":
-		return TapbackLaugh
-	case "emphasize", "emphasis":
-		return TapbackEmphasis
-	case "question":
-		return TapbackQuestion
-	case "emoji":
-		return TapbackCustomEmoji
-	default:
-		return 0
 	}
 }
 

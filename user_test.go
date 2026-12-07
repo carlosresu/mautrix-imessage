@@ -49,6 +49,7 @@ func TestGetIUserLazyInitBeforeStartAndConcurrent(t *testing.T) {
 				User: "@alice:example.com",
 			},
 		},
+		userCache: make(map[id.UserID]*User),
 	}
 	br.Log = log.DefaultLogger
 
@@ -242,9 +243,9 @@ func TestReadyGateDropsEarlyHandlersOnStop(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 
-	br.markStopped()
+	br.stopOnce.Do(func() { close(br.stop) })
 	// Calling markStopped() again must be idempotent.
-	br.markStopped()
+	br.stopOnce.Do(func() { close(br.stop) })
 
 	select {
 	case got := <-userDone:

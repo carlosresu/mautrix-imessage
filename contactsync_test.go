@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,8 +43,8 @@ type fakeContactSyncIMAPI struct {
 	getChatInfoCalls int
 }
 
-func (f *fakeContactSyncIMAPI) Capabilities() imessage.ConnectorCapabilities {
-	return imessage.ConnectorCapabilities{}
+func (f *fakeContactSyncIMAPI) Capabilities() imessage.Capabilities {
+	return imessage.Capabilities{Known: true}
 }
 
 func (f *fakeContactSyncIMAPI) RefreshContactList() error {
@@ -64,7 +65,7 @@ func (f *fakeContactSyncIMAPI) GetContactInfo(identifier string) (*imessage.Cont
 	return c, nil
 }
 
-func (f *fakeContactSyncIMAPI) GetChatInfo(chatID, threadID string) (*imessage.ChatInfo, error) {
+func (f *fakeContactSyncIMAPI) GetChatInfo(chatID string) (*imessage.ChatInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.getChatInfoCalls++
@@ -91,7 +92,7 @@ func newContactSyncTestDB(t *testing.T) *database.Database {
 	return db
 }
 
-func newContactSyncTestBridge(t *testing.T, db *database.Database, platform, homeserverURL string, imAPI imessage.API) (*IMBridge, *bytes.Buffer) {
+func newContactSyncTestBridge(t *testing.T, db *database.Database, homeserverURL string, imAPI imessage.API) (*IMBridge, *bytes.Buffer) {
 	t.Helper()
 	var logBuf bytes.Buffer
 	zlog := zerolog.New(&logBuf).Level(zerolog.DebugLevel)
@@ -120,9 +121,6 @@ func newContactSyncTestBridge(t *testing.T, db *database.Database, platform, hom
 					Address: homeserverURL,
 					Domain:  "example.com",
 				},
-			},
-			IMessage: imessage.PlatformConfig{
-				Platform: platform,
 			},
 			Bridge: bridgeCfg,
 		},
@@ -212,7 +210,7 @@ func TestPuppetUpdatePortalMetaDeduplicatesAliasedPortals(t *testing.T) {
 	}))
 	defer mxSrv.Close()
 
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, &fakeContactSyncIMAPI{})
 
 	avatarURI, _ := id.ParseContentURI("mxc://example.com/alice-avatar")
 	insertDBPuppet(db, "+15551112222", "Alice", avatarURI)
@@ -235,8 +233,8 @@ func TestPuppetUpdatePortalMetaDeduplicatesAliasedPortals(t *testing.T) {
 
 	portalCountBefore := db.Portal.Count()
 
-	puppet.updatePortalName()
-	puppet.updatePortalAvatar()
+	puppet.updatePortalNameValue(puppet.Displayname)
+	puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
 
 	if got := roomNameCalls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 SetRoomName call across aliased portal, got %d", got)
@@ -249,8 +247,8 @@ func TestPuppetUpdatePortalMetaDeduplicatesAliasedPortals(t *testing.T) {
 	}
 
 	// Second call must be a no-op since portal metadata already matches.
-	puppet.updatePortalName()
-	puppet.updatePortalAvatar()
+	puppet.updatePortalNameValue(puppet.Displayname)
+	puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
 	if got := roomNameCalls.Load(); got != 1 {
 		t.Fatalf("expected second updatePortalName to be a no-op, got %d calls", got)
 	}
@@ -296,7 +294,7 @@ func TestPuppetUpdatePortalMetaSkipsEmptyAndPreservesDBOnFailure(t *testing.T) {
 			"+15553334444": {FirstName: "New", LastName: "Name"},
 		},
 	}
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, imAPI)
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, imAPI)
 
 	// Empty displayname and empty avatar must skip without calling Matrix.
 	insertDBPuppet(db, "+15553334444", "", id.ContentURI{})
@@ -308,8 +306,8 @@ func TestPuppetUpdatePortalMetaSkipsEmptyAndPreservesDBOnFailure(t *testing.T) {
 	portal := br.GetPortalByGUIDIfExists("iMessage;-;+15553334444")
 	br.AS.StateStore.SetMembership(portal.MXID, puppet.MXID, event.MembershipJoin)
 
-	puppet.updatePortalName()
-	puppet.updatePortalAvatar()
+	puppet.updatePortalNameValue(puppet.Displayname)
+	puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
 	if nameAttempts.Load() != 0 || avatarAttempts.Load() != 0 {
 		t.Fatalf("expected empty puppet metadata to skip room updates, got name=%d avatar=%d", nameAttempts.Load(), avatarAttempts.Load())
 	}
@@ -319,8 +317,8 @@ func TestPuppetUpdatePortalMetaSkipsEmptyAndPreservesDBOnFailure(t *testing.T) {
 	puppet.Displayname = "New Name"
 	puppet.AvatarURL = newAvatar
 
-	puppet.updatePortalName()
-	puppet.updatePortalAvatar()
+	puppet.updatePortalNameValue(puppet.Displayname)
+	puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
 
 	if nameAttempts.Load() != 1 || avatarAttempts.Load() != 1 {
 		t.Fatalf("expected 1 failed attempt each, got name=%d avatar=%d", nameAttempts.Load(), avatarAttempts.Load())
@@ -387,7 +385,7 @@ func TestCreateMatrixRoomDMNoRaceOrRedundantMetaUpdates(t *testing.T) {
 			"+15558881234": {FirstName: "Alice"},
 		},
 	}
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, imAPI)
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, imAPI)
 
 	avatarURI, _ := id.ParseContentURI("mxc://example.com/alice")
 	insertDBPuppet(db, "+15558881234", "Alice", avatarURI)
@@ -445,7 +443,7 @@ func TestPuppetSyncWithContactAvoidsDuplicateGoroutinesAndNoPortalCreation(t *te
 	}))
 	defer mxSrv.Close()
 
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, &fakeContactSyncIMAPI{})
 
 	// Case 1: Puppet with no DM portal -> SyncWithContact must NOT create any portal.
 	insertDBPuppet(db, "+15550001111", "", id.ContentURI{})
@@ -667,30 +665,6 @@ func (m *mockGroupMatrixServer) handler() http.Handler {
 	})
 }
 
-func TestSyncBlueBubblesContactProfilesGatedOnPlatform(t *testing.T) {
-	db := newContactSyncTestDB(t)
-	mockMX := newMockGroupMatrixServer()
-	mxSrv := httptest.NewServer(mockMX.handler())
-	defer mxSrv.Close()
-
-	imAPI := &fakeContactSyncIMAPI{
-		contacts: map[string]*imessage.Contact{
-			"+15551111111": {FirstName: "Alice"},
-		},
-	}
-	br, _ := newContactSyncTestBridge(t, db, "mac-nosip", mxSrv.URL, imAPI)
-	insertDBPuppet(db, "+15551111111", "+15551111111", id.ContentURI{})
-	insertDBPortal(db, "iMessage;+;chat123", "!grp:example.com", "Group", id.ContentURI{})
-
-	br.syncBlueBubblesContactProfiles()
-	if len(imAPI.getContactCalls) != 0 {
-		t.Fatalf("expected non-bluebubbles platform to skip GetContactInfo, got %v", imAPI.getContactCalls)
-	}
-	if mockMX.joinedMembersCt != 0 || mockMX.stateGetCount != 0 || mockMX.statePutCount != 0 {
-		t.Fatalf("expected non-bluebubbles platform to make zero Matrix calls")
-	}
-}
-
 func TestSyncBlueBubblesContactProfilesDoesNotCreatePortalsOrGhosts(t *testing.T) {
 	db := newContactSyncTestDB(t)
 	mockMX := newMockGroupMatrixServer()
@@ -703,7 +677,7 @@ func TestSyncBlueBubblesContactProfilesDoesNotCreatePortalsOrGhosts(t *testing.T
 			"+15559999999": {FirstName: "UnknownGhost", Avatar: minimalValidPNG},
 		},
 	}
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, imAPI)
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, imAPI)
 
 	// Only +15551111111 exists as a puppet; only a group portal exists.
 	insertDBPuppet(db, "+15551111111", "+15551111111", id.ContentURI{})
@@ -743,263 +717,119 @@ func TestSyncBlueBubblesContactProfilesDoesNotCreatePortalsOrGhosts(t *testing.T
 	}
 }
 
-func TestSyncBlueBubblesGroupProfilesStaleNamePhotoAndExtensionPreservation(t *testing.T) {
-	db := newContactSyncTestDB(t)
-	mockMX := newMockGroupMatrixServer()
-	mxSrv := httptest.NewServer(mockMX.handler())
-	defer mxSrv.Close()
+func TestSyncGroupMemberProfiles(t *testing.T) {
+	const room = id.RoomID("!grp:example.com")
+	cases := []struct {
+		name       string
+		avatar     string // puppet avatar; "" for none
+		member     map[string]any
+		inJoined   bool
+		failPut    bool
+		wantPuts   int
+		wantFields map[string]any // asserted on the PUT body
+	}{{
+		name:     "stale name and photo, unknown fields preserved",
+		avatar:   "mxc://example.com/new",
+		inJoined: true,
+		member: map[string]any{"membership": "join", "displayname": "+1", "avatar_url": "mxc://example.com/old",
+			"join_authorised_via_users_server": "@bot:example.com", "com.beeper.ext": map[string]any{"k": "v"}},
+		wantPuts: 1,
+		wantFields: map[string]any{"membership": "join", "displayname": "New", "avatar_url": "mxc://example.com/new",
+			"join_authorised_via_users_server": "@bot:example.com", "com.beeper.ext": map[string]any{"k": "v"}},
+	}, {
+		name:       "missing source photo keeps room avatar",
+		inJoined:   true,
+		member:     map[string]any{"membership": "join", "displayname": "+1", "avatar_url": "mxc://example.com/room"},
+		wantPuts:   1,
+		wantFields: map[string]any{"displayname": "New", "avatar_url": "mxc://example.com/room"},
+	}, {
+		name:     "already current is a no-op",
+		avatar:   "mxc://example.com/new",
+		inJoined: true,
+		member:   map[string]any{"membership": "join", "displayname": "New", "avatar_url": "mxc://example.com/new"},
+	}, {
+		name:   "not joined is skipped",
+		member: map[string]any{"membership": "leave", "displayname": "+1"},
+	}, {
+		name:     "left since joined_members snapshot is not re-joined",
+		inJoined: true,
+		member:   map[string]any{"membership": "leave", "displayname": "+1"},
+	}, {
+		name:     "invited since snapshot is not joined",
+		inJoined: true,
+		member:   map[string]any{"membership": "invite", "displayname": "+1"},
+	}, {
+		name:     "write failure leaves state store untouched",
+		inJoined: true,
+		failPut:  true,
+		member:   map[string]any{"membership": "join", "displayname": "+1"},
+		wantPuts: 1,
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newContactSyncTestDB(t)
+			mockMX := newMockGroupMatrixServer()
+			mockMX.failPut = tc.failPut
+			mxSrv := httptest.NewServer(mockMX.handler())
+			defer mxSrv.Close()
+			br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, &fakeContactSyncIMAPI{})
 
-	br, logBuf := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
+			avatar, _ := id.ParseContentURI(tc.avatar)
+			insertDBPuppet(db, "+1", "New", avatar)
+			puppet := br.GetPuppetByLocalID("+1")
+			insertDBPortal(db, "iMessage;+;grp", room, "Group", id.ContentURI{})
+			// DM rooms and group portals without a room must be ignored.
+			insertDBPortal(db, "iMessage;-;+1", "!dm:example.com", "New", id.ContentURI{})
+			insertDBPortal(db, "iMessage;+;pending", "", "Pending", id.ContentURI{})
+			mockMX.setMember(room, puppet.MXID, tc.inJoined, tc.member)
 
-	newAvatar, _ := id.ParseContentURI("mxc://example.com/alice-new")
-	insertDBPuppet(db, "+15551111111", "Alice New", newAvatar)
-	puppet := br.GetPuppetByLocalID("+15551111111")
-
-	insertDBPortal(db, "iMessage;+;group1", "!grp1:example.com", "Family", id.ContentURI{})
-	// Also insert a DM portal and a group portal without MXID to verify both are ignored.
-	insertDBPortal(db, "iMessage;-;+15551111111", "!dm1:example.com", "Alice", id.ContentURI{})
-	insertDBPortal(db, "iMessage;+;group-no-room", "", "Pending", id.ContentURI{})
-
-	mockMX.setMember("!grp1:example.com", puppet.MXID, true, map[string]any{
-		"membership":                       "join",
-		"displayname":                      "+15551111111",
-		"avatar_url":                       "mxc://example.com/alice-old",
-		"is_direct":                        false,
-		"join_authorised_via_users_server": "@bot:example.com",
-		"com.beeper.custom_ext":            map[string]any{"nested": "keep", "version": float64(2)},
-	})
-
-	stats := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-
-	if stats.RoomsChecked != 1 || stats.MembersChecked != 1 || stats.MembersStale != 1 || stats.MembersUpdated != 1 || stats.MembersFailed != 0 || stats.ReadbackMismatches != 0 {
-		t.Fatalf("unexpected stats: %+v", stats)
-	}
-	if mockMX.joinOrInviteCnt != 0 {
-		t.Fatalf("expected zero join/invite calls, got %d", mockMX.joinOrInviteCnt)
-	}
-	if mockMX.joinedMembersCt != 1 {
-		t.Fatalf("expected JoinedMembers called only for existing group room with MXID, got %d", mockMX.joinedMembersCt)
-	}
-	// 1 fresh GET before PUT + 1 readback GET after PUT
-	if mockMX.stateGetCount != 2 || mockMX.statePutCount != 1 {
-		t.Fatalf("expected 2 state GETs and 1 state PUT, got gets=%d puts=%d", mockMX.stateGetCount, mockMX.statePutCount)
-	}
-
-	put := mockMX.lastPutBody
-	if put["membership"] != "join" {
-		t.Fatalf("expected membership=join, got %v", put["membership"])
-	}
-	if put["displayname"] != "Alice New" {
-		t.Fatalf("expected displayname='Alice New', got %v", put["displayname"])
-	}
-	if put["avatar_url"] != "mxc://example.com/alice-new" {
-		t.Fatalf("expected avatar_url updated, got %v", put["avatar_url"])
-	}
-	if put["join_authorised_via_users_server"] != "@bot:example.com" {
-		t.Fatalf("expected join_authorised_via_users_server preserved, got %v", put["join_authorised_via_users_server"])
-	}
-	if put["is_direct"] != false {
-		t.Fatalf("expected is_direct preserved, got %v", put["is_direct"])
-	}
-	ext, ok := put["com.beeper.custom_ext"].(map[string]any)
-	if !ok || ext["nested"] != "keep" || ext["version"] != float64(2) {
-		t.Fatalf("expected unknown extension field preserved, got %#v", put["com.beeper.custom_ext"])
-	}
-	if !strings.Contains(logBuf.String(), `"members_updated":1`) {
-		t.Fatalf("expected summary log with members_updated=1, got:\n%s", logBuf.String())
-	}
-	cachedMember := br.AS.StateStore.GetMember("!grp1:example.com", puppet.MXID)
-	if cachedMember == nil || cachedMember.Displayname != "Alice New" || string(cachedMember.AvatarURL) != "mxc://example.com/alice-new" {
-		t.Fatalf("expected appservice StateStore member cache updated, got %+v", cachedMember)
-	}
-}
-
-func TestSyncBlueBubblesGroupProfilesMissingSourcePhotoRetainsExistingAvatar(t *testing.T) {
-	db := newContactSyncTestDB(t)
-	mockMX := newMockGroupMatrixServer()
-	mxSrv := httptest.NewServer(mockMX.handler())
-	defer mxSrv.Close()
-
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
-
-	// Puppet has displayname but NO avatar URL.
-	insertDBPuppet(db, "+15552222222", "Bob Updated", id.ContentURI{})
-	puppet := br.GetPuppetByLocalID("+15552222222")
-	insertDBPortal(db, "iMessage;+;group2", "!grp2:example.com", "Work", id.ContentURI{})
-
-	mockMX.setMember("!grp2:example.com", puppet.MXID, true, map[string]any{
-		"membership":  "join",
-		"displayname": "+15552222222",
-		"avatar_url":  "mxc://example.com/existing-room-photo",
-		"org.custom":  "preserve-me",
-	})
-
-	stats := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-	if stats.MembersUpdated != 1 || stats.MembersFailed != 0 || stats.ReadbackMismatches != 0 {
-		t.Fatalf("unexpected stats: %+v", stats)
-	}
-	if mockMX.lastPutBody["displayname"] != "Bob Updated" {
-		t.Fatalf("expected displayname updated, got %v", mockMX.lastPutBody["displayname"])
-	}
-	if mockMX.lastPutBody["avatar_url"] != "mxc://example.com/existing-room-photo" {
-		t.Fatalf("expected existing room avatar_url retained when source has none, got %v", mockMX.lastPutBody["avatar_url"])
-	}
-	if mockMX.lastPutBody["org.custom"] != "preserve-me" {
-		t.Fatalf("expected extension field preserved, got %v", mockMX.lastPutBody["org.custom"])
-	}
-
-	// Second run must be idempotent even though puppet has empty avatar and room has existing avatar.
-	prevGets := mockMX.stateGetCount
-	prevPuts := mockMX.statePutCount
-	stats2 := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-	if stats2.MembersStale != 0 || stats2.MembersUpdated != 0 {
-		t.Fatalf("expected idempotent second run, got %+v", stats2)
-	}
-	if mockMX.stateGetCount != prevGets || mockMX.statePutCount != prevPuts {
-		t.Fatalf("expected zero additional StateEvent GET/PUT calls on idempotent run")
+			runSync := func() { br.syncGroupMemberProfiles(map[id.UserID]*Puppet{puppet.MXID: puppet}) }
+			runSync()
+			if tc.wantPuts > 0 && !tc.failPut {
+				// The cache holds the merged profile, including fields we didn't
+				// change. Check before another pass refetches joined members.
+				cached := br.AS.StateStore.GetMember(room, puppet.MXID)
+				if cached.Displayname != "New" || string(cached.AvatarURL) != tc.wantFields["avatar_url"] {
+					t.Fatalf("state store member = %+v, want displayname New and avatar %v", cached, tc.wantFields["avatar_url"])
+				}
+			}
+			if !tc.failPut {
+				runSync() // the second pass must be idempotent
+			}
+			if mockMX.statePutCount != tc.wantPuts {
+				t.Fatalf("state PUTs = %d, want %d", mockMX.statePutCount, tc.wantPuts)
+			}
+			if mockMX.joinOrInviteCnt != 0 {
+				t.Fatalf("join/invite calls = %d, want 0", mockMX.joinOrInviteCnt)
+			}
+			for k, want := range tc.wantFields {
+				if got := mockMX.lastPutBody[k]; !reflect.DeepEqual(got, want) {
+					t.Errorf("PUT %s = %#v, want %#v", k, got, want)
+				}
+			}
+		})
 	}
 }
 
-func TestSyncBlueBubblesGroupProfilesIdempotency(t *testing.T) {
+// A leave recorded in the state store after the joined_members snapshot must
+// not make the membership re-read join the ghost back (IntentAPI.StateEvent
+// would call EnsureJoined).
+func TestSyncGroupMemberProfileDoesNotRejoinAfterLeave(t *testing.T) {
+	const room = id.RoomID("!grp:example.com")
 	db := newContactSyncTestDB(t)
 	mockMX := newMockGroupMatrixServer()
 	mxSrv := httptest.NewServer(mockMX.handler())
 	defer mxSrv.Close()
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, &fakeContactSyncIMAPI{})
+	insertDBPuppet(db, "+1", "New", id.ContentURI{})
+	puppet := br.GetPuppetByLocalID("+1")
+	br.AS.StateStore.MarkRegistered(puppet.MXID)
+	mockMX.setMember(room, puppet.MXID, false, map[string]any{"membership": "leave", "displayname": "+1"})
+	br.AS.StateStore.SetMembership(room, puppet.MXID, event.MembershipLeave)
 
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
-
-	avatar, _ := id.ParseContentURI("mxc://example.com/carol")
-	insertDBPuppet(db, "+15553333333", "Carol", avatar)
-	puppet := br.GetPuppetByLocalID("+15553333333")
-	insertDBPortal(db, "iMessage;+;group3", "!grp3:example.com", "Friends", id.ContentURI{})
-
-	mockMX.setMember("!grp3:example.com", puppet.MXID, true, map[string]any{
-		"membership":  "join",
-		"displayname": "+15553333333",
-	})
-
-	s1 := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-	if s1.MembersUpdated != 1 || mockMX.statePutCount != 1 {
-		t.Fatalf("expected first pass to update once, stats=%+v puts=%d", s1, mockMX.statePutCount)
-	}
-
-	s2 := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-	if s2.MembersStale != 0 || s2.MembersUpdated != 0 || mockMX.statePutCount != 1 || mockMX.stateGetCount != 2 {
-		t.Fatalf("expected second pass to be completely idempotent, stats=%+v gets=%d puts=%d", s2, mockMX.stateGetCount, mockMX.statePutCount)
-	}
-}
-
-func TestSyncBlueBubblesGroupProfilesSkipsLeftAndInvitedMembers(t *testing.T) {
-	db := newContactSyncTestDB(t)
-	mockMX := newMockGroupMatrixServer()
-	mxSrv := httptest.NewServer(mockMX.handler())
-	defer mxSrv.Close()
-
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
-
-	insertDBPuppet(db, "+15554444441", "Left Normal", id.ContentURI{})
-	insertDBPuppet(db, "+15554444442", "Left Race", id.ContentURI{})
-	insertDBPuppet(db, "+15554444443", "Invited Race", id.ContentURI{})
-	pLeftNormal := br.GetPuppetByLocalID("+15554444441")
-	pLeftRace := br.GetPuppetByLocalID("+15554444442")
-	pInvitedRace := br.GetPuppetByLocalID("+15554444443")
-
-	insertDBPortal(db, "iMessage;+;group4", "!grp4:example.com", "Room", id.ContentURI{})
-
-	// pLeftNormal is not in joined_members at all.
-	mockMX.setMember("!grp4:example.com", pLeftNormal.MXID, false, map[string]any{
-		"membership":  "leave",
-		"displayname": "+15554444441",
-	})
-	// pLeftRace and pInvitedRace appear stale in joined_members, but fresh state is leave/invite.
-	mockMX.setMember("!grp4:example.com", pLeftRace.MXID, true, map[string]any{
-		"membership":  "leave",
-		"displayname": "+15554444442",
-	})
-	mockMX.setMember("!grp4:example.com", pInvitedRace.MXID, true, map[string]any{
-		"membership":  "invite",
-		"displayname": "+15554444443",
-	})
-
-	stats := br.syncBlueBubblesGroupProfiles([]*Puppet{pLeftNormal, pLeftRace, pInvitedRace})
-	if stats.MembersChecked != 2 || stats.MembersStale != 2 || stats.MembersSkipped != 2 || stats.MembersUpdated != 0 || stats.MembersFailed != 0 {
-		t.Fatalf("expected left/invited members to be skipped without failure, got %+v", stats)
-	}
-	if mockMX.statePutCount != 0 {
-		t.Fatalf("expected zero state PUTs for left/invited members, got %d", mockMX.statePutCount)
-	}
-	if mockMX.joinOrInviteCnt != 0 {
-		t.Fatalf("expected zero join/invite calls, got %d", mockMX.joinOrInviteCnt)
-	}
-}
-
-func TestSyncBlueBubblesGroupProfilesWriteFailureRetry(t *testing.T) {
-	db := newContactSyncTestDB(t)
-	mockMX := newMockGroupMatrixServer()
-	mxSrv := httptest.NewServer(mockMX.handler())
-	defer mxSrv.Close()
-
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
-
-	avatar, _ := id.ParseContentURI("mxc://example.com/dave")
-	insertDBPuppet(db, "+15555555555", "Dave", avatar)
-	puppet := br.GetPuppetByLocalID("+15555555555")
-	insertDBPortal(db, "iMessage;+;group5", "!grp5:example.com", "Team", id.ContentURI{})
-
-	mockMX.setMember("!grp5:example.com", puppet.MXID, true, map[string]any{
-		"membership":  "join",
-		"displayname": "+15555555555",
-	})
-
-	// Pass 1: PUT fails with 500.
-	mockMX.failPut = true
-	s1 := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-	if s1.MembersFailed != 1 || s1.MembersUpdated != 0 {
-		t.Fatalf("expected pass 1 failure, got %+v", s1)
-	}
-
-	// Pass 2: PUT succeeds -> retry reconciles profile and verifies readback.
-	mockMX.failPut = false
-	s2 := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-	if s2.MembersUpdated != 1 || s2.MembersFailed != 0 || s2.ReadbackMismatches != 0 {
-		t.Fatalf("expected pass 2 retry to succeed, got %+v", s2)
-	}
-	if mockMX.statePutCount != 2 {
-		t.Fatalf("expected 2 total PUT attempts (1 failed + 1 retry), got %d", mockMX.statePutCount)
-	}
-
-	// Pass 3: idempotent no-op.
-	s3 := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-	if s3.MembersStale != 0 || s3.MembersUpdated != 0 || mockMX.statePutCount != 2 {
-		t.Fatalf("expected pass 3 to be idempotent, got %+v puts=%d", s3, mockMX.statePutCount)
-	}
-}
-
-func TestSyncBlueBubblesGroupProfilesReadbackMismatch(t *testing.T) {
-	db := newContactSyncTestDB(t)
-	mockMX := newMockGroupMatrixServer()
-	mockMX.ignorePutWrite = true // PUT returns 200, but homeserver state remains stale
-	mxSrv := httptest.NewServer(mockMX.handler())
-	defer mxSrv.Close()
-
-	br, logBuf := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
-
-	avatar, _ := id.ParseContentURI("mxc://example.com/eve")
-	insertDBPuppet(db, "+15556666666", "Eve", avatar)
-	puppet := br.GetPuppetByLocalID("+15556666666")
-	insertDBPortal(db, "iMessage;+;group6", "!grp6:example.com", "Club", id.ContentURI{})
-
-	mockMX.setMember("!grp6:example.com", puppet.MXID, true, map[string]any{
-		"membership":  "join",
-		"displayname": "+15556666666",
-	})
-
-	stats := br.syncBlueBubblesGroupProfiles([]*Puppet{puppet})
-	if stats.ReadbackMismatches != 1 || stats.MembersFailed != 1 || stats.MembersUpdated != 0 {
-		t.Fatalf("expected readback mismatch to be detected and counted as failed, got %+v", stats)
-	}
-	if !strings.Contains(logBuf.String(), "readback mismatch") {
-		t.Fatalf("expected warning log for readback mismatch, got:\n%s", logBuf.String())
+	br.syncGroupMemberProfile(room, puppet, "+1", "")
+	if mockMX.joinOrInviteCnt != 0 || mockMX.statePutCount != 0 {
+		t.Fatalf("expected no join or state write, got joins=%d puts=%d", mockMX.joinOrInviteCnt, mockMX.statePutCount)
 	}
 }
 
@@ -1030,7 +860,7 @@ func TestRefreshContactsAndSyncCommandsReconcileProfiles(t *testing.T) {
 			"+15557777777": {FirstName: "Frank"},
 		},
 	}
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, imAPI)
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, imAPI)
 	br.AS.StateStore.SetMembership("!mgmt:example.com", br.Bot.UserID, event.MembershipJoin)
 	br.AS.StateStore.SetMembership("!grp7:example.com", br.Bot.UserID, event.MembershipJoin)
 	br.AS.StateStore.SetMembership("!grp7:example.com", br.user.MXID, event.MembershipJoin)
@@ -1053,7 +883,6 @@ func TestRefreshContactsAndSyncCommandsReconcileProfiles(t *testing.T) {
 			Log:     br.Log,
 		},
 		Bridge: br,
-		User:   br.user,
 	}
 
 	// Failure in RefreshContactList should NOT sync profiles.
@@ -1135,7 +964,7 @@ func TestOnContactsRefreshedReconcilesProfiles(t *testing.T) {
 			"+15558888888": {FirstName: "Grace"},
 		},
 	}
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, imAPI)
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, imAPI)
 	br.ready = make(chan struct{})
 	br.stop = make(chan struct{})
 	br.AS.StateStore.SetMembership("!grp8:example.com", br.Bot.UserID, event.MembershipJoin)
@@ -1150,7 +979,7 @@ func TestOnContactsRefreshedReconcilesProfiles(t *testing.T) {
 	})
 
 	// When stopped before ready, OnContactsRefreshed exits without syncing.
-	br.markStopped()
+	br.stopOnce.Do(func() { close(br.stop) })
 	br.OnContactsRefreshed()
 	mockMX.mu.Lock()
 	putsWhileStopped := mockMX.statePutCount

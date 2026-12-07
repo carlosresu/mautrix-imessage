@@ -2,8 +2,13 @@ package config
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	up "go.mau.fi/util/configupgrade"
@@ -13,138 +18,150 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-func loadExampleConfigBytes(t *testing.T) []byte {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "example-config.yaml"))
-	if err != nil {
-		t.Fatalf("failed to read example-config.yaml: %v", err)
-	}
-	return data
-}
-
-func decodeConfigStrictLocalSections(t *testing.T, raw []byte) *Config {
+// decodeStrict decodes raw and fails on unknown keys in the sections this
+// package owns, so the example config and the structs cannot drift apart.
+func decodeStrict(t *testing.T, raw []byte) *Config {
 	t.Helper()
 	cfg := &Config{BaseConfig: &bridgeconfig.BaseConfig{}}
 	cfg.BaseConfig.Bridge = &cfg.Bridge
 	if err := yaml.Unmarshal(raw, cfg); err != nil {
 		t.Fatalf("failed to unmarshal config: %v", err)
 	}
-
 	var top struct {
 		IMessage yaml.Node `yaml:"imessage"`
 		Bridge   yaml.Node `yaml:"bridge"`
 	}
 	if err := yaml.Unmarshal(raw, &top); err != nil {
-		t.Fatalf("failed to parse yaml nodes: %v", err)
-	}
-
-	var imCfg imessage.PlatformConfig
-	imBytes, err := yaml.Marshal(&top.IMessage)
-	if err != nil {
 		t.Fatal(err)
 	}
-	imDec := yaml.NewDecoder(bytes.NewReader(imBytes))
-	imDec.KnownFields(true)
-	if err := imDec.Decode(&imCfg); err != nil {
-		t.Fatalf("imessage section failed strict decode: %v", err)
-	}
-
-	var brCfg BridgeConfig
-	brBytes, err := yaml.Marshal(&top.Bridge)
-	if err != nil {
-		t.Fatal(err)
-	}
-	brDec := yaml.NewDecoder(bytes.NewReader(brBytes))
-	brDec.KnownFields(true)
-	if err := brDec.Decode(&brCfg); err != nil {
-		t.Fatalf("bridge section failed strict decode: %v", err)
+	for _, section := range []struct {
+		node *yaml.Node
+		into any
+	}{{&top.IMessage, &imessage.PlatformConfig{}}, {&top.Bridge, &BridgeConfig{}}} {
+		encoded, err := yaml.Marshal(section.node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec := yaml.NewDecoder(bytes.NewReader(encoded))
+		dec.KnownFields(true)
+		if err = dec.Decode(section.into); err != nil {
+			t.Fatalf("strict decode failed: %v", err)
+		}
 	}
 	return cfg
 }
 
-func TestExampleConfigUnmarshalsAndValidates(t *testing.T) {
-	raw := loadExampleConfigBytes(t)
-	cfg := decodeConfigStrictLocalSections(t, raw)
-
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("example-config.yaml invalid: %v", err)
+func TestExampleConfig(t *testing.T) {
+	path := filepath.Join("..", "example-config.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	if cfg.Bridge.SyncDirectChatList {
-		t.Fatalf("example-config.yaml should default sync_direct_chat_list to false")
-	}
-	if cfg.IMessage.BlueBubblesCustomEmojiReactions {
-		t.Fatalf("example-config.yaml should default bluebubbles_custom_emoji_reactions to false")
-	}
-	if cfg.IMessage.DeleteMediaAfterUpload {
-		t.Fatalf("example-config.yaml should default delete_media_after_upload to false")
-	}
-}
-
-func TestExampleConfigUpgradeRoundTrip(t *testing.T) {
-	examplePath := filepath.Join("..", "example-config.yaml")
-	raw := loadExampleConfigBytes(t)
-	upgrader := up.StructUpgrader{
+	upgraded, _, err := up.Do(path, false, &up.StructUpgrader{
 		SimpleUpgrader: up.SimpleUpgrader(DoUpgrade),
 		Blocks:         SpacedBlocks,
 		Base:           string(raw),
-	}
-	upgraded, _, err := up.Do(examplePath, false, &upgrader)
+	})
 	if err != nil {
-		t.Fatalf("DoUpgrade failed on example-config.yaml: %v", err)
+		t.Fatalf("DoUpgrade failed: %v", err)
 	}
-
-	cfg := decodeConfigStrictLocalSections(t, upgraded)
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("upgraded config invalid: %v", err)
-	}
-}
-
-func TestBridgeConfigValidatePrivateChatPortalMeta(t *testing.T) {
-	for _, mode := range []PrivateChatPortalMetaMode{"", PrivateChatPortalMetaDefault, PrivateChatPortalMetaAlways, PrivateChatPortalMetaNever} {
-		bc := BridgeConfig{PrivateChatPortalMeta: mode}
-		if err := bc.Validate(); err != nil {
-			t.Fatalf("expected mode %q to be valid, got error: %v", mode, err)
+	for name, data := range map[string][]byte{"example": raw, "upgraded": upgraded} {
+		cfg := decodeStrict(t, data)
+		if err = cfg.Validate(); err != nil {
+			t.Errorf("%s config invalid: %v", name, err)
 		}
-	}
-
-	for _, bad := range []PrivateChatPortalMetaMode{"nevr", "off", "true", "false"} {
-		bc := BridgeConfig{PrivateChatPortalMeta: bad}
-		if err := bc.Validate(); err == nil {
-			t.Fatalf("expected invalid private_chat_portal_meta %q to fail validation", bad)
+		if cfg.Bridge.SyncDirectChatList || cfg.IMessage.BlueBubblesCustomEmojiReactions {
+			t.Errorf("%s config enables an option that should default to off", name)
 		}
 	}
 }
 
-func TestPlatformConfigValidateBlueBubblesURL(t *testing.T) {
-	valid := []string{
-		"http://localhost:1234",
-		"https://bb.example.com",
-		"https://bb.example.com/subpath",
-	}
-	for _, u := range valid {
-		pc := imessage.PlatformConfig{Platform: "bluebubbles", BlueBubblesURL: u}
-		if err := pc.Validate(); err != nil {
-			t.Fatalf("expected bluebubbles_url %q to be valid, got %v", u, err)
+func TestValidate(t *testing.T) {
+	for _, tc := range []struct {
+		url, meta string
+		ok        bool
+	}{
+		{"http://localhost:1234", "", true},
+		{"https://bb.example.com/subpath", "never", true},
+		{"", "", false},
+		{"localhost:1234", "", false},
+		{"ws://localhost:1234", "", false},
+		{"http://", "", false},
+		{"http://localhost:1234", "nevr", false},
+	} {
+		cfg := Config{
+			IMessage: imessage.PlatformConfig{BlueBubblesURL: tc.url},
+			Bridge:   BridgeConfig{PrivateChatPortalMeta: PrivateChatPortalMetaMode(tc.meta)},
+		}
+		if err := cfg.Validate(); (err == nil) != tc.ok {
+			t.Errorf("Validate(%q, %q) = %v, want ok=%t", tc.url, tc.meta, err, tc.ok)
 		}
 	}
+}
 
-	invalid := []string{
-		"",
-		"   ",
-		"localhost:1234",
-		"ftp://localhost:1234",
-		"ws://localhost:1234",
-		"http://",
+// TestUpgradeCopiesOnlyExistingKeys fails when upgrade.go copies a key that
+// example-config.yaml no longer has. configupgrade would otherwise print
+// "Ignoring config field ... missing in base config" for every user config
+// that still contains it.
+func TestUpgradeCopiesOnlyExistingKeys(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "example-config.yaml"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, u := range invalid {
-		pc := imessage.PlatformConfig{Platform: "bluebubbles", BlueBubblesURL: u}
-		if err := pc.Validate(); err == nil {
-			t.Fatalf("expected bluebubbles_url %q to fail validation", u)
+	var base yaml.Node
+	if err = yaml.Unmarshal(raw, &base); err != nil {
+		t.Fatal(err)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "upgrade.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
 		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Copy" || len(call.Args) < 2 {
+			return true
+		}
+		var path []string
+		for _, arg := range call.Args[1:] {
+			lit, ok := arg.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true // computed path; not checkable statically
+			}
+			key, _ := strconv.Unquote(lit.Value)
+			path = append(path, key)
+		}
+		copies++
+		if !yamlHasPath(base.Content[0], path) {
+			t.Errorf("upgrade.go copies %s, which example-config.yaml does not have", strings.Join(path, "->"))
+		}
+		return true
+	})
+	if copies == 0 {
+		t.Fatal("found no helper.Copy calls; the test is not checking anything")
 	}
+}
 
-	if err := (&imessage.PlatformConfig{Platform: "unknown-platform"}).Validate(); err == nil {
-		t.Fatal("expected unsupported platform to fail validation")
+func yamlHasPath(node *yaml.Node, path []string) bool {
+	for _, key := range path {
+		if node.Kind != yaml.MappingNode {
+			return false
+		}
+		var next *yaml.Node
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if node.Content[i].Value == key {
+				next = node.Content[i+1]
+				break
+			}
+		}
+		if next == nil {
+			return false
+		}
+		node = next
 	}
+	return true
 }

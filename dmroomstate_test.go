@@ -50,6 +50,9 @@ func newRoomStateTestPortal(t *testing.T, fake *fakeDirectChatsServer, guid stri
 	br.user = user
 	br.puppets = make(map[string]*Puppet)
 	br.Bot = br.AS.BotIntent()
+	if br.IM == nil {
+		br.IM = &fakeCapsAPI{}
+	}
 	portal := &Portal{Portal: br.DB.Portal.New(), bridge: br, log: br.Log.Sub("Portal")}
 	portal.GUID = guid
 	portal.MXID = "!room:example.com"
@@ -98,7 +101,7 @@ func TestRoomCreateContentIncludesFunctionalMembers(t *testing.T) {
 	fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true}}
 	for _, guid := range []string{"iMessage;-;+15550001", "iMessage;+;chat123"} {
 		portal := newRoomStateTestPortal(t, fake, guid)
-		req := portal.getRoomCreateContent()
+		req, _ := portal.getRoomCreateContent()
 		var found *event.Event
 		for _, evt := range req.InitialState {
 			if evt.Type == StateElementFunctionalMembers {
@@ -241,10 +244,9 @@ func TestShouldSetDMRoomMetadata(t *testing.T) {
 	}
 }
 
-func TestConvertIMAttachmentDeletesTempEvenWhenConfigFalse(t *testing.T) {
+func TestConvertIMAttachmentDeletesTemp(t *testing.T) {
 	fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true}}
 	portal := newRoomStateTestPortal(t, fake, "iMessage;-;+15550001")
-	portal.bridge.Config.IMessage.DeleteMediaAfterUpload = false
 
 	tmpPath := filepath.Join(t.TempDir(), "bb-attachment-test.bin")
 	if err := os.WriteFile(tmpPath, []byte("hello"), 0600); err != nil {

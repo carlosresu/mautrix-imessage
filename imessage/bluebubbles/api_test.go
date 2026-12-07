@@ -22,10 +22,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog"
-	log "maunium.net/go/maulogger/v2"
 
 	"go.mau.fi/mautrix-imessage/imessage"
-	"go.mau.fi/mautrix-imessage/ipc"
 )
 
 type fakeBridge struct {
@@ -37,12 +35,13 @@ type fakeBridge struct {
 	kv                  map[string]string
 	captionInMessage    bool
 	periodicSyncEnabled bool
+	capabilityChanges   int
+	contactRefreshes    int
 }
 
 func newFakeBridge(url, password string) *fakeBridge {
 	return &fakeBridge{
 		cfg: &imessage.PlatformConfig{
-			Platform:            "bluebubbles",
 			BlueBubblesURL:      url,
 			BlueBubblesPassword: password,
 		},
@@ -50,20 +49,13 @@ func newFakeBridge(url, password string) *fakeBridge {
 	}
 }
 
-func (f *fakeBridge) GetIPC() *ipc.Processor                       { return nil }
-func (f *fakeBridge) GetLog() log.Logger                           { return log.DefaultLogger }
 func (f *fakeBridge) GetZLog() *zerolog.Logger                     { return &f.zlog }
 func (f *fakeBridge) GetConnectorConfig() *imessage.PlatformConfig { return f.cfg }
-func (f *fakeBridge) PingServer() (time.Time, time.Time, time.Time) {
-	now := time.Now()
-	return now, now, now
-}
 func (f *fakeBridge) SendBridgeStatus(state imessage.BridgeStatus) {
 	f.mu.Lock()
 	f.statuses = append(f.statuses, state)
 	f.mu.Unlock()
 }
-func (f *fakeBridge) ReIDPortal(oldGUID, newGUID string, mergeExisting bool) bool { return false }
 func (f *fakeBridge) GetMessagesSince(chatGUID string, since time.Time) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -72,7 +64,6 @@ func (f *fakeBridge) GetMessagesSince(chatGUID string, since time.Time) []string
 	}
 	return append([]string(nil), f.messagesSince[chatGUID]...)
 }
-func (f *fakeBridge) SetPushKey(req *imessage.PushKeyRequest) {}
 func (f *fakeBridge) GetKV(key string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -119,6 +110,16 @@ func (f *fakeBridge) IsCaptionInMessage() bool {
 func (f *fakeBridge) IsPeriodicSyncEnabled() bool {
 	return f.periodicSyncEnabled
 }
+func (f *fakeBridge) OnCapabilitiesChanged() {
+	f.mu.Lock()
+	f.capabilityChanges++
+	f.mu.Unlock()
+}
+func (f *fakeBridge) OnContactsRefreshed() {
+	f.mu.Lock()
+	f.contactRefreshes++
+	f.mu.Unlock()
+}
 
 func (f *fakeBridge) getStatuses() []imessage.BridgeStatus {
 	f.mu.Lock()
@@ -131,11 +132,7 @@ func (f *fakeBridge) getStatuses() []imessage.BridgeStatus {
 func newTestConnector(t *testing.T, serverURL string) (*blueBubbles, *fakeBridge) {
 	t.Helper()
 	fb := newFakeBridge(serverURL, "secret-pw")
-	api, err := NewBlueBubblesConnector(fb)
-	if err != nil {
-		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
-	}
-	return api.(*blueBubbles), fb
+	return New(fb).(*blueBubbles), fb
 }
 
 var upstreamAllowedReactions = map[string]bool{
@@ -490,25 +487,20 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 		t.Fatalf("expected subject 'look at this', got has=%v val=%q", gotHasSubject, gotSubject)
 	}
 
-	// CreateGroup without initial message must return ErrUnsupported
-	if _, err := bb.CreateGroup([]string{"iMessage;-;+15551111111", "iMessage;-;+15552222222"}); !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for CreateGroup without initial message, got %v", err)
-	}
-
 	// CreateGroupWithMessage requires Private API
 	bb.usingPrivateAPI.Store(false)
-	if _, err := bb.CreateGroupWithMessage([]string{"iMessage;-;+15551111111", "iMessage;-;+15552222222"}, "Hi all"); !errors.Is(err, errors.ErrUnsupported) {
+	if _, err := bb.CreateGroup([]string{"iMessage;-;+15551111111", "iMessage;-;+15552222222"}, "Hi all"); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported without private API, got %v", err)
 	}
 
 	// CreateGroupWithMessage rejects blank message before hitting server
 	bb.usingPrivateAPI.Store(true)
-	if _, err := bb.CreateGroupWithMessage([]string{"iMessage;-;+15551111111", "iMessage;-;+15552222222"}, "   "); err == nil {
+	if _, err := bb.CreateGroup([]string{"iMessage;-;+15551111111", "iMessage;-;+15552222222"}, "   "); err == nil {
 		t.Fatal("expected error when initial message is empty")
 	}
 
 	// CreateGroupWithMessage with non-empty message passes upstream validator
-	grp, err := bb.CreateGroupWithMessage([]string{"iMessage;-;+15551111111", "iMessage;-;alice@example.com"}, "Hello group!")
+	grp, err := bb.CreateGroup([]string{"iMessage;-;+15551111111", "iMessage;-;alice@example.com"}, "Hello group!")
 	if err != nil {
 		t.Fatalf("CreateGroupWithMessage failed: %v", err)
 	}
@@ -520,7 +512,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 	}
 
 	// Outbound custom emoji tapbacks are gated off by default against upstream BlueBubbles
-	if bb.Capabilities().SendCustomEmojiTapbacks {
+	if bb.Capabilities().CustomEmojiTapbacks {
 		t.Fatal("expected SendCustomEmojiTapbacks capability to be false by default")
 	}
 	if _, err := bb.SendCustomEmojiTapback("iMessage;-;+15551234567", "msg-1", 0, "🔥", false); !errors.Is(err, errors.ErrUnsupported) {
@@ -538,7 +530,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 	// When server explicitly supports custom emoji reactions, gated outbound path works for add & remove
 	allowCustomEmoji.Store(true)
 	bb.supportsCustomEmojiTapbacks.Store(true)
-	if !bb.Capabilities().SendCustomEmojiTapbacks {
+	if !bb.Capabilities().CustomEmojiTapbacks {
 		t.Fatal("expected SendCustomEmojiTapbacks capability to be true when enabled")
 	}
 	if _, err := bb.SendCustomEmojiTapback("iMessage;-;+15551234567", "msg-1", 0, "🔥", false); err != nil {
@@ -663,7 +655,7 @@ func TestWebSocketHandshakeEventsAndReconnect(t *testing.T) {
 	bb.contactRefreshInterval = time.Hour
 
 	ready := make(chan struct{})
-	if err := bb.Start(func() { close(ready) }); err != nil {
+	if err := func() error { err := bb.Start(); close(ready); return err }(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	defer bb.Stop()
@@ -755,7 +747,7 @@ func TestWebSocketNamespaceRejectionAndTimeout(t *testing.T) {
 
 	bbReject, fbReject := newTestConnector(t, rejectSrv.URL)
 	bbReject.wsHandshakeTimeout = 500 * time.Millisecond
-	if err := bbReject.Start(func() { t.Error("readyCallback should not be called when namespace is rejected") }); err == nil || !strings.Contains(err.Error(), "namespace rejected") {
+	if err := bbReject.Start(); err == nil || !strings.Contains(err.Error(), "namespace rejected") {
 		t.Fatalf("expected namespace rejected error, got %v", err)
 	}
 	for _, st := range fbReject.getStatuses() {
@@ -786,7 +778,7 @@ func TestWebSocketNamespaceRejectionAndTimeout(t *testing.T) {
 
 	bbSilent, fbSilent := newTestConnector(t, silentSrv.URL)
 	bbSilent.wsHandshakeTimeout = 100 * time.Millisecond
-	if err := bbSilent.Start(func() { t.Error("readyCallback should not be called on handshake timeout") }); err == nil {
+	if err := bbSilent.Start(); err == nil {
 		t.Fatal("expected timeout error when server never sends namespace ack")
 	}
 	for _, st := range fbSilent.getStatuses() {
@@ -849,7 +841,7 @@ func TestReconnectPrivateAPIRaceAndTransientError(t *testing.T) {
 	bb.reconnectMaxDelay = 30 * time.Millisecond
 
 	ready := make(chan struct{})
-	if err := bb.Start(func() { close(ready) }); err != nil {
+	if err := func() error { err := bb.Start(); close(ready); return err }(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	defer bb.Stop()
@@ -868,7 +860,7 @@ func TestReconnectPrivateAPIRaceAndTransientError(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 10; i++ {
-			_, _ = bb.SendMessage("iMessage;-;+15551234567", "ping", "", 0, nil, nil)
+			_, _ = bb.SendMessage("iMessage;-;+15551234567", "ping", "", 0, nil)
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
@@ -886,7 +878,7 @@ func TestReconnectPrivateAPIRaceAndTransientError(t *testing.T) {
 		t.Fatalf("expected reconnect after mid-session 44 error, got %d connections", wsConns.Load())
 	}
 	// Transient HTTP 500 on reconnect's server/info check must NOT clobber confirmed Private API = true.
-	if !bb.Capabilities().SendTapbacks {
+	if !bb.Capabilities().PrivateAPI {
 		t.Fatal("expected Private API capability to remain true after transient server/info error on reconnect")
 	}
 }
@@ -894,8 +886,8 @@ func TestReconnectPrivateAPIRaceAndTransientError(t *testing.T) {
 func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
 	bb, _ := newTestConnector(t, "http://localhost:1234")
 	// Fill messageChan to capacity so the next enqueue drops.
-	for i := 0; i < cap(bb.messageChan); i++ {
-		bb.messageChan <- &imessage.Message{GUID: "filler"}
+	for i := 0; i < cap(bb.events); i++ {
+		bb.events <- &imessage.Message{GUID: "filler"}
 	}
 
 	baseMs := time.Now().Add(-time.Minute).UnixMilli()
@@ -907,8 +899,8 @@ func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
 	}
 
 	// Drain the buffer.
-	for i := 0; i < cap(bb.messageChan); i++ {
-		<-bb.messageChan
+	for i := 0; i < cap(bb.events); i++ {
+		<-bb.events
 	}
 
 	// Repeat of the exact same edit update must now succeed and enqueue.
@@ -916,7 +908,8 @@ func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
 		t.Fatalf("second handleMessageUpdated failed: %v", err)
 	}
 	select {
-	case msg := <-bb.messageChan:
+	case evt := <-bb.events:
+		msg := evt.(*imessage.Message)
 		if msg.GUID != "ed-drop" || msg.Text != "updated text" {
 			t.Fatalf("unexpected enqueued edit: %+v", msg)
 		}
@@ -929,7 +922,7 @@ func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
 		t.Fatalf("third handleMessageUpdated failed: %v", err)
 	}
 	select {
-	case msg := <-bb.messageChan:
+	case msg := <-bb.events:
 		t.Fatalf("expected duplicate edit after enqueue to be suppressed, got %+v", msg)
 	default:
 	}
@@ -969,7 +962,7 @@ func TestEditMessageSuppressesOwnEcho(t *testing.T) {
 		t.Fatalf("handleMessageUpdated echo failed: %v", err)
 	}
 	select {
-	case msg := <-bb.messageChan:
+	case msg := <-bb.events:
 		t.Fatalf("expected own Matrix edit echo to be suppressed, got %+v", msg)
 	default:
 	}
@@ -980,7 +973,8 @@ func TestEditMessageSuppressesOwnEcho(t *testing.T) {
 		t.Fatalf("handleMessageUpdated newer edit failed: %v", err)
 	}
 	select {
-	case msg := <-bb.messageChan:
+	case evt := <-bb.events:
+		msg := evt.(*imessage.Message)
 		if msg.Text != "edited again on phone" || !msg.IsEdited {
 			t.Fatalf("unexpected newer edit message: %+v", msg)
 		}
@@ -1043,7 +1037,7 @@ func TestEditMessageSuppressesEchoWithoutDateEditedAndBeforeHTTPResponse(t *test
 		t.Fatalf("EditMessage early failed: %v", err)
 	}
 	select {
-	case msg := <-bb.messageChan:
+	case msg := <-bb.events:
 		t.Fatalf("expected early websocket echo before HTTP response to be suppressed, got %+v", msg)
 	default:
 	}
@@ -1057,7 +1051,7 @@ func TestEditMessageSuppressesEchoWithoutDateEditedAndBeforeHTTPResponse(t *test
 		t.Fatalf("handleMessageUpdated no-ts echo failed: %v", err)
 	}
 	select {
-	case msg := <-bb.messageChan:
+	case msg := <-bb.events:
 		t.Fatalf("expected echo after response omitting dateEdited to be suppressed, got %+v", msg)
 	default:
 	}
@@ -1096,7 +1090,7 @@ func TestCredentialSanitizationInErrors(t *testing.T) {
 	}
 
 	assertNoSecret("RefreshContactList", bb.RefreshContactList())
-	_, err = bb.SendMessage("iMessage;-;+15551234567", "hi", "", 0, nil, nil)
+	_, err = bb.SendMessage("iMessage;-;+15551234567", "hi", "", 0, nil)
 	assertNoSecret("SendMessage", err)
 	_, err = bb.SendFile("iMessage;-;+15551234567", "", "test.txt", tmpFile, "", 0, "text/plain", false, nil)
 	assertNoSecret("SendFile", err)
@@ -1169,13 +1163,13 @@ func TestSendTimeoutUsesSendClientAndPreservesUncertainty(t *testing.T) {
 	// SendMessage uses sendHTTPClient (300ms), NOT httpClient (30ms), so 80ms send succeeds.
 	bb.httpClient = &http.Client{Timeout: 30 * time.Millisecond}
 	bb.sendHTTPClient = &http.Client{Timeout: 300 * time.Millisecond}
-	if resp, err := bb.SendMessage("iMessage;-;+15551234567", "slow send", "", 0, nil, nil); err != nil || resp.GUID != "slow-msg-1" {
+	if resp, err := bb.SendMessage("iMessage;-;+15551234567", "slow send", "", 0, nil); err != nil || resp.GUID != "slow-msg-1" {
 		t.Fatalf("expected SendMessage to use sendHTTPClient timeout and succeed, got resp=%+v err=%v", resp, err)
 	}
 
 	// When sendHTTPClient itself times out, error wraps imessage.ErrSendTimeout and redacts password.
 	bb.sendHTTPClient = &http.Client{Timeout: 30 * time.Millisecond}
-	_, err = bb.SendMessage("iMessage;-;+15551234567", "too slow", "", 0, nil, nil)
+	_, err = bb.SendMessage("iMessage;-;+15551234567", "too slow", "", 0, nil)
 	if !errors.Is(err, imessage.ErrSendTimeout) {
 		t.Fatalf("expected ErrSendTimeout, got %v", err)
 	}
@@ -1263,7 +1257,7 @@ func TestHealthReportingAndHelperDisconnected(t *testing.T) {
 	bb.lastEventAt.Store(time.Now().Add(-10 * time.Second).UnixNano())
 	bb.reconnectCount.Store(2)
 
-	h := bb.GetHealth()
+	h := bb.Health()
 	if h.ServerVersion != "1.9.7" || h.OSVersion != "15.3.1" || h.ProxyService != "Cloudflare" {
 		t.Fatalf("unexpected server metadata: %+v", h)
 	}
@@ -1276,14 +1270,14 @@ func TestHealthReportingAndHelperDisconnected(t *testing.T) {
 
 	// Simulate Private API helper detached from Messages.app
 	mode.Store(1)
-	h2 := bb.GetHealth()
+	h2 := bb.Health()
 	if !h2.PrivateAPI || h2.HelperConnected == nil || *h2.HelperConnected {
 		t.Fatalf("expected PrivateAPI=true and HelperConnected=false, got %+v", h2)
 	}
 
 	// Simulate transient server/info outage: ServerInfoErr populated, cached info preserved
 	mode.Store(2)
-	h3 := bb.GetHealth()
+	h3 := bb.Health()
 	if h3.ServerInfoErr == "" || h3.ServerVersion != "1.9.7" {
 		t.Fatalf("expected ServerInfoErr with cached version preserved, got %+v", h3)
 	}
@@ -1402,7 +1396,7 @@ func TestReconnectCatchUpSync(t *testing.T) {
 	bb.catchUpOverlap = 5 * time.Minute
 
 	ready := make(chan struct{})
-	if err := bb.Start(func() { close(ready) }); err != nil {
+	if err := func() error { err := bb.Start(); close(ready); return err }(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	defer bb.Stop()
@@ -1457,13 +1451,13 @@ func TestReconnectCatchUpSync(t *testing.T) {
 	// Wait briefly for health stats update
 	waitDeadline := time.Now().Add(time.Second)
 	for time.Now().Before(waitDeadline) {
-		h := bb.GetHealth()
+		h := bb.Health()
 		if !h.LastCatchUpAt.IsZero() && h.LastCatchUpChats == 2 && h.LastCatchUpMsgs == 3 && h.LastCatchUpErr == "" {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatalf("expected catch-up health telemetry to record 2 chats / 3 msgs, got %+v", bb.GetHealth())
+	t.Fatalf("expected catch-up health telemetry to record 2 chats / 3 msgs, got %+v", bb.Health())
 }
 
 func TestBackfillQueriesIncludeChatAndFallback(t *testing.T) {
@@ -1495,7 +1489,7 @@ func TestBackfillQueriesIncludeChatAndFallback(t *testing.T) {
 	defer srv.Close()
 
 	bb, _ := newTestConnector(t, srv.URL)
-	msgs, err := bb.GetMessagesWithLimit("iMessage;-;+15551234567", 50, "bf-1")
+	msgs, err := bb.GetMessagesWithLimit("iMessage;-;+15551234567", 50)
 	if err != nil {
 		t.Fatalf("GetMessagesWithLimit failed: %v", err)
 	}
@@ -1508,7 +1502,7 @@ func TestBackfillQueriesIncludeChatAndFallback(t *testing.T) {
 
 	// Verify pagination guard on GetMessagesSinceDate when server returns Limit=0
 	pageCalls.Store(0)
-	msgs2, err := bb.GetMessagesSinceDate("iMessage;-;+15551234567", time.UnixMilli(1700000000000), "bf-2")
+	msgs2, err := bb.GetMessagesSinceDate("iMessage;-;+15551234567", time.UnixMilli(1700000000000))
 	if err != nil || len(msgs2) != 2 {
 		t.Fatalf("GetMessagesSinceDate failed: msgs=%d err=%v", len(msgs2), err)
 	}
@@ -1613,16 +1607,16 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 
 	// Without Private API -> ErrUnsupported
 	bb.usingPrivateAPI.Store(false)
-	if bb.Capabilities().GroupAdmin {
-		t.Fatal("expected GroupAdmin capability to be false without Private API")
+	if bb.Capabilities().PrivateAPI {
+		t.Fatal("expected PrivateAPI capability (required for group admin) to be false")
 	}
 	if err := bb.SetGroupName("iMessage;+;chat123", "New Name"); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported without Private API, got %v", err)
 	}
 
 	bb.usingPrivateAPI.Store(true)
-	if !bb.Capabilities().GroupAdmin {
-		t.Fatal("expected GroupAdmin capability to be true with Private API")
+	if !bb.Capabilities().PrivateAPI {
+		t.Fatal("expected PrivateAPI capability (required for group admin) to be true")
 	}
 
 	// Rejects DMs and SMS groups
@@ -1857,7 +1851,7 @@ func TestCreateGroupPreservesSMSServiceThroughAnyChat(t *testing.T) {
 	}
 
 	// CreateGroupWithMessage must still submit service="SMS" using the preserved resolved service.
-	if _, err := bb.CreateGroupWithMessage([]string{g1, g2}, "Hello mixed group"); err != nil {
+	if _, err := bb.CreateGroup([]string{g1, g2}, "Hello mixed group"); err != nil {
 		t.Fatalf("CreateGroupWithMessage failed: %v", err)
 	}
 	if len(gotCreate) != 1 || gotCreate[0].Service != "SMS" {
@@ -1865,7 +1859,7 @@ func TestCreateGroupPreservesSMSServiceThroughAnyChat(t *testing.T) {
 	}
 
 	// Also verify direct any;-; participant (without prior ResolveIdentifier) probes handle service.
-	if _, err := bb.CreateGroupWithMessage([]string{"any;-;+15553333333", g2}, "Hello direct any"); err != nil {
+	if _, err := bb.CreateGroup([]string{"any;-;+15553333333", g2}, "Hello direct any"); err != nil {
 		t.Fatalf("CreateGroupWithMessage direct any failed: %v", err)
 	}
 	if len(gotCreate) != 2 || gotCreate[1].Service != "SMS" {
@@ -2080,7 +2074,7 @@ func TestHealthAndAnyChatLookupDoNotBlockOnRequestLock(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h := bb.GetHealth()
+		h := bb.Health()
 		if h.ServerVersion != "1.9.7" || h.ServerInfoErr != "" {
 			t.Errorf("unexpected health while request lock held: %+v", h)
 		}
@@ -2271,7 +2265,7 @@ func TestCustomEmojiTapbacksConfigAndServerVersionHelper(t *testing.T) {
 	// Default config: gated off even after applyServerInfo with Private API enabled.
 	bbDefault, _ := newTestConnector(t, srv.URL)
 	bbDefault.refreshPrivateAPI()
-	if bbDefault.Capabilities().SendCustomEmojiTapbacks {
+	if bbDefault.Capabilities().CustomEmojiTapbacks {
 		t.Fatal("expected SendCustomEmojiTapbacks to stay false by default after applyServerInfo")
 	}
 
@@ -2283,11 +2277,11 @@ func TestCustomEmojiTapbacksConfigAndServerVersionHelper(t *testing.T) {
 		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
 	}
 	bbOptIn := apiOptIn.(*blueBubbles)
-	if bbOptIn.Capabilities().SendCustomEmojiTapbacks {
+	if bbOptIn.Capabilities().CustomEmojiTapbacks {
 		t.Fatal("expected SendCustomEmojiTapbacks to require Private API even when opted in")
 	}
 	bbOptIn.refreshPrivateAPI()
-	if !bbOptIn.Capabilities().SendCustomEmojiTapbacks {
+	if !bbOptIn.Capabilities().CustomEmojiTapbacks {
 		t.Fatal("expected SendCustomEmojiTapbacks to be true when opted in and Private API is active")
 	}
 	if _, err := bbOptIn.SendCustomEmojiTapback("iMessage;-;+15551234567", "msg-1", 0, "🎉", false); err != nil {
@@ -2669,7 +2663,7 @@ func TestSendReadReceiptAsyncDoesNotBlockSendsOrMetadataLookups(t *testing.T) {
 	// lookups (both acquiring bbRequestLock) must succeed immediately.
 	sendDone := make(chan error, 1)
 	go func() {
-		resp, err := bb.SendMessage("iMessage;-;+15551234567", "hello", "", 0, nil, nil)
+		resp, err := bb.SendMessage("iMessage;-;+15551234567", "hello", "", 0, nil)
 		if err != nil {
 			sendDone <- err
 			return
@@ -2691,7 +2685,7 @@ func TestSendReadReceiptAsyncDoesNotBlockSendsOrMetadataLookups(t *testing.T) {
 
 	lookupDone := make(chan error, 1)
 	go func() {
-		info, err := bb.GetChatInfo("iMessage;-;+15551234567", "")
+		info, err := bb.GetChatInfo("iMessage;-;+15551234567")
 		if err != nil {
 			lookupDone <- err
 			return
@@ -3059,7 +3053,7 @@ func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
 
 	bb, _ := newTestConnector(t, srv.URL)
 	ready := make(chan struct{})
-	if err := bb.Start(func() { close(ready) }); err != nil {
+	if err := func() error { err := bb.Start(); close(ready); return err }(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	<-ready
@@ -3103,7 +3097,7 @@ func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
 
 	// Restarting after Stop() must deliver new receipts cleanly without losing them to the old worker.
 	ready2 := make(chan struct{})
-	if err := bb.Start(func() { close(ready2) }); err != nil {
+	if err := func() error { err := bb.Start(); close(ready2); return err }(); err != nil {
 		t.Fatalf("second Start failed: %v", err)
 	}
 	defer bb.Stop()
@@ -3334,17 +3328,17 @@ func TestApplyServerInfoNotifiesCapabilitiesListener(t *testing.T) {
 	}
 	bb := api.(*blueBubbles)
 
-	if bb.CapabilitiesKnown() {
-		t.Fatal("expected CapabilitiesKnown() to be false before first applyServerInfo")
+	if bb.Capabilities().Known {
+		t.Fatal("expected Capabilities().Known to be false before first applyServerInfo")
 	}
 
 	// First server info fetch marks capabilities known and notifies listener.
 	bb.applyServerInfo(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true})
-	if !bb.CapabilitiesKnown() {
-		t.Fatal("expected CapabilitiesKnown() to be true after applyServerInfo")
+	if !bb.Capabilities().Known {
+		t.Fatal("expected Capabilities().Known to be true after applyServerInfo")
 	}
-	if !bb.Capabilities().SendReplies {
-		t.Fatal("expected SendReplies to be true when PrivateAPI is enabled")
+	if !bb.Capabilities().PrivateAPI {
+		t.Fatal("expected PrivateAPI to be true when the server reports it enabled")
 	}
 	select {
 	case <-lb.changed:
@@ -3360,10 +3354,10 @@ func TestApplyServerInfoNotifiesCapabilitiesListener(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	// Flipping PrivateAPI off must trigger notification and disable SendReplies/SendTapbacks.
+	// Flipping PrivateAPI off must trigger notification and report PrivateAPI=false.
 	bb.applyServerInfo(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: false})
-	if bb.Capabilities().SendReplies || bb.Capabilities().SendTapbacks {
-		t.Fatalf("expected SendReplies/SendTapbacks false when PrivateAPI is false, got %+v", bb.Capabilities())
+	if bb.Capabilities().PrivateAPI {
+		t.Fatalf("expected PrivateAPI false after server reports it disabled, got %+v", bb.Capabilities())
 	}
 	select {
 	case <-lb.changed:
@@ -3636,7 +3630,7 @@ func TestStartSkipsContactRefreshLoopWhenPeriodicSyncEnabled(t *testing.T) {
 		bb.contactRefreshInterval = 15 * time.Millisecond
 
 		ready := make(chan struct{})
-		if err := bb.Start(func() { close(ready) }); err != nil {
+		if err := func() error { err := bb.Start(); close(ready); return err }(); err != nil {
 			t.Fatalf("Start failed: %v", err)
 		}
 		<-ready
@@ -3723,7 +3717,7 @@ func TestContactRefreshLoopNotifiesContactsRefreshedListener(t *testing.T) {
 	bbEnabled.contactRefreshInterval = 15 * time.Millisecond
 
 	readyEnabled := make(chan struct{})
-	if err := bbEnabled.Start(func() { close(readyEnabled) }); err != nil {
+	if err := func() error { err := bbEnabled.Start(); close(readyEnabled); return err }(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	<-readyEnabled
@@ -3748,7 +3742,7 @@ func TestContactRefreshLoopNotifiesContactsRefreshedListener(t *testing.T) {
 	bbFailing.contactRefreshInterval = 15 * time.Millisecond
 
 	readyFailing := make(chan struct{})
-	if err := bbFailing.Start(func() { close(readyFailing) }); err != nil {
+	if err := func() error { err := bbFailing.Start(); close(readyFailing); return err }(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	<-readyFailing
@@ -3775,7 +3769,7 @@ func TestContactRefreshLoopNotifiesContactsRefreshedListener(t *testing.T) {
 	bbSuccess.contactRefreshInterval = 15 * time.Millisecond
 
 	readySuccess := make(chan struct{})
-	if err := bbSuccess.Start(func() { close(readySuccess) }); err != nil {
+	if err := func() error { err := bbSuccess.Start(); close(readySuccess); return err }(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	<-readySuccess
@@ -3907,7 +3901,7 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 	editMsg2 := <-bb.MessageChan()
 
 	// Edit fails before original completes; edit is replayed, then original succeeds.
-	imessage.ReportMessageBridgeResult(bb, editMsg2, "", false)
+	bb.MessageBridged(editMsg2, false)
 	if err := bb.handleMessageUpdated(edit2); err != nil {
 		t.Fatalf("replay handleMessageUpdated edit2 failed: %v", err)
 	}
@@ -3918,11 +3912,11 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 		t.Fatal("expected edit2 to be replayed after operation-specific failure")
 	}
 	// Original succeeds now: must complete ONLY origMsg2, not replayedEdit2.
-	imessage.ReportMessageBridgeResult(bb, origMsg2, "$orig2", true)
+	bb.MessageBridged(origMsg2, true)
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != "" {
 		t.Fatalf("late original ack must not persist replayed edit2 timestamp, got %q", gotKV)
 	}
-	imessage.ReportMessageBridgeResult(bb, replayedEdit2, "$edit2", true)
+	bb.MessageBridged(replayedEdit2, true)
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("expected persisted edit2 timestamp %d, got %q", editTS, gotKV)
 	}
@@ -3962,11 +3956,11 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 	origMsg3 := <-bb.MessageChan()
 	retractMsg3 := <-bb.MessageChan()
 
-	imessage.ReportMessageBridgeResult(bb, origMsg3, "$orig3", true)
+	bb.MessageBridged(origMsg3, true)
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-retract-1"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("original ack must not delete persisted edit KV for queued retraction, got %q", gotKV)
 	}
-	imessage.ReportMessageBridgeResult(bb, retractMsg3, "", false)
+	bb.MessageBridged(retractMsg3, false)
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-retract-1"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("failed retraction must not delete persisted edit KV, got %q", gotKV)
 	}
@@ -4031,7 +4025,7 @@ func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 	bb.usingPrivateAPI.Store(true)
 
 	// 1. Explicit RCS;-;<addr> mixed with iMessage -> carrier service "SMS" (not "iMessage").
-	if _, err := bb.CreateGroupWithMessage([]string{"RCS;-;+15551110001", "iMessage;-;+15551110002"}, "Hello explicit RCS"); err != nil {
+	if _, err := bb.CreateGroup([]string{"RCS;-;+15551110001", "iMessage;-;+15551110002"}, "Hello explicit RCS"); err != nil {
 		t.Fatalf("explicit RCS CreateGroupWithMessage failed: %v", err)
 	}
 
@@ -4040,28 +4034,28 @@ func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 	if err != nil || cachedAnyRCS != "any;-;+15551110003" {
 		t.Fatalf("expected any;-;+15551110003, got %q (err=%v)", cachedAnyRCS, err)
 	}
-	if _, err := bb.CreateGroupWithMessage([]string{cachedAnyRCS, "iMessage;-;+15551110002"}, "Hello cached any RCS"); err != nil {
+	if _, err := bb.CreateGroup([]string{cachedAnyRCS, "iMessage;-;+15551110002"}, "Hello cached any RCS"); err != nil {
 		t.Fatalf("cached any RCS CreateGroupWithMessage failed: %v", err)
 	}
 
 	// 2b. Direct any;-;<addr> probed via /api/v1/handle -> RCS -> carrier service "SMS".
-	if _, err := bb.CreateGroupWithMessage([]string{"any;-;+15551110004", "iMessage;-;+15551110002"}, "Hello direct any RCS"); err != nil {
+	if _, err := bb.CreateGroup([]string{"any;-;+15551110004", "iMessage;-;+15551110002"}, "Hello direct any RCS"); err != nil {
 		t.Fatalf("direct any RCS CreateGroupWithMessage failed: %v", err)
 	}
 
 	// 3. iMessage-only group -> stays "iMessage".
-	if _, err := bb.CreateGroupWithMessage([]string{"iMessage;-;+15551110002", "iMessage;-;alice@example.com"}, "Hello iMessage"); err != nil {
+	if _, err := bb.CreateGroup([]string{"iMessage;-;+15551110002", "iMessage;-;alice@example.com"}, "Hello iMessage"); err != nil {
 		t.Fatalf("iMessage-only CreateGroupWithMessage failed: %v", err)
 	}
 
 	// 4. Explicit SMS and any;-; resolved to SMS -> "SMS", and subsequent any;-; handles are not probed once SMS is chosen.
-	if _, err := bb.CreateGroupWithMessage([]string{"SMS;-;+15551110005", "any;-;+15551110007"}, "Hello explicit SMS"); err != nil {
+	if _, err := bb.CreateGroup([]string{"SMS;-;+15551110005", "any;-;+15551110007"}, "Hello explicit SMS"); err != nil {
 		t.Fatalf("explicit SMS CreateGroupWithMessage failed: %v", err)
 	}
 	if got := probedAfterSMS.Load(); got != 0 {
 		t.Fatalf("expected handle probing to short-circuit once service=='SMS', got %d probe(s)", got)
 	}
-	if _, err := bb.CreateGroupWithMessage([]string{"any;-;+15551110006", "iMessage;-;+15551110002"}, "Hello any SMS"); err != nil {
+	if _, err := bb.CreateGroup([]string{"any;-;+15551110006", "iMessage;-;+15551110002"}, "Hello any SMS"); err != nil {
 		t.Fatalf("any SMS CreateGroupWithMessage failed: %v", err)
 	}
 
@@ -4238,7 +4232,7 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 	bb.inflightOps["msg-aged-edit-1"][0].enqueuedAt = time.Now().Add(-11 * time.Minute)
 	bb.editedLock.Unlock()
 
-	imessage.ReportMessageBridgeResult(bb, editMsg, "$evt-aged-1", true)
+	bb.MessageBridged(editMsg, true)
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("expected aged edit ack to persist timestamp %d, got %q", editTS, gotKV)
 	}
@@ -4269,7 +4263,7 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 	delete(bb.inflightOps, "msg-evicted-edit-2")
 	bb.editedLock.Unlock()
 
-	imessage.ReportMessageBridgeResult(bb, editMsg2, "$evt-evicted-2", true)
+	bb.MessageBridged(editMsg2, true)
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-evicted-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("expected evicted edit ack to persist timestamp %d, got %q", editTS, gotKV)
 	}
@@ -4313,12 +4307,12 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 	editMsg3 := <-bb.MessageChan()
 
 	// Expired original acks true -> must NOT persist or pop editMsg3.
-	imessage.ReportMessageBridgeResult(bb, origMsg3, "$orig3", true)
+	bb.MessageBridged(origMsg3, true)
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-orig-3"); gotKV != "" {
 		t.Fatalf("expired original ack must not persist newer edit timestamp, got %q", gotKV)
 	}
 	// editMsg3 fails -> must remain replayable.
-	imessage.ReportMessageBridgeResult(bb, editMsg3, "", false)
+	bb.MessageBridged(editMsg3, false)
 	if err := bb.handleMessageUpdated(editPayload3); err != nil {
 		t.Fatalf("replay handleMessageUpdated 3 failed: %v", err)
 	}
@@ -4541,10 +4535,10 @@ func TestEvictedEditAckAfterRetractionDoesNotRepersistEdit(t *testing.T) {
 	if retractOpID <= editOpID {
 		t.Fatalf("expected retraction op ID %d to be newer than edit op ID %d", retractOpID, editOpID)
 	}
-	bb.SendMessageOperationBridgeResult(&imessage.Message{GUID: guid, IsRetracted: true, BridgeOperationID: retractOpID}, "", true)
+	bb.MessageBridged(&imessage.Message{GUID: guid, IsRetracted: true, BridgeOperationID: retractOpID}, true)
 
 	// 2. Late exact-operation ack for the evicted older edit arrives with success.
-	bb.SendMessageOperationBridgeResult(&imessage.Message{GUID: guid, BridgeOperationID: editOpID, BridgeEditTimestamp: editTS}, "$edit", true)
+	bb.MessageBridged(&imessage.Message{GUID: guid, BridgeOperationID: editOpID, BridgeEditTimestamp: editTS}, true)
 
 	bb.editedLock.Lock()
 	_, hasLastEdited := bb.lastEdited[guid]
@@ -4559,7 +4553,7 @@ func TestEvictedEditAckAfterRetractionDoesNotRepersistEdit(t *testing.T) {
 	// 3. An edit newer than the retraction is still honored.
 	newerEditTS := editTS + 1000
 	newerEditOpID := bb.registerInflightOp(guid, inflightOpEdit, newerEditTS)
-	bb.SendMessageOperationBridgeResult(&imessage.Message{GUID: guid, BridgeOperationID: newerEditOpID, BridgeEditTimestamp: newerEditTS}, "$edit2", true)
+	bb.MessageBridged(&imessage.Message{GUID: guid, BridgeOperationID: newerEditOpID, BridgeEditTimestamp: newerEditTS}, true)
 	if gotKV := fb.GetKV(kvEditedPrefix + guid); gotKV != strconv.FormatInt(newerEditTS, 10) {
 		t.Fatalf("expected newer edit after retraction to persist %d, got %q", newerEditTS, gotKV)
 	}

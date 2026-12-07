@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
@@ -47,7 +48,6 @@ import (
 
 	"go.mau.fi/mautrix-imessage/database"
 	"go.mau.fi/mautrix-imessage/imessage"
-	"go.mau.fi/mautrix-imessage/ipc"
 )
 
 func (br *IMBridge) GetPortalByMXID(mxid id.RoomID) *Portal {
@@ -97,18 +97,6 @@ func (br *IMBridge) maybeGetPortalByGUID(txn dbutil.Execable, guid string, creat
 
 func (br *IMBridge) GetMessagesSince(chatGUID string, since time.Time) (out []string) {
 	return br.DB.Message.GetIDsSince(chatGUID, since)
-}
-
-func (br *IMBridge) ReIDPortal(oldGUID, newGUID string, mergeExisting bool) bool {
-	br.portalsLock.Lock()
-	defer br.portalsLock.Unlock()
-	portal := br.maybeGetPortalByGUID(nil, oldGUID, false)
-	if portal == nil {
-		br.Log.Debugfln("Ignoring chat ID change %s->%s, no portal with old ID found", oldGUID, newGUID)
-		return false
-	}
-
-	return portal.reIDInto(newGUID, nil, false, mergeExisting)
 }
 
 func (portal *Portal) reIDInto(newGUID string, newPortal *Portal, lock, mergeExisting bool) bool {
@@ -181,8 +169,8 @@ func (portal *Portal) reIDInto(newGUID string, newPortal *Portal, lock, mergeExi
 	portal.log = portal.bridge.Log.Sub(fmt.Sprintf("Portal/%s", portal.GUID))
 	br.portalsByGUID[portal.GUID] = portal
 	if portal.IsPrivateChat() {
-		// Scope old-GUID aliasing to Sequoia "any;-;" migrations so legacy mac/iOS
-		// ReIDPortal and DisableSMSPortals toggles don't leave stale aliases behind,
+		// Scope old-GUID aliasing to Sequoia "any;-;" migrations so other re-IDs
+		// (such as DisableSMSPortals toggles) don't leave stale aliases behind,
 		// while still maintaining the new GUID's self-mapping row in merged_chat.
 		keepOldAlias := portal.Identifier.Service == "any"
 		if br.DB != nil && br.DB.MergedChat != nil {
@@ -343,14 +331,12 @@ func (br *IMBridge) NewPortal(dbPortal *database.Portal) *Portal {
 		bridge: br,
 		zlog:   br.ZLog.With().Str("portal_guid", dbPortal.GUID).Logger(),
 
-		Identifier:      imessage.ParseIdentifier(dbPortal.GUID),
-		Messages:        make(chan *imessage.Message, 100),
-		ReadReceipts:    make(chan *imessage.ReadReceipt, 100),
-		MessageStatuses: make(chan *imessage.SendMessageStatus, 100),
-		MatrixMessages:  make(chan *event.Event, 100),
-		backfillStart:   make(chan struct{}),
-		stop:            make(chan struct{}),
-		loopDone:        make(chan struct{}),
+		Identifier:     imessage.ParseIdentifier(dbPortal.GUID),
+		Events:         make(chan imessage.Event, 100),
+		MatrixMessages: make(chan *event.Event, 100),
+		backfillStart:  make(chan struct{}),
+		stop:           make(chan struct{}),
+		loopDone:       make(chan struct{}),
 	}
 	portal.log = maulogadapt.ZeroAsMau(&portal.zlog)
 	if portal.Identifier.Service == "any" && br.DB != nil && br.DB.KV != nil {
@@ -358,9 +344,6 @@ func (br *IMBridge) NewPortal(dbPortal *database.Portal) *Portal {
 			portal.lastSeenService = savedSvc
 		}
 		portal.serviceLoaded = true
-	}
-	if !br.IM.Capabilities().MessageSendResponses {
-		portal.messageDedup = make(map[string]SentMessage)
 	}
 	go portal.handleMessageLoop()
 	return portal
@@ -384,13 +367,11 @@ type Portal struct {
 
 	SecondaryGUIDs []string
 
-	Messages        chan *imessage.Message
-	ReadReceipts    chan *imessage.ReadReceipt
-	MessageStatuses chan *imessage.SendMessageStatus
-	MatrixMessages  chan *event.Event
-	backfillStart   chan struct{}
-	backfillWait    sync.WaitGroup
-	backfillLock    sync.Mutex
+	Events         chan imessage.Event
+	MatrixMessages chan *event.Event
+	backfillStart  chan struct{}
+	backfillWait   sync.WaitGroup
+	backfillLock   sync.Mutex
 
 	sendMu         sync.RWMutex
 	stopped        atomic.Bool
@@ -537,72 +518,21 @@ func (portal *Portal) resolveRedirectTarget() *Portal {
 	return cur
 }
 
-// enqueueMessage synchronizes admission to portal.Messages with handleMessageLoop
+// enqueue synchronizes admission to portal.Events with handleMessageLoop
 // shutdown so no accepted send can occur after the loop's final drain.
-func (portal *Portal) enqueueMessage(msg *imessage.Message, timeout time.Duration) (enqueued bool, stopped bool) {
+func (portal *Portal) enqueue(evt imessage.Event, timeout time.Duration) (enqueued bool, stopped bool) {
 	portal.sendMu.RLock()
 	defer portal.sendMu.RUnlock()
 	if portal.stopped.Load() {
 		return false, true
 	}
-	select {
-	case portal.Messages <- msg:
-		return true, false
-	default:
-	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
+	case portal.Events <- evt:
+		return true, false
 	case <-portal.stop:
 		return false, true
-	case portal.Messages <- msg:
-		return true, false
-	case <-timer.C:
-		return false, false
-	}
-}
-
-func (portal *Portal) enqueueMessageStatus(status *imessage.SendMessageStatus, timeout time.Duration) (enqueued bool, stopped bool) {
-	portal.sendMu.RLock()
-	defer portal.sendMu.RUnlock()
-	if portal.stopped.Load() {
-		return false, true
-	}
-	select {
-	case portal.MessageStatuses <- status:
-		return true, false
-	default:
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-portal.stop:
-		return false, true
-	case portal.MessageStatuses <- status:
-		return true, false
-	case <-timer.C:
-		return false, false
-	}
-}
-
-func (portal *Portal) enqueueReadReceipt(rr *imessage.ReadReceipt, timeout time.Duration) (enqueued bool, stopped bool) {
-	portal.sendMu.RLock()
-	defer portal.sendMu.RUnlock()
-	if portal.stopped.Load() {
-		return false, true
-	}
-	select {
-	case portal.ReadReceipts <- rr:
-		return true, false
-	default:
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-portal.stop:
-		return false, true
-	case portal.ReadReceipts <- rr:
-		return true, false
 	case <-timer.C:
 		return false, false
 	}
@@ -622,10 +552,7 @@ func (portal *Portal) enqueueMatrixEvent(evt *event.Event) bool {
 	}
 }
 
-func (portal *Portal) handleDrainedMessage(msg *imessage.Message, target *Portal) {
-	if msg == nil {
-		return
-	}
+func (portal *Portal) handleDrainedEvent(evt imessage.Event, target *Portal) {
 	for hops := 0; target != nil && hops < 8; hops++ {
 		if resolved := target.resolveRedirectTarget(); resolved != nil {
 			target = resolved
@@ -633,7 +560,7 @@ func (portal *Portal) handleDrainedMessage(msg *imessage.Message, target *Portal
 		if len(target.MXID) == 0 {
 			break
 		}
-		ok, stopped := target.enqueueMessage(msg, PortalBufferTimeout)
+		ok, stopped := target.enqueue(evt, PortalBufferTimeout)
 		if ok {
 			return
 		}
@@ -646,9 +573,9 @@ func (portal *Portal) handleDrainedMessage(msg *imessage.Message, target *Portal
 		}
 		target = next
 	}
-	msg.CleanupTempAttachments()
-	if portal.bridge != nil && portal.bridge.IM != nil {
-		imessage.ReportMessageBridgeResult(portal.bridge.IM, msg, "", false)
+	if msg, ok := evt.(*imessage.Message); ok {
+		msg.CleanupTempAttachments()
+		portal.bridge.IM.MessageBridged(msg, false)
 	}
 }
 
@@ -731,7 +658,7 @@ func (portal *Portal) SyncParticipants(chatInfo *imessage.ChatInfo) (memberIDs [
 			delete(members, puppet.MXID)
 		}
 	}
-	if members != nil && !portal.bridge.Config.Bridge.Relay.Enabled {
+	if members != nil {
 		for userID := range members {
 			portal.log.Debugfln("Removing %s as they don't seem to be in the group anymore", userID)
 			_, err := portal.MainIntent().KickUser(portal.MXID, &mautrix.ReqKickUser{
@@ -808,7 +735,7 @@ func (portal *Portal) Sync(backfill bool) {
 	portal.syncPowerLevels()
 
 	if !portal.IsPrivateChat() {
-		chatInfo, err := portal.bridge.IM.GetChatInfo(portal.GUID, portal.ThreadID)
+		chatInfo, err := portal.bridge.IM.GetChatInfo(portal.GUID)
 		if err != nil {
 			portal.log.Errorln("Failed to get chat info:", err)
 		}
@@ -910,13 +837,11 @@ func (portal *Portal) handleMessageLoop() {
 		// then drain all accepted messages while holding sendMu.Lock so no new send
 		// can slip in after the drain.
 		portal.sendMu.Lock()
-		var drained []*imessage.Message
+		var drained []imessage.Event
 		for {
 			select {
-			case msg := <-portal.Messages:
-				if msg != nil {
-					drained = append(drained, msg)
-				}
+			case evt := <-portal.Events:
+				drained = append(drained, evt)
 			default:
 				goto drainedMessages
 			}
@@ -937,8 +862,8 @@ func (portal *Portal) handleMessageLoop() {
 		target := portal.resolveRedirectTarget()
 		portal.sendMu.Unlock()
 
-		for _, msg := range drained {
-			portal.handleDrainedMessage(msg, target)
+		for _, evt := range drained {
+			portal.handleDrainedEvent(evt, target)
 		}
 		for _, evt := range drainedMatrix {
 			portal.handleDrainedMatrixEvent(evt, target)
@@ -958,14 +883,21 @@ func (portal *Portal) handleMessageLoop() {
 		select {
 		case <-portal.stop:
 			return
-		case msg := <-portal.Messages:
+		case evt := <-portal.Events:
 			start = time.Now()
-			thing = "iMessage"
-			portal.HandleiMessage(msg)
-		case readReceipt := <-portal.ReadReceipts:
-			start = time.Now()
-			thing = "read receipt"
-			portal.HandleiMessageReadReceipt(readReceipt)
+			switch evt := evt.(type) {
+			case *imessage.Message:
+				thing = "iMessage"
+				portal.HandleiMessage(evt)
+			case *imessage.ReadReceipt:
+				thing = "read receipt"
+				portal.HandleiMessageReadReceipt(evt)
+			case *imessage.SendMessageStatus:
+				thing = "message status"
+				portal.HandleiMessageSendMessageStatus(evt)
+			case *imessage.TypingNotification, *imessage.ChatInfo:
+				thing = "unexpected event"
+			}
 		case <-portal.backfillStart:
 			thing = "backfill lock"
 			start = time.Now()
@@ -989,24 +921,12 @@ func (portal *Portal) handleMessageLoop() {
 				thing = "unsupported Matrix event"
 				portal.log.Warnln("Unsupported event type %+v in portal message channel", evt.Type)
 			}
-		case msgStatus := <-portal.MessageStatuses:
-			start = time.Now()
-			thing = "message status"
-			portal.HandleiMessageSendMessageStatus(msgStatus)
 		}
-		portal.log.Debugfln(
-			"Handled %s in %s (queued: %di/%dr/%dm/%ds)",
-			thing, time.Since(start),
-			len(portal.messageDedup), len(portal.ReadReceipts), len(portal.MatrixMessages), len(portal.MessageStatuses),
-		)
+		portal.log.Debugfln("Handled %s in %s (queued: %d/%d)", thing, time.Since(start), len(portal.Events), len(portal.MatrixMessages))
 	}
 }
 
 func (portal *Portal) HandleiMessageSendMessageStatus(msgStatus *imessage.SendMessageStatus) {
-	if msgStatus.GUID == portal.bridge.pendingHackyTestGUID && portal.Identifier.LocalID == portal.bridge.Config.HackyStartupTest.Identifier {
-		portal.bridge.trackStartupTestPingStatus(msgStatus)
-	}
-
 	var eventID id.EventID
 	if msg := portal.bridge.DB.Message.GetLastByGUID(portal.GUID, msgStatus.GUID); msg != nil {
 		eventID = msg.MXID
@@ -1050,10 +970,6 @@ func (portal *Portal) HandleiMessageSendMessageStatus(msgStatus *imessage.SendMe
 		} else if len(msgStatus.StatusCode) != 0 {
 			errString = msgStatus.StatusCode
 		}
-		if portal.bridge.isWarmingUp() {
-			errString = "warmingUp: " + errString
-			humanReadableError = "The bridge is still warming up - please wait"
-		}
 		portal.sendErrorMessage(evt, errors.New(errString), humanReadableError, true, status.MsgStatusPermFailure, msgStatus.ChatGUID)
 	default:
 		portal.log.Warnfln("Unrecognized message status type %s", msgStatus.Status)
@@ -1062,9 +978,7 @@ func (portal *Portal) HandleiMessageSendMessageStatus(msgStatus *imessage.SendMe
 
 func (portal *Portal) canManageGroup() bool {
 	return !portal.IsPrivateChat() &&
-		portal.bridge != nil &&
-		portal.bridge.IM != nil &&
-		portal.bridge.IM.Capabilities().GroupAdmin &&
+		portal.bridge.IM.Capabilities().PrivateAPI &&
 		portal.knownService() == "iMessage"
 }
 
@@ -1182,24 +1096,11 @@ func (portal *Portal) getBridgeInfo() (string, CustomBridgeInfoContent) {
 			TimeoutSeconds:  portal.bridge.Config.Bridge.MaxHandleSeconds,
 		},
 	}
-	if effectiveSvc == "SMS" {
-		if portal.bridge.Config.IMessage.Platform == "android" {
-			bridgeInfo.Protocol.ID = "android-sms"
-			bridgeInfo.Protocol.DisplayName = "Android SMS"
-			bridgeInfo.Protocol.ExternalURL = ""
-			bridgeInfo.Channel.DeviceID = portal.bridge.Config.Bridge.DeviceID
-		} else {
-			bridgeInfo.Protocol.ID = "imessage-sms"
-			bridgeInfo.Protocol.DisplayName = "iMessage (SMS)"
-		}
-	} else if effectiveSvc == "RCS" {
+	switch effectiveSvc {
+	case "SMS", "RCS":
 		bridgeInfo.Protocol.ID = "imessage-sms"
-		bridgeInfo.Protocol.DisplayName = "iMessage (RCS)"
-	} else if portal.bridge.Config.IMessage.Platform == "ios" {
-		bridgeInfo.Protocol.ID = "imessage-ios"
-	} else if portal.bridge.Config.IMessage.Platform == "mac-nosip" {
-		bridgeInfo.Protocol.ID = "imessage-nosip"
-	} else if portal.bridge.Config.IMessage.Platform == "bluebubbles" {
+		bridgeInfo.Protocol.DisplayName = "iMessage (" + effectiveSvc + ")"
+	default:
 		bridgeInfo.Protocol.ID = "imessagego"
 	}
 	if portal.IsPrivateChat() {
@@ -1279,7 +1180,9 @@ func (portal *Portal) shouldSetDMRoomMetadata() bool {
 		(portal.IsEncrypted() && portal.bridge.Config.Bridge.PrivateChatPortalMeta != "never")
 }
 
-func (portal *Portal) getRoomCreateContent() *mautrix.ReqCreateRoom {
+// getRoomCreateContent builds the createRoom request and returns the room
+// features included in it (nil if capabilities are not yet known).
+func (portal *Portal) getRoomCreateContent() (*mautrix.ReqCreateRoom, *RoomFeatures) {
 	bridgeInfoStateKey, bridgeInfo := portal.getBridgeInfo()
 	emptyStateKey := ""
 
@@ -1302,7 +1205,8 @@ func (portal *Portal) getRoomCreateContent() *mautrix.ReqCreateRoom {
 		Content:  event.Content{Parsed: portal.getFunctionalMembers()},
 		StateKey: &emptyStateKey,
 	}}
-	if features := portal.getRoomFeatures(); features != nil {
+	features := portal.getRoomFeatures()
+	if features != nil {
 		initialState = append(initialState, roomFeatureStateEvents(bridgeInfoStateKey, features)...)
 	}
 	if portal.bridge.Config.Bridge.Encryption.Default {
@@ -1353,7 +1257,7 @@ func (portal *Portal) getRoomCreateContent() *mautrix.ReqCreateRoom {
 	if !portal.shouldSetDMRoomMetadata() {
 		req.Name = ""
 	}
-	return req
+	return req, features
 }
 
 func (portal *Portal) preCreateDMSync(profileOverride *ProfileOverride) {
@@ -1382,7 +1286,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 
 	if chatInfo == nil {
 		portal.log.Debugln("Getting chat info to create Matrix room")
-		chatInfo, err = portal.bridge.IM.GetChatInfo(portal.GUID, portal.ThreadID)
+		chatInfo, err = portal.bridge.IM.GetChatInfo(portal.GUID)
 		if err != nil && !portal.IsPrivateChat() {
 			// If there's no chat info for a group, it probably doesn't exist, and we shouldn't auto-create a Matrix room for it.
 			return fmt.Errorf("failed to get chat info: %w", err)
@@ -1409,7 +1313,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 		}
 	}
 
-	req := portal.getRoomCreateContent()
+	req, sentFeatures := portal.getRoomCreateContent()
 	if req.BeeperAutoJoinInvites && !portal.IsPrivateChat() {
 		req.Invite = append(req.Invite, portal.SyncParticipants(chatInfo)...)
 	}
@@ -1425,7 +1329,6 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	portal.MXID = resp.RoomID
 	portal.log.Debugln("Storing created room ID", portal.MXID, "in database")
 	portal.Update(nil)
-	portal.cacheInitialRoomFeatures(req.InitialState)
 	portal.bridge.portalsLock.Lock()
 	portal.bridge.portalsByMXID[portal.MXID] = portal
 	portal.bridge.portalsLock.Unlock()
@@ -1438,6 +1341,8 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	for _, user := range req.Invite {
 		portal.bridge.StateStore.SetMembership(portal.MXID, user, inviteeMembership)
 	}
+
+	portal.cacheInitialRoomFeatures(portal.getBridgeInfoStateKey(), sentFeatures)
 
 	if portal.Encrypted && !req.BeeperAutoJoinInvites {
 		portal.log.Debugln("Ensuring bridge bot is joined to portal")
@@ -1479,10 +1384,6 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	}
 	portal.log.Debugln("Finished creating Matrix room")
 
-	if portal.bridge.IM.Capabilities().ChatBridgeResult {
-		portal.bridge.IM.SendChatBridgeResult(portal.GUID, portal.MXID)
-	}
-
 	return nil
 }
 
@@ -1519,10 +1420,6 @@ func (portal *Portal) MainIntent() *appservice.IntentAPI {
 		return portal.GetDMPuppet().Intent
 	}
 	return portal.bridge.Bot
-}
-
-func (portal *Portal) sendMainIntentMessage(content interface{}) (*mautrix.RespSendEvent, error) {
-	return portal.sendMessage(portal.MainIntent(), event.EventMessage, content, map[string]interface{}{}, 0)
 }
 
 func (portal *Portal) encrypt(intent *appservice.IntentAPI, content *event.Content, eventType event.Type) (event.Type, error) {
@@ -1659,15 +1556,7 @@ func (portal *Portal) sendErrorMessage(evt *event.Event, rootErr error, humanRea
 			Error:   rootErr.Error(),
 			Message: humanReadableError,
 		}
-		extraContent := map[string]any{}
-		if handle != "" && portal.bridge.IM.Capabilities().ContactChatMerging {
-			extraContent[bridgeInfoHandle] = handle
-			content.MutateEventKey = bridgeInfoHandle
-		}
-		_, err := errorIntent.SendMessageEvent(portal.MXID, event.BeeperMessageStatus, &event.Content{
-			Parsed: &content,
-			Raw:    extraContent,
-		})
+		_, err := errorIntent.SendMessageEvent(portal.MXID, event.BeeperMessageStatus, &content)
 		if err != nil {
 			portal.log.Warnln("Failed to send message send status event:", err)
 			return
@@ -1712,7 +1601,7 @@ func (portal *Portal) sendSuccessCheckpoint(eventID id.EventID, service, handle 
 	}
 	go func() {
 		portal.bridge.SendRawMessageCheckpoint(&checkpoint)
-		if (portal.Identifier.IsGroup || portal.effectiveService() == "SMS") && portal.bridge.IM.Capabilities().DeliveredStatus {
+		if (portal.Identifier.IsGroup || portal.effectiveService() == "SMS") && portal.bridge.IM.Capabilities().PrivateAPI {
 			portal.bridge.SendRawMessageCheckpoint(&status.MessageCheckpoint{
 				EventID:    eventID,
 				RoomID:     portal.MXID,
@@ -1743,24 +1632,13 @@ func (portal *Portal) sendSuccessMessageStatus(eventID id.EventID, service, hand
 	}
 
 	effectiveSvc := portal.effectiveService()
-	if !portal.Identifier.IsGroup && (effectiveSvc == "iMessage" || effectiveSvc == "RCS") && portal.bridge.IM.Capabilities().DeliveredStatus {
+	if !portal.Identifier.IsGroup && (effectiveSvc == "iMessage" || effectiveSvc == "RCS") && portal.bridge.IM.Capabilities().PrivateAPI {
 		// This is an iMessage or RCS DM, so include the list of users
 		// that the message has been delivered to.
 		mainContent.DeliveredToUsers = &deliveredTo
 	}
 
-	var extraContent map[string]any
-	if portal.bridge.IM.Capabilities().ContactChatMerging {
-		extraContent = map[string]any{
-			bridgeInfoService: service,
-			bridgeInfoHandle:  handle,
-		}
-		mainContent.MutateEventKey = bridgeInfoHandle
-	}
-	content := &event.Content{
-		Parsed: mainContent,
-		Raw:    extraContent,
-	}
+	content := mainContent
 
 	statusIntent := portal.bridge.Bot
 	if !portal.Encrypted {
@@ -1770,21 +1648,6 @@ func (portal *Portal) sendSuccessMessageStatus(eventID id.EventID, service, hand
 	if err != nil {
 		portal.log.Warnln("Failed to send message send status event:", err)
 	}
-}
-
-func (portal *Portal) addDedup(eventID id.EventID, body string) {
-	if portal.bridge != nil && portal.bridge.IM != nil && portal.bridge.IM.Capabilities().MessageSendResponses {
-		return
-	}
-	portal.messageDedupLock.Lock()
-	if portal.messageDedup != nil {
-		portal.messageDedup[strings.TrimSpace(body)] = SentMessage{
-			EventID: eventID,
-			// Set the timestamp to a bit before now to make sure the deduplication catches it properly
-			Timestamp: time.Now().Add(-10 * time.Second),
-		}
-	}
-	portal.messageDedupLock.Unlock()
 }
 
 func (portal *Portal) addTimeoutDedup(eventID id.EventID, key string) {
@@ -1821,15 +1684,6 @@ func (portal *Portal) isForeignRoomEvent(evt *event.Event) bool {
 	return evt != nil && evt.RoomID != "" && portal.MXID != "" && evt.RoomID != portal.MXID
 }
 
-// addDedupForEvent registers an echo dedup entry for evt unless evt comes from a
-// foreign room, in which case the echo must be bridged as a new event.
-func (portal *Portal) addDedupForEvent(evt *event.Event, body string) {
-	if portal.isForeignRoomEvent(evt) {
-		return
-	}
-	portal.addDedup(evt.ID, body)
-}
-
 func (portal *Portal) shouldHandleMessage(evt *event.Event) error {
 	if portal.bridge.Config.Bridge.MaxHandleSeconds == 0 {
 		return nil
@@ -1839,34 +1693,6 @@ func (portal *Portal) shouldHandleMessage(evt *event.Event) error {
 	}
 
 	return fmt.Errorf("message is too old (over %d seconds)", portal.bridge.Config.Bridge.MaxHandleSeconds)
-}
-
-func (portal *Portal) addRelaybotFormat(sender id.UserID, content *event.MessageEventContent) bool {
-	member := portal.MainIntent().Member(portal.MXID, sender)
-	if member == nil {
-		member = &event.MemberEventContent{}
-	}
-
-	data, err := portal.bridge.Config.Bridge.Relay.FormatMessage(content, sender, *member)
-	if err != nil {
-		portal.log.Errorln("Failed to apply relaybot format:", err)
-	}
-	content.Body = data
-	return true
-}
-
-func (portal *Portal) getTargetGUID(thing string, eventID id.EventID, targetGUID string) string {
-	if portal.IsPrivateChat() && portal.bridge.IM.Capabilities().ContactChatMerging {
-		if targetGUID != "" {
-			portal.log.Debugfln("Sending Matrix %s %s to %s (target guid)", thing, eventID, targetGUID)
-			return targetGUID
-		} else if portal.LastSeenHandle != "" && portal.LastSeenHandle != portal.GUID {
-			portal.log.Debugfln("Sending Matrix %s %s to %s (last seen handle)", thing, eventID, portal.LastSeenHandle)
-			return portal.LastSeenHandle
-		}
-		portal.log.Debugfln("Sending Matrix %s %s to %s (portal guid)", thing, eventID, portal.GUID)
-	}
-	return portal.GUID
 }
 
 func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
@@ -1909,7 +1735,7 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 
 	if editEventID != "" {
 		wasEdit = true
-		if !portal.bridge.IM.Capabilities().EditMessages {
+		if !portal.bridge.IM.Capabilities().PrivateAPI {
 			portal.zlog.Err(errors.ErrUnsupported).Msg("Bridge doesn't support editing messages!")
 			return
 		}
@@ -1920,31 +1746,16 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 			return
 		}
 
-		if vf, ok := portal.bridge.IM.(imessage.VenturaFeatures); ok {
-			resp, err = vf.EditMessage(portal.getTargetGUID("message edit", evt.ID, editedMessage.HandleGUID), editedMessage.GUID, msg.Body, editedMessage.Part)
-		} else {
-			portal.zlog.Err(errors.ErrUnsupported).Msg("Bridge doesn't implement EditMessage!")
-			return
-		}
+		resp, err = portal.bridge.IM.EditMessage(portal.GUID, editedMessage.GUID, msg.Body, editedMessage.Part)
 	}
 
-	var imessageRichLink *imessage.RichLink
-	if portal.bridge.IM.Capabilities().RichLinks {
-		imessageRichLink = portal.convertURLPreviewToIMessage(evt)
-	}
 	metadata, _ := evt.Content.Raw["com.beeper.message_metadata"].(imessage.MessageMetadata)
 
 	if (msg.MsgType == event.MsgText || msg.MsgType == event.MsgNotice || msg.MsgType == event.MsgEmote) && !wasEdit {
-		if evt.Sender != portal.bridge.user.MXID {
-			portal.addRelaybotFormat(evt.Sender, msg)
-			if len(msg.Body) == 0 {
-				return
-			}
-		} else if msg.MsgType == event.MsgEmote {
+		if msg.MsgType == event.MsgEmote {
 			msg.Body = "/me " + msg.Body
 		}
-		portal.addDedupForEvent(evt, msg.Body)
-		resp, err = portal.bridge.IM.SendMessage(portal.getTargetGUID("text message", evt.ID, ""), msg.Body, messageReplyID, messageReplyPart, imessageRichLink, metadata)
+		resp, err = portal.bridge.IM.SendMessage(portal.GUID, msg.Body, messageReplyID, messageReplyPart, metadata)
 	} else if len(msg.URL) > 0 || msg.File != nil {
 		resp, err = portal.handleMatrixMedia(msg, evt, messageReplyID, messageReplyPart, metadata)
 	}
@@ -1954,10 +1765,7 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 		statusCode := status.MsgStatusPermFailure
 		certain := false
 		humanReadable := ""
-		if errors.Is(err, ipc.ErrSizeLimitExceeded) {
-			certain = true
-			statusCode = status.MsgStatusUnsupported
-		} else if errors.Is(err, imessage.ErrSendTimeout) {
+		if errors.Is(err, imessage.ErrSendTimeout) {
 			certain = false
 			statusCode = status.MsgStatusTimeout
 			humanReadable = "Timed out waiting for remote server response; message may still be delivered"
@@ -1970,22 +1778,10 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 				portal.addTimeoutDedup(evt.ID, dedupKey)
 			}
 		}
-		var ipcErr ipc.Error
-		if errors.As(err, &ipcErr) {
-			certain = true
-			err = errors.New(ipcErr.Message)
-			humanReadable = ipcErr.Message
-			switch ipcErr.Code {
-			case ipc.ErrUnsupportedError.Code:
-				statusCode = status.MsgStatusUnsupported
-			case ipc.ErrTimeoutError.Code:
-				statusCode = status.MsgStatusTimeout
-			}
-		}
 		portal.sendErrorMessage(evt, err, humanReadable, certain, statusCode, "")
 	} else if resp != nil {
 		portal.noteMessageService(resp.Service)
-		sendCheckpoint := !portal.bridge.IM.Capabilities().MessageStatusCheckpoints
+		sendCheckpoint := true
 		if foreignRoom {
 			// evt.ID doesn't exist in portal.MXID: only report the checkpoint
 			// (which carries the original room ID) and don't map the GUID to
@@ -2032,11 +1828,6 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 		filename = msg.FileName
 		caption = msg.Body
 	}
-	portal.addDedupForEvent(evt, filename)
-	if evt.Sender != portal.bridge.user.MXID {
-		portal.addRelaybotFormat(evt.Sender, msg)
-		caption = msg.Body
-	}
 
 	mediaViewerMinSize := portal.bridge.Config.Bridge.MediaViewer.IMMinSize
 	if portal.effectiveService() == "SMS" {
@@ -2065,11 +1856,10 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 			} else {
 				url, err = msg.Info.ThumbnailURL.Parse()
 			}
-			hasUsableThumbnail = err == nil && !url.IsEmpty() && portal.bridge.IM.Capabilities().SendCaptions
+			hasUsableThumbnail = err == nil && !url.IsEmpty()
 		}
 		if !hasUsableThumbnail {
-			portal.addDedupForEvent(evt, caption)
-			return portal.bridge.IM.SendMessage(portal.getTargetGUID("media message (+viewer)", evt.ID, ""), caption, messageReplyID, messageReplyPart, nil, metadata)
+			return portal.bridge.IM.SendMessage(portal.GUID, caption, messageReplyID, messageReplyPart, metadata)
 		}
 	}
 
@@ -2115,7 +1905,7 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		portal.log.Errorfln("failed to prepare to send file: %v", err)
 		return
 	}
-	defer portal.bridge.IM.SendFileCleanup(dir)
+	defer os.RemoveAll(dir)
 	isVoiceMemo := false
 	_, isMSC3245Voice := evt.Content.Raw["org.matrix.msc3245.voice"]
 
@@ -2132,7 +1922,7 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
-	resp, err = portal.bridge.IM.SendFile(portal.getTargetGUID("media message", evt.ID, ""), caption, filename, filePath, messageReplyID, messageReplyPart, mimeType, isVoiceMemo, metadata)
+	resp, err = portal.bridge.IM.SendFile(portal.GUID, caption, filename, filePath, messageReplyID, messageReplyPart, mimeType, isVoiceMemo, metadata)
 	return
 }
 
@@ -2170,13 +1960,13 @@ func (portal *Portal) HandleMatrixReadReceipt(user bridge.User, eventID id.Event
 
 	if message := portal.bridge.DB.Message.GetByMXID(eventID); message != nil {
 		portal.log.Debugfln("Marking %s/%s as read", message.GUID, message.MXID)
-		err := portal.bridge.IM.SendReadReceipt(portal.getTargetGUID("read receipt to message", eventID, message.HandleGUID), message.GUID)
+		err := portal.bridge.IM.SendReadReceipt(portal.GUID, message.GUID)
 		if err != nil {
 			portal.log.Warnln("Error marking message as read:", err)
 		}
 	} else if tapback := portal.bridge.DB.Tapback.GetByMXID(eventID); tapback != nil {
 		portal.log.Debugfln("Marking %s/%s as read", tapback.GUID, tapback.MXID)
-		err := portal.bridge.IM.SendReadReceipt(portal.getTargetGUID("read receipt to tapback", eventID, tapback.HandleGUID), tapback.GUID)
+		err := portal.bridge.IM.SendReadReceipt(portal.GUID, tapback.GUID)
 		if err != nil {
 			portal.log.Warnln("Error marking tapback as read:", err)
 		}
@@ -2213,7 +2003,7 @@ func (portal *Portal) HandleMatrixTyping(userIDs []id.UserID) {
 		} else {
 			portal.log.Debugfln("Sending typing start notification")
 		}
-		err := portal.bridge.IM.SendTypingNotification(portal.getTargetGUID("typing notification", "", ""), isTyping)
+		err := portal.bridge.IM.SendTypingNotification(portal.GUID, isTyping)
 		if err != nil {
 			portal.log.Warnfln("Failed to bridge typing status change: %v", err)
 		} else {
@@ -2223,7 +2013,7 @@ func (portal *Portal) HandleMatrixTyping(userIDs []id.UserID) {
 }
 
 func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
-	if !portal.bridge.IM.Capabilities().SendTapbacks {
+	if !portal.bridge.IM.Capabilities().PrivateAPI {
 		portal.sendUnsupportedCheckpoint(evt, status.MsgStepRemote, errors.New("reactions are not supported"))
 		return
 	}
@@ -2246,8 +2036,7 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 		return
 	}
 
-	customAPI, hasCustomAPI := portal.bridge.IM.(imessage.CustomEmojiTapbackAPI)
-	allowCustom := hasCustomAPI && portal.bridge.IM.Capabilities().SendCustomEmojiTapbacks && !isSMSLikeService(portal.effectiveService())
+	allowCustom := portal.bridge.IM.Capabilities().CustomEmojiTapbacks && !isSMSLikeService(portal.effectiveService())
 	tapbackType, customEmoji := imessage.ReactionFromEmoji(reaction.RelatesTo.Key, allowCustom)
 	if tapbackType == 0 {
 		doError("Unknown reaction type %s in %s", reaction.RelatesTo.Key, reaction.RelatesTo.EventID)
@@ -2267,11 +2056,11 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 	}
 
 	foreignRoom := portal.isForeignRoomEvent(evt)
-	targetChatGUID := portal.getTargetGUID("reaction", evt.ID, target.HandleGUID)
+	targetChatGUID := portal.GUID
 	var resp *imessage.SendResponse
 	var err error
 	if tapbackType == imessage.TapbackCustomEmoji {
-		resp, err = customAPI.SendCustomEmojiTapback(targetChatGUID, target.GUID, target.Part, customEmoji, false)
+		resp, err = portal.bridge.IM.SendCustomEmojiTapback(targetChatGUID, target.GUID, target.Part, customEmoji, false)
 	} else {
 		resp, err = portal.bridge.IM.SendTapback(targetChatGUID, target.GUID, target.Part, tapbackType, false)
 	}
@@ -2282,15 +2071,11 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 		// tapback's Matrix mapping: the echo will bridge (and replace any
 		// existing reaction) in this room.
 		portal.log.Debugfln("Handled redirected Matrix reaction %s from %s into iMessage tapback %s", evt.ID, evt.RoomID, resp.GUID)
-		if !portal.bridge.IM.Capabilities().MessageStatusCheckpoints {
-			portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
-		}
+		portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
 	} else if existing == nil {
 		// TODO should timestamp be stored?
 		portal.log.Debugfln("Handled Matrix reaction %s into new iMessage tapback %s", evt.ID, resp.GUID)
-		if !portal.bridge.IM.Capabilities().MessageStatusCheckpoints {
-			portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
-		}
+		portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
 		tapback := portal.bridge.DB.Tapback.New()
 		tapback.PortalGUID = portal.GUID
 		tapback.HandleGUID = resp.ChatGUID
@@ -2303,9 +2088,7 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 		tapback.Insert(nil)
 	} else {
 		portal.log.Debugfln("Handled Matrix reaction %s into iMessage tapback %s, replacing old %s", evt.ID, resp.GUID, existing.MXID)
-		if !portal.bridge.IM.Capabilities().MessageStatusCheckpoints {
-			portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
-		}
+		portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
 		_, err = portal.MainIntent().RedactEvent(portal.MXID, existing.MXID)
 		if err != nil {
 			portal.log.Warnfln("Failed to redact old tapback %s to %s: %v", existing.MXID, target.MXID, err)
@@ -2327,19 +2110,15 @@ func (portal *Portal) HandleMatrixRedaction(evt *event.Event) {
 
 	redactedTapback := portal.bridge.DB.Tapback.GetByMXID(evt.Redacts)
 	if redactedTapback != nil {
-		if !portal.bridge.IM.Capabilities().SendTapbacks {
+		if !portal.bridge.IM.Capabilities().PrivateAPI {
 			portal.sendUnsupportedCheckpoint(evt, status.MsgStepRemote, errors.New("reactions are not supported"))
 			return
 		}
 		portal.log.Debugln("Starting handling of Matrix redaction of tapback", evt.ID)
-		targetChatGUID := portal.getTargetGUID("tapback redaction", evt.ID, redactedTapback.HandleGUID)
+		targetChatGUID := portal.GUID
 		var err error
 		if redactedTapback.Type == imessage.TapbackCustomEmoji {
-			if customAPI, ok := portal.bridge.IM.(imessage.CustomEmojiTapbackAPI); ok {
-				_, err = customAPI.SendCustomEmojiTapback(targetChatGUID, redactedTapback.MessageGUID, redactedTapback.MessagePart, redactedTapback.Emoji, true)
-			} else {
-				err = errors.ErrUnsupported
-			}
+			_, err = portal.bridge.IM.SendCustomEmojiTapback(targetChatGUID, redactedTapback.MessageGUID, redactedTapback.MessagePart, redactedTapback.Emoji, true)
 		} else {
 			_, err = portal.bridge.IM.SendTapback(targetChatGUID, redactedTapback.MessageGUID, redactedTapback.MessagePart, redactedTapback.Type, true)
 		}
@@ -2349,28 +2128,21 @@ func (portal *Portal) HandleMatrixRedaction(evt *event.Event) {
 		} else {
 			redactedTapback.Delete()
 			portal.log.Debugfln("Handled Matrix redaction %s of iMessage tapback %d to %s/%d", evt.ID, redactedTapback.Type, redactedTapback.MessageGUID, redactedTapback.MessagePart)
-			if !portal.bridge.IM.Capabilities().MessageStatusCheckpoints {
-				portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
-			}
+			portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
 		}
 		return
 	}
 
 	redactedText := portal.bridge.DB.Message.GetByMXID(evt.Redacts)
 	if redactedText != nil {
-		if !portal.bridge.IM.Capabilities().UnsendMessages {
+		if !portal.bridge.IM.Capabilities().PrivateAPI {
 			portal.sendUnsupportedCheckpoint(evt, status.MsgStepRemote, errors.New("redactions of messages are not supported"))
 			return
 		}
 		portal.log.Debugln("Starting handling of Matrix redaction of text", evt.ID)
 
 		var err error
-		if vf, ok := portal.bridge.IM.(imessage.VenturaFeatures); ok {
-			_, err = vf.UnsendMessage(portal.getTargetGUID("message redaction", evt.ID, redactedText.HandleGUID), redactedText.GUID, redactedText.Part)
-		} else {
-			portal.zlog.Err(errors.ErrUnsupported).Msg("Bridge doesn't implement UnsendMessage!")
-			return
-		}
+		_, err = portal.bridge.IM.UnsendMessage(portal.GUID, redactedText.GUID, redactedText.Part)
 
 		if err != nil {
 			portal.log.Errorfln("Failed to send unsend of message %s/%d: %v", redactedText.GUID, redactedText.Part, err)
@@ -2378,9 +2150,7 @@ func (portal *Portal) HandleMatrixRedaction(evt *event.Event) {
 		} else {
 			redactedText.Delete()
 			portal.log.Debugfln("Handled Matrix redaction %s of iMessage message %s/%d", evt.ID, redactedText.GUID, redactedText.Part)
-			if !portal.bridge.IM.Capabilities().MessageStatusCheckpoints {
-				portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
-			}
+			portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
 		}
 		return
 	}
@@ -2527,7 +2297,7 @@ func (portal *Portal) handleIMMemberChange(msg *imessage.Message, dbMessage *dat
 }
 
 func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessage.Attachment, intent *appservice.IntentAPI) (*event.MessageEventContent, map[string]interface{}, error) {
-	if portal.bridge.Config.IMessage.DeleteMediaAfterUpload || attach.IsTemp {
+	if attach.IsTemp {
 		defer func() {
 			if attach.PathOnDisk == "" {
 				return
@@ -2578,17 +2348,6 @@ func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessag
 		}
 	}
 
-	if CanConvertHEIF && portal.bridge.Config.Bridge.ConvertHEIF && (mimeType == "image/heic" || mimeType == "image/heif") {
-		convertedData, err := ConvertHEIF(data)
-		if err == nil {
-			mimeType = "image/jpeg"
-			fileName += ".jpg"
-			data = convertedData
-		} else {
-			portal.log.Errorf("Failed to convert heif image to jpeg: %v - sending without conversion", err)
-		}
-	}
-
 	if portal.bridge.Config.Bridge.ConvertTIFF && mimeType == "image/tiff" {
 		convertedData, err := ConvertTIFF(data)
 		if err == nil {
@@ -2597,18 +2356,6 @@ func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessag
 			data = convertedData
 		} else {
 			portal.log.Errorf("Failed to convert tiff image to jpeg: %v - sending without conversion", err)
-		}
-	}
-
-	if portal.bridge.Config.Bridge.ConvertVideo.Enabled && mimeType == "video/quicktime" {
-		conv := portal.bridge.Config.Bridge.ConvertVideo
-		convertedData, err := ffmpeg.ConvertBytes(context.TODO(), data, "."+conv.Extension, []string{}, conv.FFMPEGArgs, "video/quicktime")
-		if err == nil {
-			mimeType = conv.MimeType
-			fileName += "." + conv.Extension
-			data = convertedData
-		} else {
-			portal.log.Errorf("Failed to convert quicktime video to webm: %v - sending without conversion", err)
 		}
 	}
 
@@ -2750,13 +2497,6 @@ func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.E
 	return "", nil
 }
 
-func (portal *Portal) addSourceMetadata(msg *imessage.Message, to map[string]any) {
-	if portal.bridge.IM.Capabilities().ContactChatMerging {
-		to[bridgeInfoService] = msg.Service
-		to[bridgeInfoHandle] = msg.ChatGUID
-	}
-}
-
 func (portal *Portal) convertiMessage(msg *imessage.Message, intent *appservice.IntentAPI) []*ConvertedMessage {
 	attachments := portal.convertIMAttachments(msg, intent)
 	text := portal.convertIMText(msg)
@@ -2768,9 +2508,6 @@ func (portal *Portal) convertiMessage(msg *imessage.Message, intent *appservice.
 		attach.FormattedBody = text.Content.FormattedBody
 	} else if text != nil {
 		attachments = append(attachments, text)
-	}
-	for _, part := range attachments {
-		portal.addSourceMetadata(msg, part.Extra)
 	}
 	if msg.ReplyToGUID != "" {
 		replyToMXID, replyToEvt := portal.GetReplyEvent(msg)
@@ -2797,7 +2534,6 @@ func (portal *Portal) convertEditediMessage(msg *imessage.Message, dbMessage *da
 		if text == nil {
 			return nil
 		}
-		portal.addSourceMetadata(msg, text.Extra)
 		captionMsg := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, len(msg.Attachments))
 		if captionMsg == nil {
 			portal.log.Debugfln("Skipping edit for %s: no stored caption part at index %d", msg.GUID, len(msg.Attachments))
@@ -2817,20 +2553,6 @@ func (portal *Portal) convertEditediMessage(msg *imessage.Message, dbMessage *da
 }
 
 func (portal *Portal) handleNormaliMessage(msg *imessage.Message, dbMessage *database.Message, intent *appservice.IntentAPI, mxid *id.EventID) bool {
-	if msg.Metadata != nil && portal.bridge.Config.HackyStartupTest.Key != "" {
-		if portal.bridge.Config.HackyStartupTest.EchoMode {
-			_, ok := msg.Metadata[startupTestKey].(map[string]any)
-			if ok {
-				go portal.bridge.receiveStartupTestPing(msg)
-			}
-		} else if portal.Identifier.LocalID == portal.bridge.Config.HackyStartupTest.Identifier {
-			resp, ok := msg.Metadata[startupTestResponseKey].(map[string]any)
-			if ok {
-				go portal.bridge.receiveStartupTestPong(resp, msg)
-			}
-		}
-	}
-
 	var parts []*ConvertedMessage
 	if mxid != nil {
 		parts = portal.convertEditediMessage(msg, dbMessage, intent)
@@ -2879,7 +2601,6 @@ func (portal *Portal) handleIMError(msg *imessage.Message, dbMessage *database.M
 			content.RelatesTo = (&event.RelatesTo{}).SetReplyTo(replyToMXID)
 		}
 		extra := map[string]any{}
-		portal.addSourceMetadata(msg, extra)
 		resp, err := portal.sendMessage(intent, event.EventMessage, content, extra, dbMessage.Timestamp)
 		if err != nil {
 			portal.log.Errorfln("Failed to send error notice %s: %v", msg.GUID, err)
@@ -2931,16 +2652,11 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 			explicitResult = true
 			bridgeSuccess = false
 		}
-		hasMXID := dbMessage != nil && len(dbMessage.MXID) > 0
-		var eventID id.EventID
-		if hasMXID {
-			eventID = dbMessage.MXID
-		}
-		success := hasMXID
+		success := dbMessage != nil && dbMessage.MXID != ""
 		if explicitResult {
 			success = bridgeSuccess
 		}
-		imessage.ReportMessageBridgeResult(portal.bridge.IM, msg, eventID, success)
+		portal.bridge.IM.MessageBridged(msg, success)
 	}()
 
 	// Look up the message in the database
@@ -3342,8 +3058,7 @@ func (portal *Portal) HandleMatrixMeta(sender bridge.User, evt *event.Event) {
 }
 
 func (portal *Portal) handleMatrixMetaEvent(evt *event.Event) {
-	groupAdmin, ok := portal.bridge.IM.(imessage.GroupAdminAPI)
-	if !ok || !portal.canManageGroup() {
+	if !portal.canManageGroup() {
 		return
 	}
 	if evt.Content.Parsed == nil {
@@ -3359,7 +3074,7 @@ func (portal *Portal) handleMatrixMetaEvent(evt *event.Event) {
 		if content.Name == portal.Name {
 			return
 		}
-		if err := groupAdmin.SetGroupName(portal.GUID, content.Name); err != nil {
+		if err := portal.bridge.IM.SetGroupName(portal.GUID, content.Name); err != nil {
 			portal.log.Warnfln("Failed to rename iMessage group %s to %q: %v", portal.GUID, content.Name, err)
 			portal.sendGroupAdminNotice(fmt.Sprintf("Failed to rename iMessage group: %v", err))
 			if portal.Name != "" {
@@ -3380,7 +3095,7 @@ func (portal *Portal) handleMatrixMetaEvent(evt *event.Event) {
 			return
 		}
 		if content.URL.IsEmpty() {
-			if err := groupAdmin.RemoveGroupAvatar(portal.GUID); err != nil {
+			if err := portal.bridge.IM.RemoveGroupAvatar(portal.GUID); err != nil {
 				portal.log.Warnfln("Failed to remove iMessage group avatar for %s: %v", portal.GUID, err)
 				portal.sendGroupAdminNotice(fmt.Sprintf("Failed to remove iMessage group avatar: %v", err))
 				return
@@ -3407,7 +3122,7 @@ func (portal *Portal) handleMatrixMetaEvent(evt *event.Event) {
 		if ext == "" {
 			ext = ".jpg"
 		}
-		if err := groupAdmin.SetGroupAvatar(portal.GUID, "avatar"+ext, data); err != nil {
+		if err := portal.bridge.IM.SetGroupAvatar(portal.GUID, "avatar"+ext, data); err != nil {
 			portal.log.Warnfln("Failed to set iMessage group avatar for %s: %v", portal.GUID, err)
 			portal.sendGroupAdminNotice(fmt.Sprintf("Failed to set iMessage group avatar: %v", err))
 			return
@@ -3423,15 +3138,14 @@ func (portal *Portal) HandleMatrixInvite(sender bridge.User, ghost bridge.Ghost)
 	if portal.IsPrivateChat() || sender.GetMXID() != portal.bridge.user.MXID {
 		return
 	}
-	groupAdmin, ok := portal.bridge.IM.(imessage.GroupAdminAPI)
-	if !ok || !portal.canManageGroup() {
+	if !portal.canManageGroup() {
 		return
 	}
 	puppet, ok := ghost.(*Puppet)
 	if !ok || puppet == nil {
 		return
 	}
-	if err := groupAdmin.AddGroupParticipant(portal.GUID, puppet.ID); err != nil {
+	if err := portal.bridge.IM.AddGroupParticipant(portal.GUID, puppet.ID); err != nil {
 		portal.log.Warnfln("Failed to add %s to iMessage group %s: %v", puppet.ID, portal.GUID, err)
 		portal.sendGroupAdminNotice(fmt.Sprintf("Failed to add %s to iMessage group: %v", puppet.ID, err))
 		_, _ = portal.MainIntent().KickUser(portal.MXID, &mautrix.ReqKickUser{
@@ -3450,15 +3164,14 @@ func (portal *Portal) HandleMatrixKick(sender bridge.User, ghost bridge.Ghost) {
 	if portal.IsPrivateChat() || sender.GetMXID() != portal.bridge.user.MXID {
 		return
 	}
-	groupAdmin, ok := portal.bridge.IM.(imessage.GroupAdminAPI)
-	if !ok || !portal.canManageGroup() {
+	if !portal.canManageGroup() {
 		return
 	}
 	puppet, ok := ghost.(*Puppet)
 	if !ok || puppet == nil {
 		return
 	}
-	if err := groupAdmin.RemoveGroupParticipant(portal.GUID, puppet.ID); err != nil {
+	if err := portal.bridge.IM.RemoveGroupParticipant(portal.GUID, puppet.ID); err != nil {
 		portal.log.Warnfln("Failed to remove %s from iMessage group %s: %v", puppet.ID, portal.GUID, err)
 		portal.sendGroupAdminNotice(fmt.Sprintf("Failed to remove %s from iMessage group: %v", puppet.ID, err))
 		if joinErr := puppet.Intent.EnsureJoined(portal.MXID); joinErr != nil {

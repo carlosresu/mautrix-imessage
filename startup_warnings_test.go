@@ -6,185 +6,74 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
 
 	"go.mau.fi/mautrix-imessage/config"
-	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 func TestLogStartupConfigWarnings(t *testing.T) {
-	baseCfg := func(software bridgeconfig.HomeserverSoftware) *config.Config {
-		return &config.Config{
-			BaseConfig: &bridgeconfig.BaseConfig{
-				Homeserver: bridgeconfig.HomeserverConfig{
-					Software: software,
-				},
-			},
-			IMessage: imessage.PlatformConfig{
-				Platform: "bluebubbles",
-			},
-			Bridge: config.BridgeConfig{
-				PrivateChatPortalMeta: config.PrivateChatPortalMetaNever,
-			},
+	const (
+		hungry   = bridgeconfig.SoftwareHungry
+		standard = bridgeconfig.SoftwareStandard
+		never    = config.PrivateChatPortalMetaNever
+		dflt     = config.PrivateChatPortalMetaDefault
+	)
+	for _, tc := range []struct {
+		software    bridgeconfig.HomeserverSoftware
+		meta        config.PrivateChatPortalMetaMode
+		customEmoji bool
+		directList  bool
+		want        []string
+	}{
+		{hungry, never, false, false, nil},
+		{standard, dflt, false, true, nil},
+		{standard, never, true, false, []string{"imessage.bluebubbles_custom_emoji_reactions"}},
+		{hungry, dflt, false, false, []string{"bridge.private_chat_portal_meta"}},
+		{hungry, "", false, false, []string{"bridge.private_chat_portal_meta"}},
+		{hungry, never, false, true, []string{"bridge.sync_direct_chat_list"}},
+		{hungry, dflt, true, true, []string{
+			"imessage.bluebubbles_custom_emoji_reactions",
+			"bridge.private_chat_portal_meta",
+			"bridge.sync_direct_chat_list",
+		}},
+	} {
+		cfg := &config.Config{BaseConfig: &bridgeconfig.BaseConfig{}}
+		cfg.Homeserver.Software = tc.software
+		cfg.Bridge.PrivateChatPortalMeta = tc.meta
+		cfg.Bridge.SyncDirectChatList = tc.directList
+		cfg.IMessage.BlueBubblesCustomEmojiReactions = tc.customEmoji
+
+		var buf bytes.Buffer
+		zlog := zerolog.New(&buf)
+		logStartupConfigWarnings(&zlog, cfg)
+		var got []string
+		for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			var entry struct{ Level, Option string }
+			if line != "" && json.Unmarshal([]byte(line), &entry) == nil && entry.Level == "warn" {
+				got = append(got, entry.Option)
+			}
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%+v: warned about %v, want %v", tc, got, tc.want)
 		}
 	}
+}
 
-	cases := []struct {
-		name           string
-		cfg            *config.Config
-		canConvertHEIF bool
-		wantOptions    []string
+func TestDaysToDurationKeepsFractions(t *testing.T) {
+	for _, tc := range []struct {
+		days float64
+		want time.Duration
 	}{
-		{
-			name:           "nil config emits nothing",
-			cfg:            nil,
-			canConvertHEIF: false,
-			wantOptions:    nil,
-		},
-		{
-			name:           "recommended hungryserv bluebubbles config emits no warnings",
-			cfg:            baseCfg(bridgeconfig.SoftwareHungry),
-			canConvertHEIF: false,
-			wantOptions:    nil,
-		},
-		{
-			name: "convert_heif enabled without libheif warns",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareStandard)
-				c.Bridge.ConvertHEIF = true
-				return c
-			}(),
-			canConvertHEIF: false,
-			wantOptions:    []string{"bridge.convert_heif"},
-		},
-		{
-			name: "convert_heif enabled with libheif does not warn",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareStandard)
-				c.Bridge.ConvertHEIF = true
-				return c
-			}(),
-			canConvertHEIF: true,
-			wantOptions:    nil,
-		},
-		{
-			name: "bluebubbles_custom_emoji_reactions enabled on bluebubbles warns",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareStandard)
-				c.IMessage.BlueBubblesCustomEmojiReactions = true
-				return c
-			}(),
-			canConvertHEIF: true,
-			wantOptions:    []string{"imessage.bluebubbles_custom_emoji_reactions"},
-		},
-		{
-			name: "bluebubbles_custom_emoji_reactions ignored on non-bluebubbles platform",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareStandard)
-				c.IMessage.Platform = "mac"
-				c.IMessage.BlueBubblesCustomEmojiReactions = true
-				return c
-			}(),
-			canConvertHEIF: true,
-			wantOptions:    nil,
-		},
-		{
-			name: "hungryserv warns on private_chat_portal_meta default",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareHungry)
-				c.Bridge.PrivateChatPortalMeta = config.PrivateChatPortalMetaDefault
-				return c
-			}(),
-			canConvertHEIF: true,
-			wantOptions:    []string{"bridge.private_chat_portal_meta"},
-		},
-		{
-			name: "hungryserv warns on private_chat_portal_meta always",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareHungry)
-				c.Bridge.PrivateChatPortalMeta = config.PrivateChatPortalMetaAlways
-				return c
-			}(),
-			canConvertHEIF: true,
-			wantOptions:    []string{"bridge.private_chat_portal_meta"},
-		},
-		{
-			name: "hungryserv warns on unset private_chat_portal_meta",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareHungry)
-				c.Bridge.PrivateChatPortalMeta = ""
-				return c
-			}(),
-			canConvertHEIF: true,
-			wantOptions:    []string{"bridge.private_chat_portal_meta"},
-		},
-		{
-			name: "hungryserv warns on sync_direct_chat_list true",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareHungry)
-				c.Bridge.SyncDirectChatList = true
-				return c
-			}(),
-			canConvertHEIF: true,
-			wantOptions:    []string{"bridge.sync_direct_chat_list"},
-		},
-		{
-			name: "standard homeserver does not warn on private_chat_portal_meta or sync_direct_chat_list",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareStandard)
-				c.Bridge.PrivateChatPortalMeta = config.PrivateChatPortalMetaDefault
-				c.Bridge.SyncDirectChatList = true
-				return c
-			}(),
-			canConvertHEIF: true,
-			wantOptions:    nil,
-		},
-		{
-			name: "all four misconfigurations emit four structured warnings",
-			cfg: func() *config.Config {
-				c := baseCfg(bridgeconfig.SoftwareHungry)
-				c.Bridge.ConvertHEIF = true
-				c.IMessage.BlueBubblesCustomEmojiReactions = true
-				c.Bridge.PrivateChatPortalMeta = config.PrivateChatPortalMetaDefault
-				c.Bridge.SyncDirectChatList = true
-				return c
-			}(),
-			canConvertHEIF: false,
-			wantOptions: []string{
-				"bridge.convert_heif",
-				"imessage.bluebubbles_custom_emoji_reactions",
-				"bridge.private_chat_portal_meta",
-				"bridge.sync_direct_chat_list",
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			zlog := zerolog.New(&buf)
-			logStartupConfigWarnings(&zlog, tc.cfg, tc.canConvertHEIF)
-
-			var gotOptions []string
-			for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
-				if line == "" {
-					continue
-				}
-				var entry map[string]any
-				if err := json.Unmarshal([]byte(line), &entry); err != nil {
-					t.Fatalf("failed to decode log line %q: %v", line, err)
-				}
-				if entry["level"] != "warn" {
-					t.Fatalf("expected warn level, got %v in %s", entry["level"], line)
-				}
-				opt, _ := entry["option"].(string)
-				gotOptions = append(gotOptions, opt)
-			}
-			if !reflect.DeepEqual(gotOptions, tc.wantOptions) {
-				t.Fatalf("warnings options = %v, want %v\nlogs:\n%s", gotOptions, tc.wantOptions, buf.String())
-			}
-		})
+		{0.02, 28*time.Minute + 48*time.Second},
+		{0.5, 12 * time.Hour},
+		{7, 7 * 24 * time.Hour},
+		{0, 0},
+	} {
+		if got := daysToDuration(tc.days); got != tc.want {
+			t.Errorf("daysToDuration(%v) = %v, want %v", tc.days, got, tc.want)
+		}
 	}
 }

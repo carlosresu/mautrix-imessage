@@ -106,28 +106,19 @@ func TestSendMessageDDScanAndCapabilities(t *testing.T) {
 	defer srv.Close()
 
 	bb, _ := newTestConnector(t, srv.URL)
-
-	// Capabilities().RichLinks must stay false regardless of Private API state.
-	bb.usingPrivateAPI.Store(false)
-	if bb.Capabilities().RichLinks {
-		t.Fatalf("expected Capabilities().RichLinks to be false when Private API is disabled")
-	}
 	bb.usingPrivateAPI.Store(true)
-	if bb.Capabilities().RichLinks {
-		t.Fatalf("expected Capabilities().RichLinks to be false when Private API is enabled")
-	}
 
 	// 1. Private API enabled + URL => ddScan: true
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0, nil, nil); err != nil {
+	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0, nil); err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 	// 2. Private API enabled + no URL => ddScan omitted
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Just a normal message", "", 0, nil, nil); err != nil {
+	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Just a normal message", "", 0, nil); err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 	// 3. Private API disabled + URL => ddScan omitted (apple-script method)
 	bb.usingPrivateAPI.Store(false)
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0, nil, nil); err != nil {
+	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0, nil); err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 

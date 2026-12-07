@@ -17,32 +17,22 @@
 package config
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
+	"text/template"
+
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
+	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/imessage"
 )
-
-type SegmentConfig struct {
-	Key    string `yaml:"key"`
-	UserID string `yaml:"user_id"`
-}
 
 type Config struct {
 	*bridgeconfig.BaseConfig `yaml:",inline"`
 
 	IMessage imessage.PlatformConfig `yaml:"imessage"`
-	Segment  SegmentConfig           `yaml:"segment"`
 	Bridge   BridgeConfig            `yaml:"bridge"`
-
-	HackyStartupTest struct {
-		Identifier      string `yaml:"identifier"`
-		Message         string `yaml:"message"`
-		ResponseMessage string `yaml:"response_message"`
-		Key             string `yaml:"key"`
-		EchoMode        bool   `yaml:"echo_mode"`
-		SendOnStartup   bool   `yaml:"send_on_startup"`
-		PeriodicResolve int    `yaml:"periodic_resolve"`
-	} `yaml:"hacky_startup_test"`
 }
 
 func (c *Config) Validate() error {
@@ -50,4 +40,110 @@ func (c *Config) Validate() error {
 		return err
 	}
 	return c.IMessage.Validate()
+}
+
+type PrivateChatPortalMetaMode string
+
+const (
+	PrivateChatPortalMetaDefault PrivateChatPortalMetaMode = "default"
+	PrivateChatPortalMetaAlways  PrivateChatPortalMetaMode = "always"
+	PrivateChatPortalMetaNever   PrivateChatPortalMetaMode = "never"
+)
+
+type BridgeConfig struct {
+	User id.UserID `yaml:"user"`
+
+	UsernameTemplate    string `yaml:"username_template"`
+	DisplaynameTemplate string `yaml:"displayname_template"`
+
+	PersonalFilteringSpaces bool `yaml:"personal_filtering_spaces"`
+
+	DeliveryReceipts    bool `yaml:"delivery_receipts"`
+	MessageStatusEvents bool `yaml:"message_status_events"`
+	SendErrorNotices    bool `yaml:"send_error_notices"`
+	MaxHandleSeconds    int  `yaml:"max_handle_seconds"`
+
+	SyncDirectChatList    bool   `yaml:"sync_direct_chat_list"`
+	LoginSharedSecret     string `yaml:"login_shared_secret"`
+	DoublePuppetServerURL string `yaml:"double_puppet_server_url"`
+	Backfill              struct {
+		Enable               bool    `yaml:"enable"`
+		InitialLimit         int     `yaml:"initial_limit"`
+		InitialSyncMaxAge    float64 `yaml:"initial_sync_max_age"`
+		UnreadHoursThreshold int     `yaml:"unread_hours_threshold"`
+	} `yaml:"backfill"`
+	PeriodicSync bool `yaml:"periodic_sync"`
+	MediaViewer  struct {
+		URL        string `yaml:"url"`
+		Homeserver string `yaml:"homeserver"`
+		SMSMinSize int    `yaml:"sms_min_size"`
+		IMMinSize  int    `yaml:"imessage_min_size"`
+		Template   string `yaml:"template"`
+	} `yaml:"media_viewer"`
+	ConvertTIFF           bool                      `yaml:"convert_tiff"`
+	CommandPrefix         string                    `yaml:"command_prefix"`
+	ForceUniformDMSenders bool                      `yaml:"force_uniform_dm_senders"`
+	DisableSMSPortals     bool                      `yaml:"disable_sms_portals"`
+	FederateRooms         bool                      `yaml:"federate_rooms"`
+	CaptionInMessage      bool                      `yaml:"caption_in_message"`
+	PrivateChatPortalMeta PrivateChatPortalMetaMode `yaml:"private_chat_portal_meta"`
+
+	Encryption bridgeconfig.EncryptionConfig `yaml:"encryption"`
+
+	usernameTemplate    *template.Template
+	displaynameTemplate *template.Template
+}
+
+var _ bridgeconfig.BridgeConfig = BridgeConfig{}
+
+func (bc BridgeConfig) Validate() error {
+	switch bc.PrivateChatPortalMeta {
+	case "", PrivateChatPortalMetaDefault, PrivateChatPortalMetaAlways, PrivateChatPortalMetaNever:
+		return nil
+	default:
+		return fmt.Errorf("invalid private_chat_portal_meta %q (must be default, always, or never)", bc.PrivateChatPortalMeta)
+	}
+}
+
+func (bc BridgeConfig) GetResendBridgeInfo() bool                          { return false }
+func (bc BridgeConfig) GetEncryptionConfig() bridgeconfig.EncryptionConfig { return bc.Encryption }
+func (bc BridgeConfig) EnableMessageStatusEvents() bool                    { return bc.MessageStatusEvents }
+func (bc BridgeConfig) EnableMessageErrorNotices() bool                    { return bc.SendErrorNotices }
+func (bc BridgeConfig) GetCommandPrefix() string                           { return bc.CommandPrefix }
+
+func (bc BridgeConfig) GetManagementRoomTexts() bridgeconfig.ManagementRoomTexts {
+	return bridgeconfig.ManagementRoomTexts{
+		Welcome:          "Hello, I'm an iMessage bridge bot.",
+		WelcomeConnected: "Use `help` for help.",
+	}
+}
+
+type umBridgeConfig BridgeConfig
+
+func (bc *BridgeConfig) UnmarshalYAML(unmarshal func(any) error) (err error) {
+	if err = unmarshal((*umBridgeConfig)(bc)); err != nil {
+		return err
+	}
+	if bc.usernameTemplate, err = template.New("username").Parse(bc.UsernameTemplate); err != nil {
+		return err
+	}
+	bc.displaynameTemplate, err = template.New("displayname").Parse(bc.DisplaynameTemplate)
+	return err
+}
+
+func (bc BridgeConfig) FormatDisplayname(name string) string {
+	var buf strings.Builder
+	_ = bc.displaynameTemplate.Execute(&buf, name)
+	return buf.String()
+}
+
+func (bc BridgeConfig) FormatUsername(username string) string {
+	if _, err := strconv.Atoi(strings.TrimPrefix(username, "+")); err == nil && strings.HasPrefix(username, "+") {
+		username = username[1:]
+	} else {
+		username = id.EncodeUserLocalpart(username)
+	}
+	var buf strings.Builder
+	_ = bc.usernameTemplate.Execute(&buf, username)
+	return buf.String()
 }
