@@ -118,8 +118,9 @@ func (bb *blueBubbles) CreateGroup(users []string, initialMessage string) (*imes
 		return nil, err
 	}
 	if res.Status != 200 || res.Data.GUID == "" {
-		bb.log.Error().Int64("statusCode", res.Status).Any("response", res).Msg("Failure when creating group chat in BlueBubbles")
-		return nil, statusError("create group chat", res.Status, res.Message)
+		err = bb.statusError("create group chat", res.Status, res.Message)
+		bb.log.Error().Err(err).Msg("Failure when creating group chat in BlueBubbles")
+		return nil, err
 	}
 	return &imessage.CreateGroupResponse{GUID: res.Data.GUID, ThreadID: res.Data.GroupID}, nil
 }
@@ -161,7 +162,7 @@ func (bb *blueBubbles) groupAdmin(action, chatID string, r apiRequest) error {
 		return err
 	}
 	if res.Status != 0 && res.Status != 200 {
-		return statusError(action, res.Status, res.Message)
+		return bb.statusError(action, res.Status, res.Message)
 	}
 	return nil
 }

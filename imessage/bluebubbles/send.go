@@ -58,8 +58,9 @@ func (bb *blueBubbles) postSend(action string, r apiRequest) (Message, error) {
 		return Message{}, err
 	}
 	if res.Status != 200 {
-		bb.log.Error().Int64("statusCode", res.Status).Any("response", res).Str("action", action).Msg("BlueBubbles rejected the request")
-		return Message{}, statusError(action, res.Status, res.Message)
+		err = bb.statusError(action, res.Status, res.Message)
+		bb.log.Error().Err(err).Str("action", action).Msg("BlueBubbles rejected the request")
+		return Message{}, err
 	}
 	return res.Data, nil
 }
@@ -254,7 +255,7 @@ func (bb *blueBubbles) SendTypingNotification(chatID string, typing bool) error 
 		return err
 	}
 	if res.Status != 200 {
-		return statusError("update typing status", res.Status, res.Message)
+		return bb.statusError("update typing status", res.Status, res.Message)
 	}
 	return nil
 }

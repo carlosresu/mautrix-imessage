@@ -73,7 +73,14 @@ type apiRequest struct {
 	ctx context.Context
 	// maxBody caps how much of a successful response is read (0: no cap).
 	maxBody int64
+	// allowEmpty accepts an empty 2xx body, leaving the target untouched.
+	// Every other endpoint must answer with a JSON envelope, so an empty body
+	// can't pass for an empty result (e.g. no Private API, no history).
+	allowEmpty bool
 }
+
+// errEmptyResponse reports a 2xx response with no body where one is required.
+var errEmptyResponse = errors.New("empty response body")
 
 // form is a multipart/form-data body with one file part.
 type form struct {
@@ -90,7 +97,7 @@ func call[T any](bb *blueBubbles, r apiRequest) (apiResponse[T], error) {
 	return res, err
 }
 
-// do sends r and decodes a non-empty response body into target (if non-nil).
+// do sends r and decodes the response body into target (if non-nil).
 func (bb *blueBubbles) do(r apiRequest, target any) error {
 	resp, err := bb.open(r)
 	if err != nil {
@@ -106,8 +113,14 @@ func (bb *blueBubbles) do(r apiRequest, target any) error {
 	if err != nil {
 		return bb.requestFailed(r, err)
 	}
-	if target == nil || len(bytes.TrimSpace(body)) == 0 {
+	if target == nil {
 		return nil
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		if r.allowEmpty {
+			return nil
+		}
+		return bb.requestFailed(r, errEmptyResponse)
 	}
 	if err := json.Unmarshal(body, target); err != nil {
 		return bb.requestFailed(r, fmt.Errorf("failed to decode response: %w", err))
@@ -287,9 +300,9 @@ func newHTTPStatusError(method, path string, status int, body []byte) *HTTPStatu
 }
 
 // statusError reports a response envelope whose status isn't 200 as a failure
-// to do action.
-func statusError(action string, status int64, message string) error {
-	return fmt.Errorf("could not %s (status %d: %s)", action, status, message)
+// to do action. The server's message is redacted like any other error.
+func (bb *blueBubbles) statusError(action string, status int64, message string) error {
+	return bb.sanitizeError(fmt.Errorf("could not %s (status %d: %s)", action, status, message))
 }
 
 type redactedError struct {

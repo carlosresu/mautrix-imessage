@@ -71,7 +71,7 @@ func (bb *blueBubbles) ResolveIdentifier(address string) (string, error) {
 	case err != nil:
 		return "", err
 	case res.Data.Service == "" || res.Data.Address == "":
-		bb.log.Warn().Any("response", res).Str("address", address).Msg("No results found for provided identifier. Assuming 'iMessage' service.")
+		bb.log.Warn().Int64("status", res.Status).Str("address", address).Msg("No results found for provided identifier. Assuming 'iMessage' service.")
 		return "iMessage;-;" + handle, nil
 	}
 
