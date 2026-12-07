@@ -4507,6 +4507,109 @@ func TestHandleMessageRevokeOwnMessageWithoutDoublePuppet(t *testing.T) {
 	}
 }
 
+// Some macOS versions unsend by editing to empty content (date_retracted stays 0).
+// When the bridge has no mapping for the message — a Matrix-initiated unsend
+// already deleted it, or it was never bridged — the empty edit must be
+// acknowledged as a completed unsend, not reported as a failed new message.
+func TestHandleiMessageEmptyEditWithoutMappingCompletesAsUnsend(t *testing.T) {
+	roomID := id.RoomID("!empty-edit-unknown:example.com")
+	br, im, rec, makeIntent := newRedirectTestBridge(t, "empty_edit_unknown_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100004")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100004")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	// An unsent placeholder part without a Matrix event is cleaned up too.
+	pending := br.DB.Message.New()
+	pending.PortalGUID = portal.GUID
+	pending.GUID = "msg-pending"
+	pending.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+	pending.Insert(nil)
+
+	for _, guid := range []string{"msg-unknown", "msg-pending"} {
+		portal.HandleiMessage(&imessage.Message{
+			GUID:     guid,
+			ChatGUID: portal.GUID,
+			IsFromMe: true,
+			IsEdited: true,
+			ItemType: imessage.ItemTypeMessage,
+			Time:     time.Now(),
+		})
+		select {
+		case success := <-im.results:
+			if !success {
+				t.Fatalf("%s: expected empty edit without mapping to be acknowledged as success", guid)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: expected bridge result", guid)
+		}
+	}
+
+	rec.mu.Lock()
+	msgs, redactions := len(rec.messages), len(rec.redactions)
+	rec.mu.Unlock()
+	if msgs != 0 || redactions != 0 {
+		t.Fatalf("expected nothing sent to Matrix, got %d messages and %d redactions", msgs, redactions)
+	}
+	if br.DB.Message.GetByGUID(portal.GUID, "msg-pending", 0) != nil {
+		t.Fatal("expected placeholder mapping without MXID to be deleted")
+	}
+}
+
+func TestHandleiMessageEmptyEditOfBridgedMessageRevokes(t *testing.T) {
+	roomID := id.RoomID("!empty-edit-known:example.com")
+	br, im, rec, makeIntent := newRedirectTestBridge(t, "empty_edit_known_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100005")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100005")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	sent := br.DB.Message.New()
+	sent.PortalGUID = portal.GUID
+	sent.GUID = "msg-bridged"
+	sent.MXID = "$bridged"
+	sent.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+	sent.Insert(nil)
+
+	portal.HandleiMessage(&imessage.Message{
+		GUID:     "msg-bridged",
+		ChatGUID: portal.GUID,
+		IsFromMe: true,
+		IsEdited: true,
+		ItemType: imessage.ItemTypeMessage,
+		Time:     time.Now(),
+	})
+	select {
+	case success := <-im.results:
+		if !success {
+			t.Fatal("expected successful revoke")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected bridge result")
+	}
+	rec.mu.Lock()
+	redactions := len(rec.redactions)
+	rec.mu.Unlock()
+	if redactions != 1 {
+		t.Fatalf("expected the bridged event to be redacted once, got %d", redactions)
+	}
+	if br.DB.Message.GetByGUID(portal.GUID, "msg-bridged", 0) != nil {
+		t.Fatal("expected revoked message mapping to be deleted")
+	}
+}
+
+func addTestPuppet(br *IMBridge, makeIntent func(id.UserID) *appservice.IntentAPI, handle string) {
+	mxid := id.UserID("@imessage_" + strings.TrimPrefix(handle, "+") + ":example.com")
+	br.puppets[handle] = &Puppet{
+		Puppet: &database.Puppet{ID: handle, Displayname: "Peer"},
+		bridge: br,
+		MXID:   mxid,
+		Intent: makeIntent(mxid),
+	}
+}
+
 // messagesOf returns a channel yielding the next *imessage.Message emitted by api.
 func messagesOf(api imessage.API) <-chan *imessage.Message {
 	ch := make(chan *imessage.Message, 1)

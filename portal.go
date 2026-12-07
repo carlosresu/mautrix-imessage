@@ -2716,12 +2716,26 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 		return ""
 	}
 
+	isEmpty := len(msg.Attachments) == 0 && len(msg.Text) == 0 && len(msg.Subject) == 0
+
+	// Some macOS versions unsend by editing the message to empty content instead
+	// of setting date_retracted. Without a bridged mapping (e.g. a Matrix-initiated
+	// unsend already deleted it, or the message was never bridged) there is nothing
+	// to post; complete it as a revoke so the edit is acknowledged and not replayed.
+	if msg.IsEdited && isEmpty && msg.ItemType == imessage.ItemTypeMessage && (dbMessage == nil || dbMessage.MXID == "") {
+		explicitResult = true
+		bridgeSuccess = portal.HandleMessageRevoke(*msg)
+		portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Bool("success", bridgeSuccess).
+			Msg("Treated empty edit of unbridged message as completed unsend")
+		return ""
+	}
+
 	// If the message exists in the database, handle edits or retractions
 	if dbMessage != nil && dbMessage.MXID != "" {
 		// DEVNOTE: It seems sometimes the message is just edited to remove data instead of actually retracting it
 		explicitResult = true
 
-		if len(msg.Attachments) == 0 && len(msg.Text) == 0 && len(msg.Subject) == 0 {
+		if isEmpty {
 
 			// Retract existing message
 			if portal.HandleMessageRevoke(*msg) {
