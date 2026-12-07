@@ -22,15 +22,17 @@ type fakeHS struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu          sync.Mutex
-	nextID      int
-	rooms       map[id.RoomID]*hsRoom
-	profiles    map[id.UserID]map[string]any
-	accountData map[id.UserID]map[string]json.RawMessage
-	media       map[string][]byte
-	tokens      map[string]id.UserID // valid user access tokens
-	requests    []hsRequest
-	rules       []*hsRule
+	mu       sync.Mutex
+	nextID   int
+	rooms    map[id.RoomID]*hsRoom
+	profiles map[id.UserID]map[string]any
+	media    map[string][]byte
+	tokens   map[string]id.UserID // valid user access tokens
+	requests []hsRequest
+	rules    []*hsRule
+	// shortBatches is how many upcoming batch sends drop their last event ID
+	// from the response, as a misbehaving homeserver might.
+	shortBatches int
 }
 
 const (
@@ -103,40 +105,38 @@ func on(route string, typ ...string) func(hsRequest) bool {
 
 func newFakeHS(t *testing.T) *fakeHS {
 	hs := &fakeHS{
-		t:           t,
-		rooms:       make(map[id.RoomID]*hsRoom),
-		profiles:    make(map[id.UserID]map[string]any),
-		accountData: make(map[id.UserID]map[string]json.RawMessage),
-		media:       make(map[string][]byte),
-		tokens:      make(map[string]id.UserID),
+		t:        t,
+		rooms:    make(map[id.RoomID]*hsRoom),
+		profiles: make(map[id.UserID]map[string]any),
+		media:    make(map[string][]byte),
+		tokens:   make(map[string]id.UserID),
 	}
 	mux := http.NewServeMux()
 	const c, rooms = "/_matrix/client/v3/", "/_matrix/client/v3/rooms/{room}/"
 	for pattern, route := range map[string]string{
-		"POST " + c + "login":                                                       "login",
-		"GET " + c + "account/whoami":                                               "whoami",
-		"POST " + c + "register":                                                    "register",
-		"GET /_matrix/client/versions":                                              "versions",
-		"POST " + c + "createRoom":                                                  "createRoom",
-		"POST " + c + "join/{room}":                                                 "join",
-		"POST " + rooms + "join":                                                    "join",
-		"POST " + rooms + "invite":                                                  "invite",
-		"POST " + rooms + "kick":                                                    "kick",
-		"POST " + rooms + "leave":                                                   "leave",
-		"GET " + rooms + "joined_members":                                           "joined_members",
-		"GET " + rooms + "state/{type}/{key...}":                                    "state",
-		"PUT " + rooms + "state/{type}/{key...}":                                    "state",
-		"PUT " + rooms + "send/{type}/{txn}":                                        "send",
-		"PUT " + rooms + "redact/{key}/{txn}":                                       "redact",
-		"GET " + rooms + "event/{key}":                                              "event",
-		"PUT " + rooms + "typing/{key}":                                             "typing",
-		"POST " + rooms + "receipt/{type}/{key}":                                    "receipt",
-		"POST " + rooms + "read_markers":                                            "read_markers",
-		"GET " + c + "user/{user}/account_data/{type}":                              "account_data",
-		"PUT " + c + "user/{user}/account_data/{type}":                              "account_data",
-		"GET " + c + "profile/{user}":                                               "profile",
-		"GET " + c + "profile/{user}/{type}":                                        "profile",
-		"PUT " + c + "profile/{user}/{type}":                                        "profile",
+		"POST " + c + "login":                    "login",
+		"GET " + c + "account/whoami":            "whoami",
+		"POST " + c + "register":                 "register",
+		"GET /_matrix/client/versions":           "versions",
+		"POST " + c + "createRoom":               "createRoom",
+		"POST " + c + "join/{room}":              "join",
+		"POST " + rooms + "join":                 "join",
+		"POST " + rooms + "invite":               "invite",
+		"POST " + rooms + "kick":                 "kick",
+		"POST " + rooms + "leave":                "leave",
+		"GET " + rooms + "joined_members":        "joined_members",
+		"GET " + rooms + "state/{type}/{key...}": "state",
+		"PUT " + rooms + "state/{type}/{key...}": "state",
+		"PUT " + rooms + "send/{type}/{txn}":     "send",
+		"PUT " + rooms + "redact/{key}/{txn}":    "redact",
+		"GET " + rooms + "event/{key}":           "event",
+		"PUT " + rooms + "typing/{key}":          "typing",
+		"POST " + rooms + "receipt/{type}/{key}": "receipt",
+		"POST " + rooms + "read_markers":         "read_markers",
+		"GET " + c + "profile/{user}":            "profile",
+		"PATCH " + c + "profile/{user}":          "profile",
+		"GET " + c + "profile/{user}/{type}":     "profile",
+		"PUT " + c + "profile/{user}/{type}":     "profile",
 		"POST /_matrix/client/unstable/com.beeper.backfill/rooms/{room}/batch_send": "batch_send",
 		"POST /_matrix/client/unstable/com.beeper.yeet/rooms/{room}/delete":         "delete_room",
 		"POST /_matrix/media/v1/create":                                             "create_mxc",
@@ -395,25 +395,6 @@ func (hs *fakeHS) putMedia(data []byte) id.ContentURI {
 	return uri
 }
 
-func (hs *fakeHS) accountDataOf(user id.UserID, typ string) json.RawMessage {
-	hs.mu.Lock()
-	defer hs.mu.Unlock()
-	return hs.accountData[user][typ]
-}
-
-func (hs *fakeHS) setAccountData(user id.UserID, typ string, content any) {
-	raw, err := json.Marshal(content)
-	if err != nil {
-		hs.t.Fatal(err)
-	}
-	hs.mu.Lock()
-	defer hs.mu.Unlock()
-	if hs.accountData[user] == nil {
-		hs.accountData[user] = make(map[string]json.RawMessage)
-	}
-	hs.accountData[user][typ] = raw
-}
-
 // The methods below are called with hs.mu held.
 
 func (hs *fakeHS) newID(prefix string) string {
@@ -430,8 +411,19 @@ func (hs *fakeHS) room(roomID id.RoomID) *hsRoom {
 	return room
 }
 
+// shortBatchOnce makes the next batch send store every event but leave the
+// last one's ID out of the response.
+func (hs *fakeHS) shortBatchOnce() {
+	hs.mu.Lock()
+	hs.shortBatches++
+	hs.mu.Unlock()
+}
+
+// store stores evt, assigning it an ID unless the sender chose one.
 func (hs *fakeHS) store(evt *hsEvent) *hsEvent {
-	evt.ID = id.EventID("$" + hs.newID("ev"))
+	if evt.ID == "" {
+		evt.ID = id.EventID("$" + hs.newID("ev"))
+	}
 	room := hs.room(evt.Room)
 	room.events = append(room.events, evt)
 	if evt.StateKey != nil {
@@ -558,20 +550,6 @@ func (hs *fakeHS) handle(req *hsRequest, r *http.Request) (int, any) {
 		return ok(eventJSON(evt))
 	case "typing", "receipt", "read_markers", "delete_room":
 		return ok(map[string]any{})
-	case "account_data":
-		user := id.UserID(r.PathValue("user"))
-		if r.Method == http.MethodGet {
-			raw, found := hs.accountData[user][req.Type]
-			if !found {
-				return http.StatusNotFound, hsErr("M_NOT_FOUND", "account data not found")
-			}
-			return http.StatusOK, []byte(raw)
-		}
-		if hs.accountData[user] == nil {
-			hs.accountData[user] = make(map[string]json.RawMessage)
-		}
-		hs.accountData[user][req.Type] = req.Body
-		return ok(map[string]any{})
 	case "profile":
 		user := id.UserID(r.PathValue("user"))
 		if r.Method == http.MethodGet && req.Type == "" {
@@ -586,7 +564,14 @@ func (hs *fakeHS) handle(req *hsRequest, r *http.Request) (int, any) {
 		if hs.profiles[user] == nil {
 			hs.profiles[user] = make(map[string]any)
 		}
-		hs.profiles[user][req.Type] = req.JSON()[req.Type]
+		if req.Type == "" {
+			// PATCH merges the given fields (Beeper's arbitrary profile meta).
+			for k, v := range req.JSON() {
+				hs.profiles[user][k] = v
+			}
+		} else {
+			hs.profiles[user][req.Type] = req.JSON()[req.Type]
+		}
 		return ok(map[string]any{})
 	case "batch_send":
 		return ok(hs.batchSend(req))
@@ -653,6 +638,7 @@ func (hs *fakeHS) createRoom(req *hsRequest) map[string]any {
 func (hs *fakeHS) batchSend(req *hsRequest) map[string]any {
 	var batch struct {
 		Events []struct {
+			ID      id.EventID      `json:"event_id"`
 			Type    string          `json:"type"`
 			Sender  id.UserID       `json:"sender"`
 			Content json.RawMessage `json:"content"`
@@ -661,7 +647,11 @@ func (hs *fakeHS) batchSend(req *hsRequest) map[string]any {
 	hs.unmarshal(req.Body, &batch)
 	ids := make([]id.EventID, len(batch.Events))
 	for i, evt := range batch.Events {
-		ids[i] = hs.store(&hsEvent{Room: req.Room, Type: evt.Type, Sender: evt.Sender, Content: evt.Content}).ID
+		ids[i] = hs.store(&hsEvent{ID: evt.ID, Room: req.Room, Type: evt.Type, Sender: evt.Sender, Content: evt.Content}).ID
+	}
+	if hs.shortBatches > 0 && len(ids) > 0 {
+		hs.shortBatches--
+		ids = ids[:len(ids)-1]
 	}
 	return map[string]any{"event_ids": ids}
 }

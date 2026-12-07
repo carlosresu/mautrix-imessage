@@ -76,7 +76,7 @@ func (imh *iMessageHandler) updateChatGUIDByThreadID(portal *Portal, threadID st
 		// no need to log, this is just an ordinary new group
 	} else if existingByThreadID[0].MXID != "" {
 		imh.log.Infofln("Found existing portal %s for thread ID %s, merging %s into it", existingByThreadID[0].GUID, threadID, portal.GUID)
-		existingByThreadID[0].reIDInto(portal.GUID, portal, true, false)
+		existingByThreadID[0].reID(portal.GUID)
 		return existingByThreadID[0]
 	} else {
 		imh.log.Infofln("Found existing portal %s for thread ID %s, but it doesn't have a room", existingByThreadID[0].GUID, threadID, portal.GUID)
@@ -182,11 +182,12 @@ func (imh *iMessageHandler) dropMessage(msg imessage.Message) {
 }
 
 // routeToPortal queues a receipt or status for an existing portal room,
-// following merge redirects if the portal stopped.
+// following merge redirects if the portal stopped. It never creates a portal:
+// an unknown chat has no room for the event to land in.
 func (imh *iMessageHandler) routeToPortal(chatGUID string, evt imessage.Event) {
 	for attempt := 0; attempt < 2; attempt++ {
-		portal := imh.bridge.GetPortalByGUID(chatGUID)
-		if portal.MXID == "" {
+		portal := imh.bridge.GetPortalByGUIDIfExists(chatGUID)
+		if portal == nil || portal.MXID == "" {
 			return
 		}
 		ok, stopped := portal.enqueue(evt, PortalBufferTimeout)
@@ -204,8 +205,8 @@ func (imh *iMessageHandler) routeToPortal(chatGUID string, evt imessage.Event) {
 }
 
 func (imh *iMessageHandler) HandleTypingNotification(notif *imessage.TypingNotification) {
-	portal := imh.bridge.GetPortalByGUID(notif.ChatGUID)
-	if len(portal.MXID) == 0 {
+	portal := imh.bridge.GetPortalByGUIDIfExists(notif.ChatGUID)
+	if portal == nil || len(portal.MXID) == 0 {
 		return
 	}
 	_, err := portal.MainIntent().UserTyping(portal.MXID, notif.Typing, 60*time.Second)

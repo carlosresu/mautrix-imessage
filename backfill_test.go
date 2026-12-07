@@ -7,8 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridge/bridgeconfig"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/database"
 	"go.mau.fi/mautrix-imessage/imessage"
 )
@@ -26,8 +29,8 @@ type tapbackRoom struct {
 	start  time.Time
 }
 
-func newTapbackRoom(t *testing.T) *tapbackRoom {
-	br, im, hs := newTestBridge(t)
+func newTapbackRoom(t *testing.T, opts ...func(*config.Config)) *tapbackRoom {
+	br, im, hs := newTestBridge(t, opts...)
 	r := &tapbackRoom{br: br, im: im, hs: hs, start: time.Now().Add(-5 * time.Minute)}
 	r.portal = seedPortal(t, br, "iMessage;-;"+friend, room)
 	r.target("target-1")
@@ -326,22 +329,43 @@ func TestConvertBackfillIndexesAndPendingReplies(t *testing.T) {
 	}
 }
 
-// A batch send that returns fewer event IDs than messages saves nothing and
-// leaves no transaction open (stage 1 review).
-func TestShortBatchResponseSavesNothing(t *testing.T) {
+// On hungryserv, backfill goes through batch_send with deterministic event
+// IDs. A response with too few event IDs saves nothing and redacts nothing,
+// so replaying the batch bridges it cleanly. Before stage 6 a short response
+// to a replacement reaction redacted the old reaction and then dropped the new
+// one.
+func TestBatchSendBackfill(t *testing.T) {
 	t.Parallel()
-	br, _, _ := newTestBridge(t)
-	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
-	br.DB.RawDB.SetMaxOpenConns(1)
-	metas := []messageWithIndex{
-		{MessageHeader: &imessage.MessageHeader{GUID: "short-1", ChatGUID: portal.GUID, Time: time.Now()}},
-		{MessageHeader: &imessage.MessageHeader{GUID: "short-2", ChatGUID: portal.GUID, Time: time.Now()}},
+	r := newTapbackRoom(t, func(cfg *config.Config) { cfg.Homeserver.Software = bridgeconfig.SoftwareHungry })
+	r.br.SpecVersions = mautrix.RespVersions{UnstableFeatures: map[string]bool{mautrix.BeeperFeatureBatchSending.UnstableFlag: true}}
+
+	text := &imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "text-1", ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second)},
+		MessageContent: imessage.MessageContent{Body: "hello"},
 	}
-	portal.addBackfillToDB(metas, []id.EventID{"$only-one"})
-	// A leaked transaction would hold the only connection and block here.
-	for _, guid := range []string{"short-1", "short-2"} {
-		if row := br.DB.Message.GetByGUID(portal.GUID, guid, 0); row != nil {
-			t.Fatalf("expected %s not saved, got %+v", guid, row)
-		}
+	r.hs.shortBatchOnce()
+	r.backfill(text)
+	if row := r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0); row != nil {
+		t.Fatalf("expected nothing saved from a short batch, got %+v", row)
+	}
+	r.backfill(text)
+	if row := r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0); row == nil || row.MXID != r.portal.deterministicEventID("text-1", 0) {
+		t.Fatalf("expected the replay saved under its deterministic ID, got %+v", row)
+	}
+
+	r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+	loveID := r.stored("target-1").MXID
+	likeBatch := r.tapback("like-1", "target-1", 20*time.Second, imessage.TapbackLike, false)
+	r.hs.shortBatchOnce()
+	r.backfill(likeBatch)
+	if tb := r.stored("target-1"); len(r.redactions()) != 0 || tb.GUID != "love-1" {
+		t.Fatalf("expected a short batch to keep the old reaction, got redactions %v and %+v", r.redactions(), tb)
+	}
+	r.backfill(likeBatch)
+	if tb := r.stored("target-1"); !slices.Equal(r.redactions(), []string{string(loveID)}) || tb.GUID != "like-1" || tb.MXID != r.portal.deterministicEventID("like-1", 0) {
+		t.Fatalf("expected the replay to replace the reaction, got redactions %v and %+v", r.redactions(), tb)
+	}
+	if n := r.hs.count(on("batch_send"), succeeded); n != 5 {
+		t.Fatalf("expected every backfill batch sent, got %d", n)
 	}
 }

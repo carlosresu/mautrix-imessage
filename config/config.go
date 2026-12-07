@@ -65,7 +65,6 @@ type BridgeConfig struct {
 	SendErrorNotices    bool `yaml:"send_error_notices"`
 	MaxHandleSeconds    int  `yaml:"max_handle_seconds"`
 
-	SyncDirectChatList    bool   `yaml:"sync_direct_chat_list"`
 	LoginSharedSecret     string `yaml:"login_shared_secret"`
 	DoublePuppetServerURL string `yaml:"double_puppet_server_url"`
 	Backfill              struct {
@@ -85,7 +84,6 @@ type BridgeConfig struct {
 	ConvertTIFF           bool                      `yaml:"convert_tiff"`
 	CommandPrefix         string                    `yaml:"command_prefix"`
 	ForceUniformDMSenders bool                      `yaml:"force_uniform_dm_senders"`
-	DisableSMSPortals     bool                      `yaml:"disable_sms_portals"`
 	FederateRooms         bool                      `yaml:"federate_rooms"`
 	CaptionInMessage      bool                      `yaml:"caption_in_message"`
 	PrivateChatPortalMeta PrivateChatPortalMetaMode `yaml:"private_chat_portal_meta"`

@@ -1,13 +1,10 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +19,6 @@ import (
 
 func withSharedSecret(cfg *config.Config) {
 	cfg.Bridge.LoginSharedSecret = "shared-secret"
-	cfg.Bridge.SyncDirectChatList = true
 }
 
 // setDoublePuppetToken gives the user a double puppet token without checking
@@ -357,205 +353,6 @@ func TestDoublePuppetRequestsRetryAfterRelogin(t *testing.T) {
 			return hs.count(on("upload"), succeeded, func(r hsRequest) bool { return r.Key == mxc.FileID && strings.HasPrefix(r.Token, "login-token-") }) == 1
 		}, "the background upload into the allocated MXC with the new token")
 	})
-}
-
-// dmap is an m.direct map keyed by handle, or by MXID for non-ghost users.
-type dmap map[string][]id.RoomID
-
-func (d dmap) resolve(br *IMBridge) map[id.UserID][]id.RoomID {
-	if d == nil {
-		return nil
-	}
-	out := make(map[id.UserID][]id.RoomID, len(d))
-	for key, rooms := range d {
-		if strings.HasPrefix(key, "@") {
-			out[id.UserID(key)] = rooms
-		} else {
-			out[br.FormatPuppetMXID(key)] = rooms
-		}
-	}
-	return out
-}
-
-func TestUpdateDirectChats(t *testing.T) {
-	t.Parallel()
-	isGet := func(r hsRequest) bool { return r.Method == http.MethodGet }
-	isPut := func(r hsRequest) bool { return r.Method == http.MethodPut }
-	cases := []struct {
-		name     string
-		token    string // "good-token" is valid; others are expired
-		portals  map[string]id.RoomID
-		existing dmap // nil means no m.direct yet
-		setup    func(hs *fakeHS)
-		updates  []dmap // nil entries are full resyncs from the portal table
-		want     dmap   // nil means unchanged
-		puts     int
-		logins   int
-	}{{
-		name:  "full sync repairs the list from contact ghosts",
-		token: "good-token",
-		portals: map[string]id.RoomID{
-			"iMessage;-;+15550001": "!imsg:example.com", "SMS;-;+15550001": "!sms:example.com",
-			"iMessage;-;bob@example.com": "!bob:example.com", "iMessage;-;+15550002": "",
-			"iMessage;+;chat123": "!group:example.com",
-		},
-		existing: dmap{"@friend:example.com": {"!human:example.com"}, "+15550001": {"!imsg:example.com"}, "+15559999": {"!old:example.com"}},
-		updates:  []dmap{nil, nil},
-		want: dmap{"@friend:example.com": {"!human:example.com"}, "+15550001": {"!imsg:example.com", "!sms:example.com"},
-			"bob@example.com": {"!bob:example.com"}},
-		puts: 1,
-	}, {
-		name:     "full sync with no portals writes nothing",
-		token:    "good-token",
-		existing: dmap{"+15550001": {"!dm1:example.com"}},
-		updates:  []dmap{nil},
-	}, {
-		name:    "missing account data is created",
-		token:   "good-token",
-		updates: []dmap{{"+15550001": {"!dm1:example.com"}}},
-		want:    dmap{"+15550001": {"!dm1:example.com"}},
-		puts:    1,
-	}, {
-		name:     "an expired token is replaced and the update retried",
-		token:    "dead-token",
-		existing: dmap{},
-		updates:  []dmap{{"+15550001": {"!dm1:example.com"}}},
-		want:     dmap{"+15550001": {"!dm1:example.com"}},
-		puts:     1,
-		logins:   1,
-	}, {
-		name:     "hungryserv rejecting the PUT doesn't cause a relogin",
-		token:    "good-token",
-		existing: dmap{},
-		setup: func(hs *fakeHS) {
-			hs.fail(func(r hsRequest) bool { return on("account_data")(r) && isPut(r) }, http.StatusUnauthorized, "M_UNKNOWN_TOKEN")
-		},
-		updates: []dmap{{"+15550001": {"!dm1:example.com"}}},
-	}, {
-		name:     "a token that expires between GET and PUT is replaced",
-		token:    "good-token",
-		existing: dmap{},
-		setup: func(hs *fakeHS) {
-			hs.afterOnce(func(r hsRequest) bool { return on("account_data")(r) && isGet(r) }, func(r hsRequest) { hs.revokeToken(r.Token) })
-		},
-		updates: []dmap{{"+15550001": {"!dm1:example.com"}}},
-		want:    dmap{"+15550001": {"!dm1:example.com"}},
-		puts:    1,
-		logins:  1,
-	}, {
-		name:    "incremental updates keep listed rooms",
-		token:   "good-token",
-		portals: map[string]id.RoomID{"iMessage;-;+15550001": "!imsg:example.com", "SMS;-;+15550001": "!sms:example.com"},
-		updates: []dmap{nil, {"+15550001": {"!sms:example.com"}}, {"+15550001": {"!new:example.com"}}},
-		want:    dmap{"+15550001": {"!imsg:example.com", "!sms:example.com", "!new:example.com"}},
-		puts:    2,
-	}}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			br, _, hs := newTestBridge(t, withSharedSecret)
-			hs.addToken("good-token", testUser)
-			user := setDoublePuppetToken(t, br, tc.token)
-			for guid, room := range tc.portals {
-				row := br.DB.Portal.New()
-				row.GUID, row.MXID = guid, room
-				row.Insert(nil)
-			}
-			if tc.existing != nil {
-				hs.setAccountData(testUser, "m.direct", tc.existing.resolve(br))
-			}
-			if tc.setup != nil {
-				tc.setup(hs)
-			}
-			for _, update := range tc.updates {
-				user.UpdateDirectChats(update.resolve(br))
-			}
-
-			if n := hs.count(on("account_data"), isPut, succeeded); n != tc.puts {
-				t.Fatalf("expected %d m.direct writes, got %d", tc.puts, n)
-			}
-			if n := loginsOf(hs); n != tc.logins {
-				t.Fatalf("expected %d logins, got %d", tc.logins, n)
-			}
-			if tc.want != nil {
-				var got map[id.UserID][]id.RoomID
-				if err := json.Unmarshal(hs.accountDataOf(testUser, "m.direct"), &got); err != nil {
-					t.Fatal(err)
-				}
-				if !directChatsEqual(got, tc.want.resolve(br)) {
-					t.Fatalf("m.direct = %v, want %v", got, tc.want.resolve(br))
-				}
-			}
-			if tc.logins > 0 {
-				token := user.CustomIntent().AccessToken
-				if !strings.HasPrefix(token, "login-token-") || br.DB.User.GetByMXID(testUser).AccessToken != token {
-					t.Fatalf("expected the new token to be used and stored, got %q", token)
-				}
-			}
-		})
-	}
-	t.Run("the rejected PUT is rechecked once", func(t *testing.T) {
-		br, _, hs := newTestBridge(t, withSharedSecret)
-		hs.addToken("good-token", testUser)
-		user := setDoublePuppetToken(t, br, "good-token")
-		hs.setAccountData(testUser, "m.direct", map[string]any{})
-		hs.fail(func(r hsRequest) bool { return on("account_data")(r) && isPut(r) }, http.StatusUnauthorized, "M_UNKNOWN_TOKEN")
-		user.UpdateDirectChats(dmap{"+15550001": {"!dm1:example.com"}}.resolve(br))
-		if gets := hs.count(on("account_data"), isGet); gets != 2 || user.CustomIntent().AccessToken != "good-token" {
-			t.Fatalf("expected one recheck GET and the token kept, got %d GETs", gets)
-		}
-	})
-}
-
-// logout-matrix waits for an in-progress m.direct update, so no write uses
-// the old token after logout returns.
-func TestUpdateDirectChatsFinishesBeforeLogout(t *testing.T) {
-	t.Parallel()
-	br, _, hs := newTestBridge(t, withSharedSecret)
-	user := loginDoublePuppet(t, br, hs, "good-token")
-	hs.setAccountData(testUser, "m.direct", map[string][]id.RoomID{"@other:example.com": {"!other:example.com"}})
-	entered, release := hs.gate(func(r hsRequest) bool { return on("account_data")(r) && r.Method == http.MethodGet })
-
-	updated := make(chan struct{})
-	go func() {
-		defer close(updated)
-		user.UpdateDirectChats(map[id.UserID][]id.RoomID{"@imessage_1:example.com": {"!dm1:example.com"}})
-	}()
-	<-entered
-	var wrote atomic.Bool
-	hs.afterOnce(func(r hsRequest) bool { return on("account_data")(r) && r.Method == http.MethodPut }, func(hsRequest) { wrote.Store(true) })
-	type result struct {
-		err         error
-		wroteBefore bool
-	}
-	loggedOut := make(chan result, 1)
-	go func() {
-		err := user.SwitchCustomMXID("", "")
-		loggedOut <- result{err, wrote.Load()}
-	}()
-	// Release the update only once logout is parked on its lock. Nothing else
-	// holds that lock, so without the update's read lock logout returns first.
-	var res result
-	for !waitingForLock("(*User).SwitchCustomMXID") {
-		select {
-		case res = <-loggedOut:
-			t.Fatalf("logout returned while the m.direct update was in progress: %+v", res)
-		default:
-			runtime.Gosched()
-		}
-	}
-	release()
-	waitClosed(t, updated, "the m.direct update")
-	if res = <-loggedOut; res.err != nil || !res.wroteBefore {
-		t.Fatalf("expected logout after the update's write, got %+v", res)
-	}
-	if n := hs.count(on("account_data"), func(r hsRequest) bool { return r.Method == http.MethodPut }); n != 1 {
-		t.Fatalf("expected the in-progress update to finish its write, got %d writes", n)
-	}
-	before := len(hs.log())
-	user.UpdateDirectChats(map[id.UserID][]id.RoomID{"@imessage_2:example.com": {"!dm2:example.com"}})
-	if after := len(hs.log()); after != before {
-		t.Fatalf("expected no requests after logout, got %d", after-before)
-	}
 }
 
 func TestParseCreateGroupArgs(t *testing.T) {

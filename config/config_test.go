@@ -71,7 +71,7 @@ func TestExampleConfig(t *testing.T) {
 		if err = cfg.Validate(); err != nil {
 			t.Errorf("%s config invalid: %v", name, err)
 		}
-		if cfg.Bridge.SyncDirectChatList || cfg.IMessage.BlueBubblesCustomEmojiReactions {
+		if cfg.IMessage.BlueBubblesCustomEmojiReactions {
 			t.Errorf("%s config enables an option that should default to off", name)
 		}
 	}

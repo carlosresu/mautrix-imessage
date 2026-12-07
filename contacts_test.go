@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"maunium.net/go/mautrix/bridge/commands"
 	"maunium.net/go/mautrix/id"
@@ -438,4 +439,35 @@ func TestStopCancelsAvatarDownload(t *testing.T) {
 	go func() { defer close(stopped); br.Stop() }()
 	waitClosed(t, cancelled, "Stop to cancel the avatar request")
 	waitClosed(t, stopped, "Stop to return")
+}
+
+// A member removed from a group who messages again must be re-joined to send
+// it. Before stage 6 the membership cache was written as "join" whatever was
+// sent, so the bridge thought the removed ghost was still in the room and
+// skipped the join.
+func TestRemovedMemberRejoinsToSend(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t)
+	portal := seedPortal(t, br, "iMessage;+;grp", room)
+	const member = "+15553330000"
+	puppet := seedPuppet(br, member, "Member", id.ContentURI{})
+	setJoined(hs, room, puppet.MXID, map[string]any{"membership": "join", "displayname": "Member"})
+	br.AS.StateStore.SetMembership(room, puppet.MXID, "join")
+
+	portal.HandleiMessage(&imessage.MemberChange{
+		MessageHeader: imessage.MessageHeader{GUID: "remove-1", ChatGUID: portal.GUID, Sender: friendID, Service: "iMessage", Time: time.Now()},
+		Member:        imessage.Identifier{LocalID: member, Service: "iMessage"},
+		Action:        imessage.MemberRemoved,
+	})
+	if got := hs.state(room, "m.room.member", string(puppet.MXID)); got["membership"] != "leave" {
+		t.Fatalf("expected the member to leave, got %v", got)
+	}
+	msg := incomingText(portal.GUID, "back-1", member, "I'm back")
+	portal.HandleiMessage(msg)
+	if got := hs.state(room, "m.room.member", string(puppet.MXID)); got["membership"] != "join" {
+		t.Fatalf("expected the member re-joined before sending, got %v", got)
+	}
+	if evts := hs.events(room, "m.room.message"); len(evts) != 1 || evts[0].Sender != puppet.MXID {
+		t.Fatalf("expected the message from the member, got %d events", len(evts))
+	}
 }
