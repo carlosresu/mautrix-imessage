@@ -46,13 +46,22 @@ func command(name, args, description string, inPortal bool, fn func(*WrappedComm
 		RequiresPortal: inPortal,
 		Func: func(ce *commands.Event) {
 			portal, _ := ce.Portal.(*Portal)
-			fn(&WrappedCommandEvent{ce, ce.Bridge.Child.(*IMBridge), portal})
+			br, ok := ce.Bridge.Child.(*IMBridge)
+			if !ok {
+				ce.Reply("Internal error: unexpected bridge type %T", ce.Bridge.Child)
+				return
+			}
+			fn(&WrappedCommandEvent{ce, br, portal})
 		},
 	}
 }
 
 func (br *IMBridge) RegisterCommands() {
-	br.CommandProcessor.(*commands.Processor).AddHandlers(bridgeCommands()...)
+	proc, ok := br.CommandProcessor.(*commands.Processor)
+	if !ok {
+		br.ZLog.Fatal().Type("processor", br.CommandProcessor).Msg("Unexpected command processor type")
+	}
+	proc.AddHandlers(bridgeCommands()...)
 }
 
 func bridgeCommands() []commands.Handler {

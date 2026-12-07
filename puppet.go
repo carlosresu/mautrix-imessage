@@ -17,6 +17,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -51,13 +52,13 @@ func (br *IMBridge) ParsePuppetMXID(mxid id.UserID) (string, bool) {
 	localID := match[1]
 	if number, err := strconv.Atoi(localID); err == nil {
 		return fmt.Sprintf("+%d", number), true
-	} else if localpart, err := id.DecodeUserLocalpart(localID); err == nil {
-		return localpart, true
-	} else {
+	}
+	localpart, err := id.DecodeUserLocalpart(localID)
+	if err != nil {
 		br.Log.Debugfln("Failed to decode user localpart '%s': %v", localID, err)
 		return "", false
 	}
-
+	return localpart, true
 }
 
 func (br *IMBridge) GetPuppetByMXID(mxid id.UserID) *Puppet {
@@ -155,7 +156,7 @@ func (puppet *Puppet) CustomIntent() *appservice.IntentAPI {
 	return nil
 }
 
-func (puppet *Puppet) SwitchCustomMXID(accessToken string, userID id.UserID) error {
+func (puppet *Puppet) SwitchCustomMXID(_ string, _ id.UserID) error {
 	panic("Puppet.SwitchCustomMXID is not implemented")
 }
 
@@ -186,13 +187,13 @@ func (puppet *Puppet) UpdateNameDirect(name string) bool {
 	newName := puppet.bridge.Config.Bridge.FormatDisplayname(name)
 	if puppet.Displayname != newName {
 		err := puppet.Intent.SetDisplayName(newName)
-		if err == nil {
-			puppet.Displayname = newName
-			go puppet.updatePortalNameValue(newName)
-			return true
-		} else {
+		if err != nil {
 			puppet.log.Warnln("Failed to set display name:", err)
+			return false
 		}
+		puppet.Displayname = newName
+		go puppet.updatePortalNameValue(newName)
+		return true
 	}
 	return false
 }
@@ -328,21 +329,23 @@ var avatarDownloadClient = http.Client{
 
 func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 	puppet.log.Debugfln("Updating avatar from remote URL in background")
-	var resp *http.Response
-	var body []byte
-	var err error
-	defer func() {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-	}()
-	if resp, err = avatarDownloadClient.Get(url); err != nil {
-		puppet.log.Warnfln("Failed to request override avatar from %s: %v", url, err)
-	} else if body, err = io.ReadAll(resp.Body); err != nil {
-		puppet.log.Warnfln("Failed to read override avatar from %s: %v", url, err)
-	} else {
-		puppet.UpdateAvatarFromBytes(body)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		puppet.log.Warnfln("Failed to prepare override avatar request for %s: %v", url, err)
+		return
 	}
+	resp, err := avatarDownloadClient.Do(req)
+	if err != nil {
+		puppet.log.Warnfln("Failed to request override avatar from %s: %v", url, err)
+		return
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		puppet.log.Warnfln("Failed to read override avatar from %s: %v", url, err)
+		return
+	}
+	puppet.UpdateAvatarFromBytes(body)
 }
 
 func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
@@ -382,10 +385,9 @@ func (puppet *Puppet) UpdateContactInfo() bool {
 		if err != nil {
 			puppet.log.Warnln("Failed to store custom contact info in profile:", err)
 			return false
-		} else {
-			puppet.ContactInfoSet = true
-			return true
 		}
+		puppet.ContactInfoSet = true
+		return true
 	}
 	return false
 }

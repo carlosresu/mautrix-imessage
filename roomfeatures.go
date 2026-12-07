@@ -75,7 +75,7 @@ func newRoomFeatures(caps imessage.Capabilities, service string) *RoomFeatures {
 	for _, kind := range []string{"m.image", "m.audio", "m.video", "m.file", "org.matrix.msc3245.voice", "fi.mau.gif", "m.sticker"} {
 		f.File[kind] = fileFeatures{MimeTypes: map[string]supportLevel{"*/*": supported}, Caption: level(!isSMSLikeService(service))}
 	}
-	if !(caps.CustomEmojiTapbacks && iMessage) {
+	if !caps.CustomEmojiTapbacks || !iMessage {
 		for _, t := range imessage.ClassicTapbacks {
 			f.AllowedReactions = append(f.AllowedReactions, t.Emoji())
 		}

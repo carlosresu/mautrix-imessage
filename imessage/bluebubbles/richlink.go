@@ -1033,11 +1033,11 @@ func readFileCapped(path string, maxBytes int64) ([]byte, error) {
 		}
 		path = filepath.Join(home, path[2:])
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: path is a BlueBubbles attachment path on this Mac, size-capped below
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
 		return nil, errPreviewAttachmentTooLarge

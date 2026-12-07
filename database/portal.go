@@ -18,6 +18,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 
 	log "maunium.net/go/maulogger/v2"
@@ -61,9 +62,8 @@ func (pq *PortalQuery) GetByGUID(guid string) *Portal {
 	parsed := imessage.ParseIdentifier(guid)
 	if parsed.IsGroup {
 		return pq.get(selectPortal+" WHERE guid=$1", guid)
-	} else {
-		return pq.get(selectMergedPortalByGUID, guid)
 	}
+	return pq.get(selectMergedPortalByGUID, guid)
 }
 
 func (pq *PortalQuery) FindByThreadID(threadID string) []*Portal {
@@ -130,7 +130,7 @@ func (portal *Portal) Scan(row dbutil.Scannable) *Portal {
 	var avatarHashSlice []byte
 	err := row.Scan(&portal.GUID, &mxid, &portal.Name, &avatarHashSlice, &avatarURL, &portal.Encrypted, &portal.BackfillStartTS, &portal.InSpace, &portal.ThreadID, &portal.LastSeenHandle, &portal.FirstEventID, &portal.NextBatchID)
 	if err != nil {
-		if err != sql.ErrNoRows {
+		if !errors.Is(err, sql.ErrNoRows) {
 			portal.log.Errorln("Database scan failed:", err)
 		}
 		return nil

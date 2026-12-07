@@ -18,6 +18,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 
 	log "maunium.net/go/maulogger/v2"
 
@@ -59,7 +60,7 @@ type User struct {
 func (user *User) Scan(row dbutil.Scannable) *User {
 	err := row.Scan(&user.MXID, &user.AccessToken, &user.NextBatch, &user.SpaceRoom, &user.ManagementRoom)
 	if err != nil {
-		if err != sql.ErrNoRows {
+		if !errors.Is(err, sql.ErrNoRows) {
 			user.log.Errorln("Database scan failed:", err)
 		}
 		return nil

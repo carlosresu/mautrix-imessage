@@ -18,6 +18,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 
 	log "maunium.net/go/maulogger/v2"
@@ -84,7 +85,7 @@ func (puppet *Puppet) Scan(row dbutil.Scannable) *Puppet {
 	var avatarHashSlice []byte
 	err := row.Scan(&puppet.ID, &puppet.Displayname, &puppet.NameOverridden, &avatarHashSlice, &avatarURL, &puppet.ContactInfoSet)
 	if err != nil {
-		if err != sql.ErrNoRows {
+		if !errors.Is(err, sql.ErrNoRows) {
 			puppet.log.Errorln("Database scan failed:", err)
 		}
 		return nil

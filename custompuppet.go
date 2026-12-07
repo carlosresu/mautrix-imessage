@@ -85,24 +85,12 @@ func (user *User) initDoublePuppet() {
 	user.doublePuppetMu.RLock()
 	accessToken := user.AccessToken
 	user.doublePuppetMu.RUnlock()
-	if len(accessToken) > 0 {
-		var intent *appservice.IntentAPI
-		intent, err = user.validateCustomMXID(accessToken)
-		if err == nil {
-			user.doublePuppetMu.Lock()
-			user.DoublePuppetIntent = intent
-			user.doublePuppetMu.Unlock()
-		} else if errors.Is(err, mautrix.MUnknownToken) && len(user.bridge.Config.Bridge.LoginSharedSecret) > 0 {
-			user.log.Debugln("Unknown token while starting custom puppet, trying to relogin with shared secret")
-			err = user.reloginWithSharedSecretLocked()
-			if err != nil {
-				user.clearCustomMXID()
-			}
-		} else {
-			user.clearCustomMXID()
-		}
-	} else if len(user.bridge.Config.Bridge.LoginSharedSecret) > 0 {
-		if user.bridge.DB != nil && user.bridge.DB.KV != nil && user.bridge.DB.KV.Get(database.KVDoublePuppetLoggedOut) == "true" {
+	hasSharedSecret := len(user.bridge.Config.Bridge.LoginSharedSecret) > 0
+	switch {
+	case len(accessToken) > 0:
+		err = user.initDoublePuppetFromToken(accessToken, hasSharedSecret)
+	case hasSharedSecret:
+		if user.doublePuppetLoggedOut() {
 			user.log.Debugln("Skipping shared secret double puppet login because user logged out manually")
 			return
 		}
@@ -110,7 +98,7 @@ func (user *User) initDoublePuppet() {
 		if err != nil {
 			user.clearCustomMXID()
 		}
-	} else {
+	default:
 		user.log.Debugln("Double puppeting not configured (no access token or login_shared_secret); use login-matrix command to enable")
 		return
 	}
@@ -119,6 +107,33 @@ func (user *User) initDoublePuppet() {
 	} else {
 		user.log.Infoln("Successfully automatically enabled custom puppet")
 	}
+}
+
+// initDoublePuppetFromToken validates the stored access token, falling back to
+// a shared secret relogin when the token is unknown. On failure the stored
+// double puppet is cleared. Callers hold doublePuppetSwitchLock.
+func (user *User) initDoublePuppetFromToken(accessToken string, hasSharedSecret bool) error {
+	intent, err := user.validateCustomMXID(accessToken)
+	if err == nil {
+		user.doublePuppetMu.Lock()
+		user.DoublePuppetIntent = intent
+		user.doublePuppetMu.Unlock()
+		return nil
+	}
+	if errors.Is(err, mautrix.MUnknownToken) && hasSharedSecret {
+		user.log.Debugln("Unknown token while starting custom puppet, trying to relogin with shared secret")
+		err = user.reloginWithSharedSecretLocked()
+	}
+	if err != nil {
+		user.clearCustomMXID()
+	}
+	return err
+}
+
+// doublePuppetLoggedOut reports whether the user logged out of double
+// puppeting manually, which disables automatic shared secret logins.
+func (user *User) doublePuppetLoggedOut() bool {
+	return user.bridge.DB != nil && user.bridge.DB.KV != nil && user.bridge.DB.KV.Get(database.KVDoublePuppetLoggedOut) == "true"
 }
 
 func (user *User) loginWithSharedSecretToken() (string, error) {
@@ -218,17 +233,16 @@ func (user *User) tryRelogin(failedToken string, cause error, action string) boo
 	currentToken := user.AccessToken
 	currentIntent := user.DoublePuppetIntent
 	user.doublePuppetMu.RUnlock()
-	if currentIntent == nil {
+	switch {
+	case currentIntent == nil:
 		// Logged out (or never logged in) since the request was made.
 		return false
-	} else if currentToken != failedToken {
+	case currentToken != failedToken:
 		user.log.Debugfln("Not relogging in after '%v' while %s: token was already replaced", cause, action)
 		return true
-	} else if len(user.bridge.Config.Bridge.LoginSharedSecret) == 0 {
-		return false
-	} else if user.bridge.DB != nil && user.bridge.DB.KV != nil && user.bridge.DB.KV.Get(database.KVDoublePuppetLoggedOut) == "true" {
-		return false
-	} else if user.reloginFailedToken == failedToken && time.Since(user.reloginFailedAt) < reloginFailureCooldown {
+	case len(user.bridge.Config.Bridge.LoginSharedSecret) == 0,
+		user.doublePuppetLoggedOut(),
+		user.reloginFailedToken == failedToken && time.Since(user.reloginFailedAt) < reloginFailureCooldown:
 		return false
 	}
 

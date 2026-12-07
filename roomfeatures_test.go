@@ -260,7 +260,7 @@ func TestCacheInitialRoomFeaturesReconciles(t *testing.T) {
 
 func TestAddBackfillToDBRejectsShortBatchResponse(t *testing.T) {
 	h := newRoomFeaturesHarness(t, noPrivate)
-	h.br.DB.Database.RawDB.SetMaxOpenConns(1)
+	h.br.DB.RawDB.SetMaxOpenConns(1)
 	h.portal.addBackfillToDB(make([]messageWithIndex, 2), []id.EventID{"$only-one"})
 	// A leaked transaction would hold the only connection and block here.
 	if _, err := h.br.DB.Exec("SELECT 1"); err != nil {

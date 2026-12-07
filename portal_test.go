@@ -60,10 +60,7 @@ func TestConvertEditedMultipartCaptionTargetsStoredCaptionOnly(t *testing.T) {
 	}
 	br.Log = log.DefaultLogger
 	br.ZLog = &zlog
-	bbAPI, err := bluebubbles.New(br), error(nil)
-	if err != nil {
-		t.Fatalf("failed to create bluebubbles connector: %v", err)
-	}
+	bbAPI := bluebubbles.New(br)
 	br.IM = bbAPI
 
 	dbPortal := db.Portal.New()
@@ -1417,10 +1414,7 @@ func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
 	br.ZLog = &zlog
 	br.AS = appservice.Create()
 
-	bbAPI, err := bluebubbles.New(br), error(nil)
-	if err != nil {
-		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
-	}
+	bbAPI := bluebubbles.New(br)
 	br.IM = bbAPI
 
 	if err := bbAPI.Start(); err != nil {
@@ -4355,7 +4349,7 @@ func TestRedirectedOutboundMatrixMessageCrossRoom(t *testing.T) {
 	}
 
 	// Errors for foreign-room events must not reference the missing event in the survivor room.
-	survivor.sendErrorMessage(evt, errors.New("boom"), "boom", true, status.MsgStatusPermFailure, "")
+	survivor.sendErrorMessage(evt, errors.New("boom"), "boom", true, status.MsgStatusPermFailure)
 	if rooms := rec.statusesFor(string(evt.ID)); len(rooms) != 0 {
 		t.Fatalf("expected no error status referencing foreign event %s, got rooms %v", evt.ID, rooms)
 	}

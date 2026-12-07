@@ -68,23 +68,24 @@ func (tapback *Tapback) Parse() (*Tapback, error) {
 		tapback.Type -= TapbackRemoveOffset
 		tapback.Remove = true
 	}
-	if strings.HasPrefix(tapback.TargetGUID, "bp:") {
-		tapback.TargetGUID = tapback.TargetGUID[len("bp:"):]
-	} else if strings.HasPrefix(tapback.TargetGUID, "p:") {
-		targetParts := strings.Split(tapback.TargetGUID[len("p:"):], "/")
-		if len(targetParts) == 2 {
-			var err error
-			tapback.TargetPart, err = strconv.Atoi(targetParts[0])
-			if err != nil {
-				return nil, fmt.Errorf("%w: '%s' (%v)", ErrInvalidTapbackTargetPart, tapback.TargetGUID, err)
-			}
-			tapback.TargetGUID = targetParts[1]
-		} else {
-			return nil, fmt.Errorf("%w: '%s'", ErrUnknownNormalTapbackTarget, tapback.TargetGUID)
-		}
-	} else {
+	if guid, ok := strings.CutPrefix(tapback.TargetGUID, "bp:"); ok {
+		tapback.TargetGUID = guid
+		return tapback, nil
+	}
+	target, ok := strings.CutPrefix(tapback.TargetGUID, "p:")
+	if !ok {
 		return nil, fmt.Errorf("%w: '%s'", ErrUnknownTapbackTargetType, tapback.TargetGUID)
 	}
+	part, guid, ok := strings.Cut(target, "/")
+	if !ok || strings.Contains(guid, "/") {
+		return nil, fmt.Errorf("%w: '%s'", ErrUnknownNormalTapbackTarget, tapback.TargetGUID)
+	}
+	var err error
+	tapback.TargetPart, err = strconv.Atoi(part)
+	if err != nil {
+		return nil, fmt.Errorf("%w: '%s' (%w)", ErrInvalidTapbackTargetPart, tapback.TargetGUID, err)
+	}
+	tapback.TargetGUID = guid
 	return tapback, nil
 }
 
@@ -188,6 +189,9 @@ func (amt TapbackType) Emoji() string {
 		return "\u203c\ufe0f" // "‼️"
 	case TapbackQuestion:
 		return "\u2753\ufe0f" // "❓️"
+	case TapbackCustomEmoji:
+		// The emoji itself lives on Tapback.CustomEmoji, not on the type.
+		return "\ufffd" // "�"
 	default:
 		return "\ufffd" // "�"
 	}
@@ -209,6 +213,9 @@ func (amt TapbackType) Name() string {
 		return "emphasize"
 	case TapbackQuestion:
 		return "question"
+	case TapbackCustomEmoji:
+		// The emoji itself lives on Tapback.CustomEmoji, not on the type.
+		return ""
 	default:
 		return ""
 	}

@@ -148,12 +148,11 @@ func (mx *WebsocketCommandHandler) StartChat(req StartDMRequest) (*StartDMRespon
 	var err error
 
 	if resp.GUID, err = mx.bridge.IM.ResolveIdentifier(req.Identifier); err != nil {
-		if req.Force && req.ActuallyStart {
-			mx.log.Debugfln("Failed to resolve identifier %s (%v), but forcing creation anyway", req.Identifier, err)
-			resp.GUID = req.Identifier
-		} else {
+		if !req.Force || !req.ActuallyStart {
 			return nil, fmt.Errorf("failed to resolve identifier: %w", err)
 		}
+		mx.log.Debugfln("Failed to resolve identifier %s (%v), but forcing creation anyway", req.Identifier, err)
+		resp.GUID = req.Identifier
 	}
 	parsed := imessage.ParseIdentifier(resp.GUID)
 	if (parsed.Service == "SMS" || parsed.Service == "RCS") && !isNumber(parsed.LocalID) {
@@ -169,14 +168,15 @@ func (mx *WebsocketCommandHandler) StartChat(req StartDMRequest) (*StartDMRespon
 			parsed = reused.Identifier
 		}
 	}
-	if portal := mx.bridge.GetPortalByGUID(resp.GUID); len(portal.MXID) > 0 || !req.ActuallyStart {
-		resp.RoomID = portal.MXID
-		return &resp, nil
-	} else if err = portal.CreateMatrixRoom(nil, &req.ProfileOverride); err != nil {
-		return nil, fmt.Errorf("failed to create Matrix room: %w", err)
-	} else {
-		resp.JustCreated = true
+	portal := mx.bridge.GetPortalByGUID(resp.GUID)
+	if len(portal.MXID) > 0 || !req.ActuallyStart {
 		resp.RoomID = portal.MXID
 		return &resp, nil
 	}
+	if err = portal.CreateMatrixRoom(nil, &req.ProfileOverride); err != nil {
+		return nil, fmt.Errorf("failed to create Matrix room: %w", err)
+	}
+	resp.JustCreated = true
+	resp.RoomID = portal.MXID
+	return &resp, nil
 }

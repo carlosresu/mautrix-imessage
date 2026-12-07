@@ -300,7 +300,7 @@ func TestConvertBBMessageEdgeCases(t *testing.T) {
 	if msg.Attachments[1] == nil || msg.Attachments[1].FileName != "photo.jpg" {
 		t.Fatalf("expected surviving attachment preserved at index 1, got %+v", msg.Attachments[1])
 	}
-	defer os.Remove(msg.Attachments[1].PathOnDisk)
+	t.Cleanup(func() { _ = os.Remove(msg.Attachments[1].PathOnDisk) })
 
 	if msg.ReplyToGUID != "reply-target-guid" || msg.ReplyToPart != 2 {
 		t.Fatalf("expected reply part 2, got guid=%q part=%d", msg.ReplyToGUID, msg.ReplyToPart)
@@ -1412,7 +1412,7 @@ func TestReconnectCatchUpSync(t *testing.T) {
 			order = append(order, msg.GUID)
 			for _, att := range msg.Attachments {
 				if att != nil && att.PathOnDisk != "" {
-					defer os.Remove(att.PathOnDisk)
+					defer func() { _ = os.Remove(att.PathOnDisk) }()
 				}
 			}
 		case <-deadline:
@@ -3466,8 +3466,8 @@ func TestRefreshContactListSerializedAndConcurrentReads(t *testing.T) {
 		}
 	}
 
-	if max := maxInFlight.Load(); max != 1 {
-		t.Fatalf("expected max 1 in-flight /api/v1/contact request, got %d", max)
+	if peak := maxInFlight.Load(); peak != 1 {
+		t.Fatalf("expected max 1 in-flight /api/v1/contact request, got %d", peak)
 	}
 	if got := reqNum.Load(); got != 2 {
 		t.Fatalf("expected 2 total /api/v1/contact requests, got %d", got)

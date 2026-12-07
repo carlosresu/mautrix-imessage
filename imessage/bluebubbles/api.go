@@ -250,6 +250,11 @@ func (bb *blueBubbles) context() context.Context {
 	return context.Background()
 }
 
+// stopped reports whether the connector has been stopped.
+func (bb *blueBubbles) stopped() bool {
+	return bb.context().Err() != nil
+}
+
 type httpClientKind int
 
 const (
@@ -276,6 +281,8 @@ func (bb *blueBubbles) getHTTPClient(kind httpClientKind) *http.Client {
 			return bb.mediaHTTPClient
 		}
 		return &http.Client{Timeout: defaultMediaHTTPTimeout}
+	case clientDefault:
+		fallthrough
 	default:
 		if bb.httpClient != nil {
 			return bb.httpClient
@@ -662,7 +669,7 @@ func (bb *blueBubbles) applyHandshakePayload(payload []byte) {
 }
 
 func (bb *blueBubbles) connectToWebSocket() (*websocket.Conn, error) {
-	wsURL, err := bb.wsUrl()
+	wsURL, err := bb.wsURL()
 	if err != nil {
 		return nil, err
 	}
@@ -2517,8 +2524,7 @@ func (bb *blueBubbles) GetGroupAvatar(chatID string) (*imessage.Attachment, erro
 		return nil, err
 	}
 
-	if chatResponse.Data.Properties == nil ||
-		len(chatResponse.Data.Properties) < 1 {
+	if len(chatResponse.Data.Properties) < 1 {
 		return nil, nil
 	}
 
@@ -2714,7 +2720,7 @@ func (bb *blueBubbles) fetchServerInfo() (ServerInfo, error) {
 func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
 	bb.log.Trace().Str("chatID", chatID).Str("text", text).Str("filename", filename).Str("pathOnDisk", pathOnDisk).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Str("mimeType", mimeType).Bool("voiceMemo", voiceMemo).Interface("metadata", metadata).Msg("SendFile")
 
-	attachment, err := os.ReadFile(pathOnDisk)
+	attachment, err := os.ReadFile(pathOnDisk) //nolint:gosec // G304: pathOnDisk is the bridge's own temp file from SendFilePrepare
 	if err != nil {
 		return nil, err
 	}
@@ -2839,7 +2845,7 @@ func (bb *blueBubbles) SendReadReceipt(chatID, readUpTo string) error {
 		bb.log.Warn().Str("chatID", chatID).Msg("The private-api isn't enabled in BlueBubbles, can't send read receipt")
 		return errors.ErrUnsupported
 	}
-	if chatID == "" || bb.context().Err() != nil {
+	if chatID == "" || bb.stopped() {
 		return nil
 	}
 
@@ -3398,7 +3404,7 @@ func (bb *blueBubbles) joinBasePath(basePath, relPath string) string {
 	return base + "/" + rel
 }
 
-func (bb *blueBubbles) wsUrl() (string, error) {
+func (bb *blueBubbles) wsURL() (string, error) {
 	rawURL := strings.TrimSpace(bb.bridge.GetConnectorConfig().BlueBubblesURL)
 	if rawURL == "" {
 		return "", errors.New("bluebubbles_url is not configured")
@@ -4350,6 +4356,7 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbac
 	if success {
 		now := time.Now()
 		switch op.kind {
+		case inflightOpMessage:
 		case inflightOpRetraction:
 			delete(bb.lastEdited, messageID)
 			bb.recordRetractionTombstoneLocked(messageID, op.id, now)
@@ -4372,6 +4379,7 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbac
 		return
 	}
 	switch op.kind {
+	case inflightOpMessage:
 	case inflightOpRetraction:
 		bb.deletePersistedEditTS(messageID)
 	case inflightOpEdit:

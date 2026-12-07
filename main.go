@@ -226,8 +226,8 @@ func (br *IMBridge) Init() {
 	}
 	logStartupConfigWarnings(br.ZLog, br.Config)
 	br.IM = bluebubbles.New(br)
-	br.Bridge.BeeperNetworkName = "imessage"
-	br.Bridge.BeeperServiceName = "imessage"
+	br.BeeperNetworkName = "imessage"
+	br.BeeperServiceName = "imessage"
 
 	br.IMHandler = NewiMessageHandler(br)
 	br.WebsocketHandler = NewWebsocketCommandHandler(br)
