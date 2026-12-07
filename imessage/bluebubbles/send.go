@@ -125,10 +125,16 @@ func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int) 
 		bb.echoes.forget("unsend:"+targetGUID, "")
 		return nil, err
 	}
-	// Record the unsend before forgetting the pending echo, so no echo slips
-	// between the two. The durable record suppresses every later echo.
-	bb.noteOwnUnsend(targetGUID)
-	bb.echoes.forget("unsend:"+targetGUID, "")
+	// Only an unsend of the whole message is recorded for good: after a part
+	// unsend the message remains, and a later unsend of it from iMessage must
+	// still be bridged. If the response doesn't show the message unsent (it
+	// may be stale, or only a part went), the echo stays expected; an unsend
+	// echo confirms it (isOwnUnsend).
+	if isUnsend(msg) {
+		// Record before forgetting, so no echo slips between the two.
+		bb.noteOwnUnsend(targetGUID)
+		bb.echoes.forget("unsend:"+targetGUID, "")
+	}
 	return buildSendResponse(chatID, msg), nil
 }
 

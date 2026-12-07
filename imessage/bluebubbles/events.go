@@ -253,9 +253,9 @@ func (bb *blueBubbles) noteOwnEdit(guid string, editedAt int64) {
 	}
 }
 
-// ownUnsendKey marks a message unsent from Matrix. Unlike the pending echo,
-// it outlives the first echo and restarts, so repeated updated-message events
-// and catch-up replays of the unsend aren't bridged back.
+// ownUnsendKey marks a message wholly unsent from Matrix. Unlike the pending
+// echo, it outlives the first echo and restarts, so repeated updated-message
+// events and catch-up replays of the unsend aren't bridged back.
 func ownUnsendKey(guid string) string { return "bb_unsent:" + guid }
 
 func (bb *blueBubbles) noteOwnUnsend(guid string) {
@@ -265,6 +265,8 @@ func (bb *blueBubbles) noteOwnUnsend(guid string) {
 // isOwnUnsend reports whether unsend raw echoes an unsend made from Matrix.
 func (bb *blueBubbles) isOwnUnsend(raw Message) bool {
 	if bb.echoes.consume("unsend:"+raw.GUID, "") {
+		// raw shows the whole message unsent.
+		bb.noteOwnUnsend(raw.GUID)
 		return true
 	}
 	return bb.bridge.GetKV(ownUnsendKey(raw.GUID)) != ""

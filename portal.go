@@ -2729,8 +2729,7 @@ func (portal *Portal) handleIMText(msg *imessage.Text) {
 		portal.log.Debugfln("Unhandled message %s", msg.GUID)
 		return
 	}
-	// Record the edit only if every part is on Matrix. Otherwise a later
-	// edit, which replaces just one part, can still be bridged.
+	// A recorded edit time means the edit is fully on Matrix.
 	if allSent && msg.EditedAt > 0 {
 		portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)
 	}

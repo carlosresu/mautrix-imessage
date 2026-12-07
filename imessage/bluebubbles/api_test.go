@@ -3971,3 +3971,38 @@ func TestEmptyEditsAreUnsendsLiveAndInCatchUp(t *testing.T) {
 		}
 	}
 }
+
+// Unsending one part of a message from Matrix (e.g. one photo of several)
+// leaves the message in place, so a later unsend of the whole message from
+// iMessage must still be bridged.
+func TestPartUnsendFromMatrixDoesNotSuppressLaterUnsend(t *testing.T) {
+	const chatGUID = "iMessage;-;+15551234569"
+	baseMs := time.Now().Add(-time.Minute).UnixMilli()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/message/msg-album/unsend" {
+			http.NotFound(w, r)
+			return
+		}
+		// The caption is still there: only one part was unsent.
+		_ = json.NewEncoder(w).Encode(apiResponse[Message]{
+			Status: 200,
+			Data:   Message{GUID: "msg-album", IsFromMe: true, Text: "caption", DateCreated: baseMs, DateEdited: baseMs + 1000, Chats: []Chat{{GUID: chatGUID}}},
+		})
+	}))
+	defer srv.Close()
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+
+	if _, err := bb.UnsendMessage(chatGUID, "msg-album", 1); err != nil {
+		t.Fatalf("UnsendMessage failed: %v", err)
+	}
+	// Later, after any pending echo expired, the rest is unsent from iMessage.
+	bb.echoes.forget("unsend:msg-album", "")
+	retraction := json.RawMessage(fmt.Sprintf(`{"guid":"msg-album","isFromMe":true,"text":"","dateCreated":%d,"dateRetracted":%d,"chats":[{"guid":%q}]}`, baseMs, baseMs+60000, chatGUID))
+	if err := bb.handleEvent(MessageUpdated, retraction); err != nil {
+		t.Fatalf("handleEvent failed: %v", err)
+	}
+	if msg := mustRecvMessage[*imessage.Unsend](t, bb); msg.GUID != "msg-album" {
+		t.Fatalf("expected the later unsend to be bridged, got %+v", msg)
+	}
+}
