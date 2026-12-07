@@ -56,6 +56,8 @@ func TestReadReceiptResponseBodies(t *testing.T) {
 		{"empty body", "", false},
 		{"whitespace body", " \n", false},
 		{"success", `{"status":200}`, false},
+		{"null body", `null`, true},
+		{"non-object body", `[]`, true},
 		{"missing status", `{}`, true},
 		{"failure status", `{"status":500,"message":"helper failed"}`, true},
 	}

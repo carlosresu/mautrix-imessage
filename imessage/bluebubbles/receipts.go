@@ -2,6 +2,8 @@ package bluebubbles
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 )
@@ -117,9 +119,9 @@ func (bb *blueBubbles) sendReadReceiptNow(ctx context.Context, chatID string, qu
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, bb.readReceiptTimeout)
 	defer cancel()
-	// Older servers answer with an empty body; res stays nil then. When they
-	// do send JSON, it must report success.
-	var res *statusResponse
+	// Older servers answer with an empty body. Any other body (even "null")
+	// must be an envelope reporting success.
+	var body json.RawMessage
 	err := bb.do(apiRequest{
 		method:     http.MethodPost,
 		path:       "/api/v1/chat/" + chatID + "/read",
@@ -127,11 +129,17 @@ func (bb *blueBubbles) sendReadReceiptNow(ctx context.Context, chatID string, qu
 		unlocked:   true,
 		maxBody:    maxReadReceiptResponseBytes,
 		allowEmpty: true,
-	}, &res)
-	if err != nil {
+	}, &body)
+	if err != nil || len(body) == 0 {
 		return err
 	}
-	if res != nil && res.Status != 200 {
+	var res statusResponse
+	if err := json.Unmarshal(body, &res); err != nil {
+		err = bb.sanitizeError(fmt.Errorf("failed to decode read receipt response: %w", err))
+		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failure when marking a chat as read")
+		return err
+	}
+	if res.Status != 200 {
 		err = bb.statusError("mark chat as read", res.Status, res.Message)
 		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failure when marking a chat as read")
 		return err
