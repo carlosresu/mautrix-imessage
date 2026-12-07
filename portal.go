@@ -1180,7 +1180,9 @@ func (portal *Portal) shouldSetDMRoomMetadata() bool {
 		(portal.IsEncrypted() && portal.bridge.Config.Bridge.PrivateChatPortalMeta != "never")
 }
 
-func (portal *Portal) getRoomCreateContent() *mautrix.ReqCreateRoom {
+// getRoomCreateContent builds the createRoom request and returns the room
+// features included in it (nil if capabilities are not yet known).
+func (portal *Portal) getRoomCreateContent() (*mautrix.ReqCreateRoom, *RoomFeatures) {
 	bridgeInfoStateKey, bridgeInfo := portal.getBridgeInfo()
 	emptyStateKey := ""
 
@@ -1255,7 +1257,7 @@ func (portal *Portal) getRoomCreateContent() *mautrix.ReqCreateRoom {
 	if !portal.shouldSetDMRoomMetadata() {
 		req.Name = ""
 	}
-	return req
+	return req, features
 }
 
 func (portal *Portal) preCreateDMSync(profileOverride *ProfileOverride) {
@@ -1311,7 +1313,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 		}
 	}
 
-	req := portal.getRoomCreateContent()
+	req, sentFeatures := portal.getRoomCreateContent()
 	if req.BeeperAutoJoinInvites && !portal.IsPrivateChat() {
 		req.Invite = append(req.Invite, portal.SyncParticipants(chatInfo)...)
 	}
@@ -1327,7 +1329,6 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	portal.MXID = resp.RoomID
 	portal.log.Debugln("Storing created room ID", portal.MXID, "in database")
 	portal.Update(nil)
-	portal.cacheInitialRoomFeatures(portal.getRoomFeatures())
 	portal.bridge.portalsLock.Lock()
 	portal.bridge.portalsByMXID[portal.MXID] = portal
 	portal.bridge.portalsLock.Unlock()
@@ -1340,6 +1341,8 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	for _, user := range req.Invite {
 		portal.bridge.StateStore.SetMembership(portal.MXID, user, inviteeMembership)
 	}
+
+	portal.cacheInitialRoomFeatures(portal.getBridgeInfoStateKey(), sentFeatures)
 
 	if portal.Encrypted && !req.BeeperAutoJoinInvites {
 		portal.log.Debugln("Ensuring bridge bot is joined to portal")

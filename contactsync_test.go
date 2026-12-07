@@ -809,6 +809,28 @@ func TestSyncGroupMemberProfiles(t *testing.T) {
 	}
 }
 
+// A leave recorded in the state store after the joined_members snapshot must
+// not make the membership re-read join the ghost back (IntentAPI.StateEvent
+// would call EnsureJoined).
+func TestSyncGroupMemberProfileDoesNotRejoinAfterLeave(t *testing.T) {
+	const room = id.RoomID("!grp:example.com")
+	db := newContactSyncTestDB(t)
+	mockMX := newMockGroupMatrixServer()
+	mxSrv := httptest.NewServer(mockMX.handler())
+	defer mxSrv.Close()
+	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, &fakeContactSyncIMAPI{})
+	insertDBPuppet(db, "+1", "New", id.ContentURI{})
+	puppet := br.GetPuppetByLocalID("+1")
+	br.AS.StateStore.MarkRegistered(puppet.MXID)
+	mockMX.setMember(room, puppet.MXID, false, map[string]any{"membership": "leave", "displayname": "+1"})
+	br.AS.StateStore.SetMembership(room, puppet.MXID, event.MembershipLeave)
+
+	br.syncGroupMemberProfile(room, puppet, "+1", "")
+	if mockMX.joinOrInviteCnt != 0 || mockMX.statePutCount != 0 {
+		t.Fatalf("expected no join or state write, got joins=%d puts=%d", mockMX.joinOrInviteCnt, mockMX.statePutCount)
+	}
+}
+
 func TestRefreshContactsAndSyncCommandsReconcileProfiles(t *testing.T) {
 	db := newContactSyncTestDB(t)
 	mockMX := newMockGroupMatrixServer()

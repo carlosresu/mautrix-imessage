@@ -101,7 +101,7 @@ func TestRoomCreateContentIncludesFunctionalMembers(t *testing.T) {
 	fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true}}
 	for _, guid := range []string{"iMessage;-;+15550001", "iMessage;+;chat123"} {
 		portal := newRoomStateTestPortal(t, fake, guid)
-		req := portal.getRoomCreateContent()
+		req, _ := portal.getRoomCreateContent()
 		var found *event.Event
 		for _, evt := range req.InitialState {
 			if evt.Type == StateElementFunctionalMembers {

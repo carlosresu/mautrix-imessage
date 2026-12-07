@@ -130,10 +130,19 @@ func (portal *Portal) roomFeaturesIntent() *appservice.IntentAPI {
 	return portal.bridge.Bot
 }
 
-func (portal *Portal) cacheInitialRoomFeatures(features *RoomFeatures) {
-	if features != nil {
-		portal.bridge.DB.KV.Set(portal.roomFeaturesCacheKey(), features.ID)
+// roomFeaturesToken identifies published features: the same payload under a
+// new m.bridge state key (after a chat is re-identified) must be republished.
+func roomFeaturesToken(bridgeInfoStateKey string, features *RoomFeatures) string {
+	return bridgeInfoStateKey + "|" + features.ID
+}
+
+// cacheInitialRoomFeatures records the features sent in the createRoom request,
+// then reconciles with the current capabilities in case they changed meanwhile.
+func (portal *Portal) cacheInitialRoomFeatures(bridgeInfoStateKey string, sent *RoomFeatures) {
+	if sent != nil {
+		portal.bridge.DB.KV.Set(portal.roomFeaturesCacheKey(), roomFeaturesToken(bridgeInfoStateKey, sent))
 	}
+	portal.UpdateRoomFeatures()
 }
 
 func (portal *Portal) UpdateRoomFeatures() {
@@ -145,17 +154,22 @@ func (portal *Portal) UpdateRoomFeatures() {
 	// Compute features while holding the lock so a waiting caller can never
 	// overwrite newer features with a stale snapshot.
 	features := portal.getRoomFeatures()
-	if features == nil || portal.bridge.DB.KV.Get(portal.roomFeaturesCacheKey()) == features.ID {
+	bridgeInfoStateKey := portal.getBridgeInfoStateKey()
+	if features == nil {
+		return
+	}
+	token := roomFeaturesToken(bridgeInfoStateKey, features)
+	if portal.bridge.DB.KV.Get(portal.roomFeaturesCacheKey()) == token {
 		return
 	}
 	intent := portal.roomFeaturesIntent()
-	for _, key := range roomFeatureStateKeys(portal.getBridgeInfoStateKey()) {
+	for _, key := range roomFeatureStateKeys(bridgeInfoStateKey) {
 		if _, err := intent.SendStateEvent(portal.MXID, roomFeaturesEvent, key, features); err != nil {
 			portal.log.Warnln("Failed to update Beeper room features:", err)
 			return
 		}
 	}
-	portal.bridge.DB.KV.Set(portal.roomFeaturesCacheKey(), features.ID)
+	portal.bridge.DB.KV.Set(portal.roomFeaturesCacheKey(), token)
 }
 
 // OnCapabilitiesChanged republishes room features. Calls that arrive while a

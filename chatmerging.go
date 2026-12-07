@@ -37,8 +37,9 @@ func (portal *Portal) Merge(others []*Portal) {
 	var req *mautrix.ReqBeeperMergeRoom
 	portal.log.Debugfln("Merging room with %v (%v)", guids, roomIDs)
 	if len(roomIDs) > 1 && portal.bridge.Config.Homeserver.Software == bridgeconfig.SoftwareHungry {
+		newRoom, _ := portal.getRoomCreateContent()
 		req = &mautrix.ReqBeeperMergeRoom{
-			NewRoom: *portal.getRoomCreateContent(),
+			NewRoom: *newRoom,
 			Key:     bridgeInfoHandle,
 			Rooms:   roomIDs,
 			User:    portal.MainIntent().UserID,

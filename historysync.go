@@ -519,21 +519,33 @@ func (portal *Portal) sendBackfill(messages []*imessage.Message) {
 		portal.addBackfillToDB(metas, eventIDs)
 	}
 
-	portal.log.Infofln("Finished backfill %s")
+	portal.log.Infofln("Finished backfill of %d messages", len(messages))
 }
 
 func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.EventID) {
+	if len(eventIDs) < len(metas) {
+		portal.log.Errorfln("Homeserver returned %d event IDs for %d backfilled events, not saving batch", len(eventIDs), len(metas))
+		return
+	}
 	txn, err := portal.bridge.DB.Begin()
 	if err != nil {
 		portal.log.Errorln("Failed to start transaction to save batch messages:", err)
+		return
 	}
-	portal.log.Debugfln("Inserting %d event IDs to database to finish backfill %s", len(eventIDs))
+	committed := false
+	defer func() {
+		if !committed {
+			_ = txn.Rollback()
+		}
+	}()
+	portal.log.Debugfln("Inserting %d event IDs to database to finish backfill", len(eventIDs))
 	portal.finishBackfill(txn, eventIDs, metas)
 	portal.Update(txn)
-	err = txn.Commit()
-	if err != nil {
+	if err = txn.Commit(); err != nil {
 		portal.log.Errorln("Failed to commit transaction to save batch messages:", err)
+		return
 	}
+	committed = true
 }
 
 func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead bool, events []*event.Event, metas []messageWithIndex,

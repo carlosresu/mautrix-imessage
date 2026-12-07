@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -43,6 +44,7 @@ func NewWebsocketCommandHandler(br *IMBridge) *WebsocketCommandHandler {
 	br.AS.SetWebsocketCommandHandler("start_dm", wsHandler(mx.handleStartDM))
 	br.AS.SetWebsocketCommandHandler("resolve_identifier", wsHandler(mx.handleStartDM))
 	br.AS.SetWebsocketCommandHandler("list_contacts", wsHandler(mx.handleListContacts))
+	br.AS.SetWebsocketCommandHandler("edit_ghost", wsHandler(mx.handleEditGhost))
 	return mx
 }
 
@@ -65,6 +67,52 @@ func (mx *WebsocketCommandHandler) handleStartDM(cmd string, req StartDMRequest)
 
 func (mx *WebsocketCommandHandler) handleListContacts(string, struct{}) (any, error) {
 	return mx.bridge.IM.GetContactList()
+}
+
+// EditGhostRequest sets or resets a ghost's profile override, addressed either
+// by the ghost's user ID or by the DM room it belongs to.
+type EditGhostRequest struct {
+	UserID id.UserID `json:"user_id"`
+	RoomID id.RoomID `json:"room_id"`
+	Reset  bool      `json:"reset"`
+	ProfileOverride
+}
+
+func (mx *WebsocketCommandHandler) handleEditGhost(_ string, req EditGhostRequest) (any, error) {
+	puppet, err := mx.editGhostTarget(req)
+	if err != nil {
+		return nil, err
+	}
+	if req.Reset {
+		puppet.NameOverridden = false
+		puppet.Update()
+		puppet.Sync()
+	} else {
+		puppet.SyncWithProfileOverride(req.ProfileOverride)
+	}
+	return struct{}{}, nil
+}
+
+func (mx *WebsocketCommandHandler) editGhostTarget(req EditGhostRequest) (*Puppet, error) {
+	switch {
+	case req.UserID != "":
+		if puppet := mx.bridge.GetPuppetByMXID(req.UserID); puppet != nil {
+			return puppet, nil
+		}
+		return nil, errors.New("user is not a bridge ghost")
+	case req.RoomID != "":
+		portal := mx.bridge.GetPortalByMXID(req.RoomID)
+		if portal == nil {
+			return nil, errors.New("unknown room ID provided")
+		} else if !portal.IsPrivateChat() {
+			return nil, errors.New("provided room is not a direct chat")
+		} else if puppet := portal.GetDMPuppet(); puppet != nil {
+			return puppet, nil
+		}
+		return nil, errors.New("private chat portal doesn't have a ghost")
+	default:
+		return nil, errors.New("neither room nor user ID were provided")
+	}
 }
 
 type ProfileOverride struct {

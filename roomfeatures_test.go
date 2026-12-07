@@ -220,6 +220,44 @@ func TestRoomFeaturesPublishCacheAndRepublish(t *testing.T) {
 	if sent, _ = h.take(); len(sent) != 2 || sent[0]["edit"] != float64(unsupported) {
 		t.Fatalf("expected republish after private API loss, got %+v", sent)
 	}
+
+	// Re-identifying the chat moves the m.bridge state key; the unchanged
+	// payload must still be written under the new key.
+	h.portal.GUID = "iMessage;+;chat2"
+	h.portal.Identifier = imessage.ParseIdentifier(h.portal.GUID)
+	h.portal.UpdateRoomFeatures()
+	if sent, keys = h.take(); len(sent) != 2 || keys[0] != h.portal.getBridgeInfoStateKey() {
+		t.Fatalf("expected republish under new state key %q, got keys=%q", h.portal.getBridgeInfoStateKey(), keys)
+	}
+}
+
+func TestCacheInitialRoomFeaturesReconciles(t *testing.T) {
+	h := newRoomFeaturesHarness(t, customEmoji)
+	key := h.portal.getBridgeInfoStateKey()
+
+	// Features sent in createRoom match the current ones: nothing to publish.
+	h.portal.cacheInitialRoomFeatures(key, h.portal.getRoomFeatures())
+	if sent, _ := h.take(); len(sent) != 0 {
+		t.Fatalf("expected no publish when createRoom already carried current features, got %+v", sent)
+	}
+
+	// Capabilities became known while createRoom was in flight: the request
+	// carried no features, so they must be published now.
+	h2 := newRoomFeaturesHarness(t, customEmoji)
+	h2.portal.cacheInitialRoomFeatures(h2.portal.getBridgeInfoStateKey(), nil)
+	if sent, _ := h2.take(); len(sent) != 2 {
+		t.Fatalf("expected features published after createRoom without them, got %+v", sent)
+	}
+}
+
+func TestAddBackfillToDBRejectsShortBatchResponse(t *testing.T) {
+	h := newRoomFeaturesHarness(t, noPrivate)
+	h.br.DB.Database.RawDB.SetMaxOpenConns(1)
+	h.portal.addBackfillToDB(make([]messageWithIndex, 2), []id.EventID{"$only-one"})
+	// A leaked transaction would hold the only connection and block here.
+	if _, err := h.br.DB.Exec("SELECT 1"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRoomFeaturesCoalescedRefreshConverges(t *testing.T) {

@@ -87,8 +87,9 @@ func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet) {
 }
 
 // syncGroupMemberProfile rewrites one puppet's member state in a group room if
-// it is stale. It re-reads the state first so a member who left since the
-// joined-members snapshot is never re-joined, and keeps unknown fields intact.
+// it is stale. It re-reads the state with the raw client (IntentAPI.StateEvent
+// would EnsureJoined first) so a member who left since the joined-members
+// snapshot is never re-joined, and keeps unknown fields intact.
 func (br *IMBridge) syncGroupMemberProfile(roomID id.RoomID, puppet *Puppet, currentName, currentAvatar string) {
 	wantName, wantAvatar := puppet.Displayname, puppet.AvatarURL.String()
 	if puppet.AvatarURL.IsEmpty() {
@@ -99,7 +100,7 @@ func (br *IMBridge) syncGroupMemberProfile(roomID id.RoomID, puppet *Puppet, cur
 	}
 	log := br.ZLog.With().Stringer("room_id", roomID).Stringer("user_id", puppet.MXID).Logger()
 	var state map[string]any
-	if err := puppet.Intent.StateEvent(roomID, event.StateMember, puppet.MXID.String(), &state); err != nil {
+	if err := puppet.Intent.Client.StateEvent(roomID, event.StateMember, puppet.MXID.String(), &state); err != nil {
 		log.Warn().Err(err).Msg("Failed to fetch member state before group profile update")
 		return
 	} else if state["membership"] != string(event.MembershipJoin) {
