@@ -332,16 +332,14 @@ type SendMessageStatus struct {
 	StatusCode string `json:"status_code,omitempty"`
 }
 
+// RichLinkAsset is a link preview's image.
 type RichLinkAsset struct {
-	MimeType          string               `json:"mimeType,omitempty"`
-	AccessibilityText string               `json:"accessibilityText,omitempty"`
-	Source            *RichLinkAssetSource `json:"source,omitempty"`
-	OriginalURL       string               `json:"originalURL,omitempty"`
-	Size              *RichLinkAssetSize   `json:"size,omitempty"`
+	MimeType string               `json:"mimeType,omitempty"`
+	Source   *RichLinkAssetSource `json:"source,omitempty"`
+	Size     *RichLinkAssetSize   `json:"size,omitempty"`
 }
 
 type RichLinkAssetSource struct {
-	URL  string `json:"url,omitempty"`
 	Data []byte `json:"data,omitempty"`
 }
 
@@ -350,31 +348,13 @@ type RichLinkAssetSize struct {
 	Height float64 `json:"height"`
 }
 
-type RichLinkVideoAsset struct {
-	HasAudio     bool          `json:"hasAudio,omitempty"`
-	YouTubeURL   string        `json:"youTubeURL,omitempty"`
-	StreamingURL string        `json:"streamingURL,omitempty"`
-	Asset        RichLinkAsset `json:"asset"`
-}
-
+// RichLink is a link preview, holding only what the bridge sends to Matrix.
 type RichLink struct {
-	OriginalURL            string              `json:"originalURL,omitempty"`
-	URL                    string              `json:"URL,omitempty"`
-	Title                  string              `json:"title,omitempty"`
-	Summary                string              `json:"summary,omitempty"`
-	SelectedText           string              `json:"selectedText,omitempty"`
-	SiteName               string              `json:"siteName,omitempty"`
-	RelatedURL             string              `json:"relatedURL,omitempty"`
-	Creator                string              `json:"creator,omitempty"`
-	CreatorFacebookProfile string              `json:"creatorFacebookProfile,omitempty"`
-	CreatorTwitterUsername string              `json:"creatorTwitterUsername,omitempty"`
-	ItemType               string              `json:"itemType,omitempty"`
-	Icon                   *RichLinkAsset      `json:"icon,omitempty"`
-	Image                  *RichLinkAsset      `json:"image,omitempty"`
-	Video                  *RichLinkVideoAsset `json:"video,omitempty"`
-	Audio                  *RichLinkAsset      `json:"audio,omitempty"`
-	Images                 []RichLinkAsset     `json:"images,omitempty"`
-	Videos                 []RichLinkAsset     `json:"videos,omitempty"`
-	StreamingVideos        []RichLinkAsset     `json:"streamingVideos,omitempty"`
-	Audios                 []RichLinkAsset     `json:"audios,omitempty"`
+	OriginalURL  string         `json:"originalURL,omitempty"`
+	URL          string         `json:"URL,omitempty"`
+	Title        string         `json:"title,omitempty"`
+	Summary      string         `json:"summary,omitempty"`
+	SelectedText string         `json:"selectedText,omitempty"`
+	ItemType     string         `json:"itemType,omitempty"`
+	Image        *RichLinkAsset `json:"image,omitempty"`
 }

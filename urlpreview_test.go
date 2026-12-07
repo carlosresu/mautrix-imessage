@@ -131,21 +131,13 @@ func TestConvertRichLinkToBeeper_UsesImageMimeTypeAndDetectsFallback(t *testing.
 
 func TestConvertRichLinkToBeeper_NilOrEmptyThumbnailDataDoesNotPanicOrUpload(t *testing.T) {
 	var uploadCalls atomic.Int32
-	var remoteFetchCalls atomic.Int32
-
-	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		remoteFetchCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer remoteSrv.Close()
-
 	portal, srv := newPreviewTestPortal(t, false, func(w http.ResponseWriter, r *http.Request) {
 		uploadCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
 	})
 	defer srv.Close()
 
-	// Regression test: Source.Data == nil with non-empty Source.URL previously panicked on ioutil.ReadAll(req.Body).
+	// Regression test: a Source without Data previously panicked.
 	preview := portal.convertRichLinkToBeeper(&imessage.RichLink{
 		OriginalURL: "https://example.com/no-data",
 		URL:         "https://example.com/no-data",
@@ -153,7 +145,6 @@ func TestConvertRichLinkToBeeper_NilOrEmptyThumbnailDataDoesNotPanicOrUpload(t *
 		Image: &imessage.RichLinkAsset{
 			MimeType: "image/jpeg",
 			Source: &imessage.RichLinkAssetSource{
-				URL:  remoteSrv.URL + "/thumb.jpg",
 				Data: nil,
 			},
 		},
@@ -182,9 +173,6 @@ func TestConvertRichLinkToBeeper_NilOrEmptyThumbnailDataDoesNotPanicOrUpload(t *
 
 	if uploadCalls.Load() != 0 {
 		t.Fatalf("expected 0 Matrix upload calls, got %d", uploadCalls.Load())
-	}
-	if remoteFetchCalls.Load() != 0 {
-		t.Fatalf("expected 0 outbound HTTP fetches to remote URL, got %d", remoteFetchCalls.Load())
 	}
 	if portal.convertRichLinkToBeeper(nil) != nil {
 		t.Fatalf("expected nil for nil RichLink")

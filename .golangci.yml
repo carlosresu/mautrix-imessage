@@ -135,8 +135,8 @@ linters:
 
       # Size limits in code that later stages rewrite. Each stage deletes its
       # own rules here; don't add new ones without naming the stage.
-      # Stage 3 splits and trims the BlueBubbles client.
-      - path: ^imessage/bluebubbles/(api|richlink)\.go$
+      # Stage 4 moves edit idempotence into the portal and deletes most of dedup.go.
+      - path: ^imessage/bluebubbles/dedup\.go$
         linters: [funlen, gocognit, nestif]
       # Stage 6 rewrites the portal, backfill and chat merging.
       - path: ^(portal|historysync|chatmerging)\.go$

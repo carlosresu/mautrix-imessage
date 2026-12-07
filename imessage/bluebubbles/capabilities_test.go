@@ -8,24 +8,21 @@ import (
 
 func TestBlueBubblesCapabilitiesMatrix(t *testing.T) {
 	fb := newFakeBridge("http://localhost:1234", "secret")
-	api, err := NewBlueBubblesConnector(fb)
-	if err != nil {
-		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
-	}
+	api := New(fb)
 	bb := api.(*blueBubbles)
 
 	bb.usingPrivateAPI.Store(false)
-	bb.supportsCustomEmojiTapbacks.Store(true)
+	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = true
 	if caps := bb.Capabilities(); caps.PrivateAPI || caps.CustomEmojiTapbacks {
 		t.Fatalf("expected no Private API features without Private API, got %+v", caps)
 	}
 	bb.usingPrivateAPI.Store(true)
-	bb.supportsCustomEmojiTapbacks.Store(false)
+	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = false
 	if caps := bb.Capabilities(); !caps.PrivateAPI || caps.CustomEmojiTapbacks {
 		t.Fatalf("expected Private API without custom emoji, got %+v", caps)
 	}
 	// With custom emoji support enabled + Private API: enabled.
-	bb.supportsCustomEmojiTapbacks.Store(true)
+	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = true
 	if !bb.Capabilities().CustomEmojiTapbacks {
 		t.Fatalf("expected SendCustomEmojiTapbacks enabled when PrivateAPI and custom emoji support are true")
 	}
@@ -34,10 +31,7 @@ func TestBlueBubblesCapabilitiesMatrix(t *testing.T) {
 func TestBlueBubblesURLSchemeValidationAndPasswordRedaction(t *testing.T) {
 	for _, badURL := range []string{"", "localhost:1234", "ftp://localhost:1234", "http://"} {
 		fb := newFakeBridge(badURL, "super-secret-pass")
-		api, err := NewBlueBubblesConnector(fb)
-		if err != nil {
-			t.Fatalf("NewBlueBubblesConnector failed: %v", err)
-		}
+		api := New(fb)
 		bb := api.(*blueBubbles)
 		if _, err := bb.apiURL("/api/v1/ping", nil); err == nil {
 			t.Fatalf("apiURL(%q) should fail without valid http(s) scheme and host", badURL)
@@ -48,10 +42,7 @@ func TestBlueBubblesURLSchemeValidationAndPasswordRedaction(t *testing.T) {
 	}
 
 	fb := newFakeBridge("http://localhost:1234", "super-secret-pass")
-	api, err := NewBlueBubblesConnector(fb)
-	if err != nil {
-		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
-	}
+	api := New(fb)
 	bb := api.(*blueBubbles)
 	redacted := bb.sanitizeError(&HTTPStatusError{
 		Method:     "GET",
@@ -73,10 +64,7 @@ func (e stubTimeoutErr) Temporary() bool { return true }
 func TestSanitizedURLTimeoutPreservesTimeoutClassification(t *testing.T) {
 	const secret = "super-secret-pass"
 	fb := newFakeBridge("http://localhost:1234", secret)
-	api, err := NewBlueBubblesConnector(fb)
-	if err != nil {
-		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
-	}
+	api := New(fb)
 	bb := api.(*blueBubbles)
 
 	raw := &url.Error{
