@@ -4055,11 +4055,17 @@ func TestPartialMessagesAreResentInFull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The update echoes an edit made from Matrix: resending the message must
+	// still record that edit as the bridge's own, so it isn't bridged back.
+	bb.echoes.expect("edit:msg-partial", "caption")
 	if err := bb.handleEvent(MessageUpdated, raw); err != nil {
 		t.Fatalf("handleEvent: %v", err)
 	}
 	if got := mustRecvMessage[*imessage.Text](t, bb); got.GUID != "msg-partial" {
 		t.Fatalf("expected a live update to resend the partial message as a Text, got %+v", got)
+	}
+	if got := fb.GetKV(imessage.LastEditKey("msg-partial")); got != strconv.FormatInt(partial.DateEdited, 10) {
+		t.Fatalf("expected the own edit to be recorded, got %q", got)
 	}
 
 	// The portal filled in the parts: it clears the marker and records the edit.

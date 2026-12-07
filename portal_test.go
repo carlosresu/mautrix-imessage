@@ -4836,6 +4836,101 @@ func TestResumedPartialMessageSkipsRedactedParts(t *testing.T) {
 	}
 }
 
+// Edge cases of resuming a partly sent message.
+func TestResumePartialMessageEdgeCases(t *testing.T) {
+	roomID := id.RoomID("!resume-edge:example.com")
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "resume_edge_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100014")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100014")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+	hdr := func(guid string) imessage.MessageHeader {
+		return imessage.MessageHeader{GUID: guid, ChatGUID: portal.GUID, Sender: imessage.Identifier{LocalID: "+15557100014", Service: "iMessage"}, Time: time.Now()}
+	}
+	setFailBody := func(body string) {
+		rec.mu.Lock()
+		rec.failBody = body
+		rec.mu.Unlock()
+	}
+	partial := func(guid string) bool { return br.DB.KV.Get(imessage.PartialMessageKey(guid)) != "" }
+
+	t.Run("caption edited before resume is replaced", func(t *testing.T) {
+		// The photo's notice fails, the caption "v1" reaches Matrix.
+		setFailBody("failed to download attachment: timeout")
+		portal.HandleiMessage(&imessage.Text{
+			MessageHeader:  hdr("msg-edit-before-resume"),
+			MessageContent: imessage.MessageContent{Body: "v1", Attachments: []imessage.Attachment{&imessage.FailedDownload{FileName: "p.jpg", Err: "timeout"}}},
+		})
+		setFailBody("")
+		if !partial("msg-edit-before-resume") {
+			t.Fatal("expected the message to be marked partial")
+		}
+		// It's edited to "v2" before the resume.
+		resume := func() *imessage.Text {
+			return &imessage.Text{
+				MessageHeader:  hdr("msg-edit-before-resume"),
+				MessageContent: imessage.MessageContent{Body: "v2", Attachments: []imessage.Attachment{&imessage.FailedDownload{FileName: "p.jpg", Err: "timeout"}}},
+				EditedAt:       9000,
+			}
+		}
+		_, editsBefore, _ := rec.counts()
+		portal.HandleiMessage(resume())
+		portal.HandleiMessage(resume())
+		rec.mu.Lock()
+		edits := append([]string(nil), rec.edits[editsBefore:]...)
+		rec.mu.Unlock()
+		if !slices.Equal(edits, []string{"v2"}) {
+			t.Fatalf("expected the stored caption to be replaced with v2 once, got %q", edits)
+		}
+		if got := portal.lastBridgedEdit("msg-edit-before-resume"); got != 9000 || partial("msg-edit-before-resume") {
+			t.Fatalf("expected the edit recorded and the mark cleared, got edit %d, partial %v", got, partial("msg-edit-before-resume"))
+		}
+	})
+
+	t.Run("caption_in_message resume sends the caption", func(t *testing.T) {
+		br.Config.Bridge.CaptionInMessage = true
+		defer func() { br.Config.Bridge.CaptionInMessage = false }()
+		// The download fails, so the notice and caption go separately; the
+		// caption doesn't reach Matrix.
+		setFailBody("hello")
+		portal.HandleiMessage(&imessage.Text{
+			MessageHeader:  hdr("msg-merged-resume"),
+			MessageContent: imessage.MessageContent{Body: "hello", Attachments: []imessage.Attachment{&imessage.FailedDownload{FileName: "p.png", Err: "timeout"}}},
+		})
+		setFailBody("")
+		msgsBefore, _, _ := rec.counts()
+		// On the resume the download works, which would merge the caption
+		// into the already stored first part.
+		file := filepath.Join(t.TempDir(), "p.png")
+		if err := os.WriteFile(file, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		portal.HandleiMessage(&imessage.Text{
+			MessageHeader:  hdr("msg-merged-resume"),
+			MessageContent: imessage.MessageContent{Body: "hello", Attachments: []imessage.Attachment{&imessage.LocalFile{FileName: "p.png", Path: file, MimeType: "image/png"}}},
+		})
+		if msgs, _, _ := rec.counts(); msgs != msgsBefore+1 {
+			t.Fatalf("expected the resume to send the caption, got %d new messages", msgs-msgsBefore)
+		}
+		if caption := br.DB.Message.GetByGUID(portal.GUID, "msg-merged-resume", 1); caption == nil || caption.MXID == "" {
+			t.Fatalf("expected the caption stored as part 1, got %+v", caption)
+		}
+		if partial("msg-merged-resume") {
+			t.Fatal("expected the mark to be cleared")
+		}
+	})
+
+	t.Run("nothing sent is not marked partial", func(t *testing.T) {
+		rec.setFailures(true, false)
+		portal.HandleiMessage(&imessage.Text{MessageHeader: hdr("msg-all-failed"), MessageContent: imessage.MessageContent{Body: "solo"}})
+		rec.setFailures(false, false)
+		if partial("msg-all-failed") {
+			t.Fatal("expected a message with no part on Matrix not to be marked partial")
+		}
+	})
+}
+
 func addTestPuppet(br *IMBridge, makeIntent func(id.UserID) *appservice.IntentAPI, handle string) {
 	mxid := id.UserID("@imessage_" + strings.TrimPrefix(handle, "+") + ":example.com")
 	br.puppets[handle] = &Puppet{

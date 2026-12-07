@@ -2528,10 +2528,13 @@ func (portal *Portal) GetReplyEvent(replyTo imessage.PartRef) (id.EventID, *even
 
 // convertContent converts text and attachments to Matrix events. With
 // caption_in_message on, a single attachment carries the text as its caption.
-func (portal *Portal) convertContent(guid string, msg *imessage.MessageContent, isAudioMessage bool, intent *appservice.IntentAPI) []*ConvertedMessage {
+// convertContent converts msg into Matrix events: one per attachment, then
+// the text. With mergeCaption, the text of a single attachment goes into the
+// attachment's event instead (caption_in_message).
+func (portal *Portal) convertContent(guid string, msg *imessage.MessageContent, isAudioMessage, mergeCaption bool, intent *appservice.IntentAPI) []*ConvertedMessage {
 	parts := portal.convertIMAttachments(guid, msg.Attachments, isAudioMessage, intent)
 	text := portal.convertIMText(guid, msg)
-	if text != nil && len(parts) == 1 && portal.bridge.Config.Bridge.CaptionInMessage && parts[0].Content.MsgType != event.MsgNotice {
+	if text != nil && len(parts) == 1 && mergeCaption && parts[0].Content.MsgType != event.MsgNotice {
 		attach := parts[0].Content
 		attach.FileName = attach.Body
 		attach.Body = text.Content.Body
@@ -2544,7 +2547,11 @@ func (portal *Portal) convertContent(guid string, msg *imessage.MessageContent, 
 }
 
 func (portal *Portal) convertiMessage(msg *imessage.Text, intent *appservice.IntentAPI) []*ConvertedMessage {
-	parts := portal.convertContent(msg.GUID, &msg.MessageContent, msg.IsAudioMessage, intent)
+	return portal.convertTextParts(msg, portal.bridge.Config.Bridge.CaptionInMessage, intent)
+}
+
+func (portal *Portal) convertTextParts(msg *imessage.Text, mergeCaption bool, intent *appservice.IntentAPI) []*ConvertedMessage {
+	parts := portal.convertContent(msg.GUID, &msg.MessageContent, msg.IsAudioMessage, mergeCaption, intent)
 	if msg.ReplyTo == nil {
 		return parts
 	}
@@ -2567,23 +2574,24 @@ func (portal *Portal) convertiMessage(msg *imessage.Text, intent *appservice.Int
 // and an error if it can't be one now but may be on a replay.
 func (portal *Portal) convertEditediMessage(msg *imessage.Edit, dbMessage *database.Message, intent *appservice.IntentAPI) ([]*ConvertedMessage, error) {
 	// When attachments and caption are bridged as separate events (caption_in_message: false,
-	// or 2+ attachments), target only the stored caption event instead of re-uploading media.
-	isSingleCombinedCaption := len(msg.Attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage
+	// 2+ attachments, or an attachment that failed when first bridged), target only the
+	// stored caption event instead of re-uploading media.
+	captionPart := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, len(msg.Attachments))
+	isSingleCombinedCaption := len(msg.Attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage && captionPart == nil
 	if len(msg.Attachments) > 0 && !isSingleCombinedCaption {
 		text := portal.convertIMText(msg.GUID, &msg.MessageContent)
 		if text == nil {
 			return nil, nil
 		}
-		captionMsg := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, len(msg.Attachments))
-		if captionMsg == nil {
+		if captionPart == nil {
 			portal.log.Debugfln("Skipping edit for %s: no stored caption part at index %d", msg.GUID, len(msg.Attachments))
 			return nil, nil
 		}
-		text.Content.SetEdit(captionMsg.MXID)
+		text.Content.SetEdit(captionPart.MXID)
 		return []*ConvertedMessage{text}, nil
 	}
 
-	parts := portal.convertContent(msg.GUID, &msg.MessageContent, false, intent)
+	parts := portal.convertContent(msg.GUID, &msg.MessageContent, false, portal.bridge.Config.Bridge.CaptionInMessage, intent)
 	if isSingleCombinedCaption && parts[0].Content.MsgType == event.MsgNotice {
 		// The attachment failed to download, read or upload, which may work
 		// on a replay.
@@ -2747,35 +2755,60 @@ func (portal *Portal) handleIMText(msg *imessage.Text) {
 	if intent == nil {
 		return
 	}
+	if partial {
+		portal.resumeIMText(msg, dbMessage, intent)
+		return
+	}
 	parts := portal.convertiMessage(msg, intent)
 	if len(parts) == 0 {
 		portal.log.Warnfln("iMessage %s doesn't contain any attachments nor text", msg.GUID)
 		return
 	}
-	if partial {
-		// Send only the parts that didn't reach Matrix before.
-		for index := range parts {
-			if stored := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, index); stored != nil && stored.MXID != "" {
-				parts[index] = nil
-			}
-		}
-	}
 	allSent := portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, dbMessage)
-	switch {
-	case !allSent:
-		portal.bridge.DB.KV.Set(imessage.PartialMessageKey(msg.GUID), "1")
-	case partial:
-		portal.bridge.DB.KV.Delete(imessage.PartialMessageKey(msg.GUID))
-	}
 	if dbMessage.MXID == "" {
+		// Nothing reached Matrix: catch-up replays it as a new message.
 		portal.log.Debugfln("Unhandled message %s", msg.GUID)
 		return
 	}
-	// A recorded edit time means the edit is fully on Matrix.
-	if allSent && msg.EditedAt > 0 {
+	if !allSent {
+		portal.bridge.DB.KV.Set(imessage.PartialMessageKey(msg.GUID), "1")
+	} else if msg.EditedAt > 0 {
+		// A recorded edit time means the edit is fully on Matrix.
 		portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)
 	}
 	portal.finishNewMessage(&msg.MessageHeader, dbMessage.MXID)
+}
+
+// resumeIMText sends the parts of a partly sent message that didn't reach
+// Matrix. Once all have, it clears the mark and brings stored parts that
+// msg's edit changed up to date.
+func (portal *Portal) resumeIMText(msg *imessage.Text, dbMessage *database.Message, intent *appservice.IntentAPI) {
+	// A message is only partly sent if it was split into several events, so
+	// the caption wasn't merged into its attachment then; don't merge it now
+	// either, or the parts wouldn't line up with the stored ones.
+	parts := portal.convertTextParts(msg, false, intent)
+	for index := range parts {
+		if stored := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, index); stored != nil && stored.MXID != "" {
+			parts[index] = nil
+		}
+	}
+	// The text, if any, is the last part.
+	hasText := portal.convertIMText(msg.GUID, &msg.MessageContent) != nil
+	textStored := hasText && len(parts) > 0 && parts[len(parts)-1] == nil
+	if !portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, dbMessage) {
+		return
+	}
+	portal.bridge.DB.KV.Delete(imessage.PartialMessageKey(msg.GUID))
+	if textStored && msg.EditedAt > 0 {
+		// The stored text may predate msg's edit: replace it, recording the
+		// edit only once that succeeds.
+		portal.handleIMEdit(&imessage.Edit{MessageHeader: msg.MessageHeader, MessageContent: msg.MessageContent, EditedAt: msg.EditedAt})
+	} else if msg.EditedAt > 0 {
+		portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)
+	}
+	if dbMessage.MXID != "" {
+		portal.finishNewMessage(&msg.MessageHeader, dbMessage.MXID)
+	}
 }
 
 // handleIMEdit bridges an edit unless its message isn't in the room (never

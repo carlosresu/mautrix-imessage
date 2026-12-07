@@ -230,6 +230,7 @@ func (bb *blueBubbles) handleMessageUpdated(data Message) error {
 	case bb.isPartial(data.GUID):
 		// Some parts never reached Matrix: send the whole message again so
 		// the portal can fill them in.
+		bb.consumeOwnEdit(data)
 		if err := bb.emitMessage(data, asNew); err != nil {
 			return err
 		}
@@ -245,6 +246,14 @@ func (bb *blueBubbles) handleMessageUpdated(data Message) error {
 	}
 	bb.emitReceiptOrDelivery(data)
 	return nil
+}
+
+// consumeOwnEdit records raw's edit if it echoes one made from Matrix, so
+// resending the message in full doesn't bridge that edit back.
+func (bb *blueBubbles) consumeOwnEdit(raw Message) {
+	if raw.DateEdited != 0 && bb.echoes.consume("edit:"+raw.GUID, raw.Text) {
+		bb.noteOwnEdit(raw.GUID, raw.DateEdited)
+	}
 }
 
 // isPartial reports whether only some parts of message guid reached Matrix.

@@ -201,6 +201,7 @@ func (bb *blueBubbles) catchUpMode(raw Message, sinceMs int64, seen bool) (conve
 	case bb.isPartial(raw.GUID):
 		// Some parts never reached Matrix: send the whole message so the
 		// portal can fill them in, whether or not it was seen or edited.
+		bb.consumeOwnEdit(raw)
 		return asNew, true
 	case raw.DateEdited == 0:
 		return asNew, raw.DateCreated >= sinceMs && !seen
