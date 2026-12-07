@@ -1,12 +1,7 @@
 package bluebubbles
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"time"
 )
@@ -17,19 +12,14 @@ import (
 func (bb *blueBubbles) SendReadReceipt(chatID, readUpTo string) error {
 	bb.log.Trace().Str("chatID", chatID).Str("readUpTo", readUpTo).Msg("SendReadReceipt")
 
-	if !bb.usingPrivateAPI.Load() {
-		bb.log.Warn().Str("chatID", chatID).Msg("The private-api isn't enabled in BlueBubbles, can't send read receipt")
-		return errors.ErrUnsupported
+	if err := bb.requirePrivateAPI("read receipt"); err != nil {
+		return err
 	}
 	if chatID == "" || bb.stopped() {
 		return nil
 	}
 
-	maxQueueAge := bb.readReceiptMaxQueueAge
-	if maxQueueAge <= 0 {
-		maxQueueAge = defaultReadReceiptMaxQueueAge
-	}
-	bb.enqueueReadReceipt(chatID, time.Now().Add(maxQueueAge))
+	bb.enqueueReadReceipt(chatID, time.Now().Add(bb.readReceiptMaxQueueAge))
 	return nil
 }
 
@@ -125,68 +115,22 @@ func (bb *blueBubbles) sendReadReceiptNow(ctx context.Context, chatID string, qu
 		bb.log.Warn().Str("chatID", chatID).Msg("Dropping expired read receipt before sending")
 		return context.DeadlineExceeded
 	}
-
-	timeout := bb.readReceiptTimeout
-	if timeout <= 0 {
-		timeout = defaultReadReceiptTimeout
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, bb.readReceiptTimeout)
 	defer cancel()
-
-	path := fmt.Sprintf("/api/v1/chat/%s/read", chatID)
-	reqURL, err := bb.apiURL(path, nil)
+	res, err := call[any](bb, apiRequest{
+		method:   http.MethodPost,
+		path:     "/api/v1/chat/" + chatID + "/read",
+		ctx:      reqCtx,
+		unlocked: true,
+		maxBody:  maxReadReceiptResponseBytes,
+	})
 	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to build read receipt URL")
 		return err
 	}
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, reqURL, nil)
-	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to create read receipt request")
-		return err
+	if res.Status != 0 && res.Status != 200 {
+		bb.log.Warn().Any("response", res).Str("chatID", chatID).Msg("Failure when marking a chat as read")
+		return statusError("mark chat as read", res.Status, res.Message)
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	// Send without holding bbRequestLock so a slow mark-as-read never stalls sends or inbound lookups.
-	response, err := bb.getHTTPClient(clientDefault).Do(req)
-	if err != nil {
-		err = bb.sanitizeError(err)
-		if ctx.Err() != nil {
-			bb.log.Debug().Err(err).Str("chatID", chatID).Msg("Read receipt request cancelled during shutdown")
-			return err
-		}
-		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to send read receipt to BlueBubbles")
-		return err
-	}
-	defer response.Body.Close()
-
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxReadReceiptResponseBytes))
-	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to read read receipt response body")
-		return err
-	}
-
-	if err := checkHTTPStatus(http.MethodPost, path, response, responseBody); err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Warn().Err(err).Int("status", response.StatusCode).Str("chatID", chatID).Msg("BlueBubbles read receipt request failed")
-		return err
-	}
-
-	if len(bytes.TrimSpace(responseBody)) > 0 {
-		var res ReadReceiptResponse
-		if err := json.Unmarshal(responseBody, &res); err != nil {
-			bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to parse read receipt response")
-			return err
-		}
-		if res.Status != 200 {
-			bb.log.Warn().Any("response", res).Str("chatID", chatID).Msg("Failure when marking a chat as read")
-			return errors.New("could not mark chat as read")
-		}
-	}
-
 	bb.log.Trace().Str("chatID", chatID).Msg("Marked a chat as Read")
 	return nil
 }

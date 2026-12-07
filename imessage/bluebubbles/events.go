@@ -10,84 +10,180 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleNewMessage")
+// BlueBubbles Socket.IO event names.
+// Ref: https://github.com/BlueBubblesApp/bluebubbles-server/blob/master/packages/server/src/server/events.ts
+const (
+	NewMessage            = "new-message"
+	MessageSendError      = "message-send-error"
+	MessageUpdated        = "updated-message"
+	ParticipantRemoved    = "participant-removed"
+	ParticipantAdded      = "participant-added"
+	ParticipantLeft       = "participant-left"
+	GroupIconChanged      = "group-icon-changed"
+	GroupIconRemoved      = "group-icon-removed"
+	ChatReadStatusChanged = "chat-read-status-changed"
+	TypingIndicator       = "typing-indicator"
+	GroupNameChanged      = "group-name-change"
+	IMessageAliasRemoved  = "imessage-alias-removed"
+)
 
-	var data Message
-	err = json.Unmarshal(rawMessage, &data)
+// wireEvent is a BlueBubbles Socket.IO event, decoded once from its payload.
+//
+//sumtype:decl
+type wireEvent interface{ isWireEvent() }
+
+type (
+	// wireNewMessage is a new message, including group changes, which
+	// BlueBubbles sends as messages with an item type.
+	wireNewMessage struct{ msg Message }
+	// wireUpdatedMessage is a delivery, read, edit or unsend of a message.
+	wireUpdatedMessage struct{ msg Message }
+	// wireSendError reports that a message the bridge sent failed.
+	wireSendError struct{ msg Message }
+	// wireChatChanged is a participant change in the message's chat.
+	wireChatChanged struct{ msg Message }
+	// wireReadStatus is the Mac's user marking a chat read or unread.
+	wireReadStatus struct{ status MessageReadResponse }
+	// wireTyping is a typing indicator.
+	wireTyping struct{ typing TypingNotification }
+	// wireIgnored is an event the bridge doesn't act on: group name and icon
+	// changes also arrive as new messages, and alias removal isn't bridged.
+	wireIgnored struct{ name string }
+)
+
+func (wireNewMessage) isWireEvent()     {}
+func (wireUpdatedMessage) isWireEvent() {}
+func (wireSendError) isWireEvent()      {}
+func (wireChatChanged) isWireEvent()    {}
+func (wireReadStatus) isWireEvent()     {}
+func (wireTyping) isWireEvent()         {}
+func (wireIgnored) isWireEvent()        {}
+
+var errUnknownEvent = errors.New("unknown BlueBubbles event")
+
+func decodeWireEvent(name string, payload json.RawMessage) (wireEvent, error) {
+	var msg Message
+	switch name {
+	case NewMessage, MessageUpdated, MessageSendError, ParticipantRemoved, ParticipantAdded, ParticipantLeft:
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			return nil, err
+		}
+	}
+	switch name {
+	case NewMessage:
+		return wireNewMessage{msg}, nil
+	case MessageUpdated:
+		return wireUpdatedMessage{msg}, nil
+	case MessageSendError:
+		return wireSendError{msg}, nil
+	case ParticipantRemoved, ParticipantAdded, ParticipantLeft:
+		return wireChatChanged{msg}, nil
+	case ChatReadStatusChanged:
+		var status MessageReadResponse
+		err := json.Unmarshal(payload, &status)
+		return wireReadStatus{status}, err
+	case TypingIndicator:
+		var typing TypingNotification
+		err := json.Unmarshal(payload, &typing)
+		return wireTyping{typing}, err
+	case GroupIconChanged, GroupIconRemoved, GroupNameChanged, IMessageAliasRemoved:
+		return wireIgnored{name}, nil
+	}
+	return nil, fmt.Errorf("%w %q", errUnknownEvent, name)
+}
+
+// handleEvent decodes and handles one Socket.IO event.
+func (bb *blueBubbles) handleEvent(name string, payload json.RawMessage) error {
+	bb.log.Trace().Str("event", name).RawJSON("payload", payload).Msg("Received BlueBubbles event")
+	evt, err := decodeWireEvent(name, payload)
 	if err != nil {
-		bb.log.Warn().Err(err).RawJSON("rawMessage", rawMessage).Str("event", "handleNewMessage").Msg("Failed to parse event data")
-		return err
+		return fmt.Errorf("failed to decode %s event: %w", name, err)
 	}
-
-	if imessage.ItemType(data.ItemType) == imessage.ItemTypeName && len(data.Chats) > 0 &&
-		bb.consumePendingGroupName(data.Chats[0].GUID, data.GroupTitle) {
-		bb.log.Debug().Str("chatGUID", data.Chats[0].GUID).Str("groupTitle", data.GroupTitle).Msg("Suppressing echo of Matrix-initiated group rename")
-		return nil
+	switch evt := evt.(type) {
+	case wireNewMessage:
+		return bb.handleNewMessage(evt.msg)
+	case wireUpdatedMessage:
+		return bb.handleMessageUpdated(evt.msg)
+	case wireSendError:
+		bb.handleMessageSendError(evt.msg)
+	case wireChatChanged:
+		return bb.handleChatChanged(evt.msg)
+	case wireReadStatus:
+		bb.handleChatReadStatusChanged(evt.status)
+	case wireTyping:
+		bb.emit(&imessage.TypingNotification{ChatGUID: evt.typing.GUID, Typing: evt.typing.Display})
+	case wireIgnored:
 	}
+	return nil
+}
 
-	message, err := bb.convertBBMessageToiMessage(data)
-
-	if err != nil {
-		bb.log.Warn().Err(err).RawJSON("rawMessage", rawMessage).Str("event", "handleNewMessage").Msg("Failed to convert message data")
-		return err
+// emit hands evt to the bridge without blocking the websocket reader.
+func (bb *blueBubbles) emit(evt imessage.Event) {
+	select {
+	case bb.events <- evt:
+	default:
+		bb.log.Warn().Type("event", evt).Msg("Incoming event buffer is full, dropping event")
 	}
+}
 
-	kind := inflightOpMessage
-	var editTS int64
-	if data.DateRetracted != 0 {
-		kind = inflightOpRetraction
-	} else if data.DateEdited != 0 {
-		kind = inflightOpEdit
-		editTS = data.DateEdited
-	}
-	if ok, err := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
-		bb.log.Warn().Err(err).Msg("Incoming message buffer is full")
-	}
-
-	if message.IsEdited || message.IsRetracted {
-		return nil // the regular message channel should handle edits and unsends updates
-	} else if message.IsRead {
-		select {
-		case bb.events <- &imessage.ReadReceipt{
+// emitReceiptOrDelivery reports that message was read or, failing that, delivered.
+func (bb *blueBubbles) emitReceiptOrDelivery(message *imessage.Message) {
+	switch {
+	case message.IsRead:
+		bb.emit(&imessage.ReadReceipt{
 			SenderGUID: message.ChatGUID,
 			IsFromMe:   !message.IsFromMe,
 			ChatGUID:   message.ChatGUID,
 			ReadUpTo:   message.GUID,
 			ReadAt:     message.ReadAt,
-		}:
-		default:
-			bb.log.Warn().Msg("Incoming message buffer is full")
-		}
-	} else if message.IsDelivered {
-		select {
-		case bb.events <- &imessage.SendMessageStatus{
+		})
+	case message.IsDelivered:
+		bb.emit(&imessage.SendMessageStatus{
 			GUID:     message.GUID,
 			ChatGUID: message.ChatGUID,
 			Status:   "delivered",
 			Service:  imessage.ParseIdentifier(message.ChatGUID).Service,
-		}:
-		default:
-			bb.log.Warn().Msg("Incoming message buffer is full")
-		}
+		})
 	}
-
-	return nil
 }
 
-func (bb *blueBubbles) handleMessageSendError(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleMessageSendError")
-
-	var data Message
-	if err = json.Unmarshal(rawMessage, &data); err != nil {
-		bb.log.Warn().Err(err).RawJSON("rawMessage", rawMessage).Str("event", "handleMessageSendError").Msg("Failed to parse message send error")
-		return err
+// messageOp classifies data for in-flight edit tracking.
+func messageOp(data Message) (inflightMessageOpKind, int64) {
+	switch {
+	case data.DateRetracted != 0:
+		return inflightOpRetraction, 0
+	case data.DateEdited != 0:
+		return inflightOpEdit, data.DateEdited
 	}
+	return inflightOpMessage, 0
+}
 
-	if data.GUID == "" || len(data.Chats) == 0 || data.Chats[0].GUID == "" {
+func (bb *blueBubbles) handleNewMessage(data Message) error {
+	if imessage.ItemType(data.ItemType) == imessage.ItemTypeName && len(data.Chats) > 0 &&
+		bb.echoes.consume("rename:"+data.Chats[0].GUID, data.GroupTitle) {
+		bb.log.Debug().Str("chatGUID", data.Chats[0].GUID).Str("groupTitle", data.GroupTitle).Msg("Suppressing echo of Matrix-initiated group rename")
 		return nil
 	}
 
+	message, err := bb.convertBBMessageToiMessage(data)
+	if err != nil {
+		return err
+	}
+	kind, editTS := messageOp(data)
+	if ok, err := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
+		bb.log.Warn().Err(err).Msg("Incoming message buffer is full")
+	}
+	// Edits and unsends are handled as messages; only plain messages carry receipts.
+	if !message.IsEdited && !message.IsRetracted {
+		bb.emitReceiptOrDelivery(message)
+	}
+	return nil
+}
+
+func (bb *blueBubbles) handleMessageSendError(data Message) {
+	if data.GUID == "" || len(data.Chats) == 0 || data.Chats[0].GUID == "" {
+		return
+	}
 	chatGUID := data.Chats[0].GUID
 	service := data.Handle.Service
 	if service == "" {
@@ -97,36 +193,21 @@ func (bb *blueBubbles) handleMessageSendError(rawMessage json.RawMessage) (err e
 	if data.Error != 0 {
 		errMsg = fmt.Sprintf("BlueBubbles failed to send message (error code %d)", data.Error)
 	}
-
-	select {
-	case bb.events <- &imessage.SendMessageStatus{
+	bb.emit(&imessage.SendMessageStatus{
 		GUID:       data.GUID,
 		ChatGUID:   chatGUID,
 		Status:     "failed",
 		Service:    service,
 		StatusCode: strconv.Itoa(data.Error),
 		Message:    errMsg,
-	}:
-	default:
-		bb.log.Warn().Msg("Incoming message status buffer is full")
-	}
-	return nil
+	})
 }
 
-func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleMessageUpdated")
-
-	var data Message
-	err = json.Unmarshal(rawMessage, &data)
-	if err != nil {
-		bb.log.Warn().Err(err).RawJSON("rawMessage", rawMessage).Str("event", "handleMessageUpdated").Msg("Failed to parse event data")
-		return err
-	}
-
+func (bb *blueBubbles) handleMessageUpdated(data Message) error {
 	isRetracted := data.DateRetracted != 0
 	isNewEdit := false
 	if data.DateEdited != 0 {
-		if bb.consumePendingEdit(data.GUID, data.Text) {
+		if bb.echoes.consume("edit:"+data.GUID, data.Text) {
 			// Echo of our own Matrix-initiated edit (arrived before HTTP response or without dateEdited in response).
 			bb.markEdited(data.GUID, data.DateEdited)
 		} else {
@@ -140,187 +221,49 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 	downloadAttachments := isNewEdit && !isRetracted && bb.shouldDownloadEditAttachments(countEffectiveAttachments(data.Attachments))
 	message, err := bb.convertBBMessageToiMessageWithOptions(data, downloadAttachments)
 	if err != nil {
-		bb.log.Warn().Err(err).RawJSON("rawMessage", rawMessage).Str("event", "handleMessageUpdated").Msg("Failed to convert message data")
 		return err
 	}
 
-	if isNewEdit || message.IsRetracted {
-		kind := inflightOpEdit
-		var editTS int64
-		if message.IsRetracted {
-			kind = inflightOpRetraction
-		} else {
-			editTS = data.DateEdited
-		}
+	if isNewEdit || isRetracted {
+		kind, editTS := messageOp(data)
 		if ok, err := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
 			bb.log.Warn().Err(err).Msg("Incoming message buffer is full")
 		}
 	}
-
-	if !message.IsRetracted {
-		if message.IsRead {
-			select {
-			case bb.events <- &imessage.ReadReceipt{
-				SenderGUID: message.ChatGUID,
-				IsFromMe:   !message.IsFromMe,
-				ChatGUID:   message.ChatGUID,
-				ReadUpTo:   message.GUID,
-				ReadAt:     message.ReadAt,
-			}:
-			default:
-				bb.log.Warn().Msg("Incoming message buffer is full")
-			}
-		} else if message.IsDelivered {
-			select {
-			case bb.events <- &imessage.SendMessageStatus{
-				GUID:     message.GUID,
-				ChatGUID: message.ChatGUID,
-				Status:   "delivered",
-				Service:  imessage.ParseIdentifier(message.ChatGUID).Service,
-			}:
-			default:
-				bb.log.Warn().Msg("Incoming message buffer is full")
-			}
-		}
+	if !isRetracted {
+		bb.emitReceiptOrDelivery(message)
 	}
-
 	return nil
 }
 
-func (bb *blueBubbles) handleParticipantRemoved(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleParticipantRemoved")
-
-	return bb.chatRoomUpdate(rawMessage, "handleParticipantRemoved")
-}
-
-func (bb *blueBubbles) handleParticipantAdded(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleParticipantAdded")
-
-	return bb.chatRoomUpdate(rawMessage, "handleParticipantAdded")
-}
-
-func (bb *blueBubbles) handleParticipantLeft(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleParticipantLeft")
-
-	return bb.chatRoomUpdate(rawMessage, "handleParticipantLeft")
-}
-
-func (bb *blueBubbles) handleGroupIconChanged(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleGroupIconChanged")
-	// BB also fires the new message event where the icon gets updated, NOP here
-	return nil
-}
-
-func (bb *blueBubbles) handleGroupIconRemoved(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleGroupIconRemoved")
-	// BB also fires the new message event where the icon gets removed, NOP here
-	return nil
-}
-
-func (bb *blueBubbles) handleGroupNameChanged(data json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("data", data).Msg("handleGroupNameChanged")
-	// BB also fires the new message event where the name gets updated, NOP here
-	return nil
-}
-
-func (bb *blueBubbles) chatRoomUpdate(rawMessage json.RawMessage, eventName string) (err error) {
-
-	var data Message
-	err = json.Unmarshal(rawMessage, &data)
-	if err != nil {
-		bb.log.Warn().Err(err).RawJSON("rawMessage", rawMessage).Str("event", eventName).Msg("Failed to parse event data")
-		return err
-	}
-
+func (bb *blueBubbles) handleChatChanged(data Message) error {
 	if len(data.Chats) == 0 || data.Chats[0].GUID == "" {
-		bb.log.Error().RawJSON("rawMessage", rawMessage).Str("event", eventName).Msg("Received chat update event without a chat GUID")
 		return errors.New("chat update event has no chat GUID")
 	}
-
-	chat, err := bb.convertBBChatToiMessageChat(data.Chats[0])
-
-	if err != nil {
-		bb.log.Warn().Err(err).RawJSON("rawMessage", rawMessage).Str("event", eventName).Msg("Failed to convert chat data")
-		return err
-	}
-
-	select {
-	case bb.events <- chat:
-	default:
-		bb.log.Warn().Msg("Incoming chat buffer is full")
-	}
-
+	bb.emit(bb.convertBBChatToiMessageChat(data.Chats[0]))
 	return nil
 }
 
-func (bb *blueBubbles) handleChatReadStatusChanged(data json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("data", data).Msg("handleChatReadStatusChanged")
-
-	var rec MessageReadResponse
-	err = json.Unmarshal(data, &rec)
-	if err != nil {
-		bb.log.Warn().Err(err).Msg("Failed to parse incoming read receipt")
-		return nil
-	}
-
+func (bb *blueBubbles) handleChatReadStatusChanged(rec MessageReadResponse) {
 	if !rec.Read || rec.ChatGUID == "" {
-		return nil
+		return
 	}
-
-	chatInfo, err := bb.getChatInfo(rec.ChatGUID)
+	chat, err := bb.getChat(rec.ChatGUID)
 	if err != nil {
-		bb.log.Warn().Err(err).Str("chatID", rec.ChatGUID).Str("event", "handleChatReadStatusChanged").Msg("Failed to fetch chat info")
-		return nil
+		return
 	}
-
-	if chatInfo.Data == nil || chatInfo.Data.LastMessage == nil {
-		bb.log.Warn().Msg("Chat info is missing last message")
-		return nil
+	if chat.LastMessage == nil {
+		bb.log.Warn().Str("chatID", rec.ChatGUID).Msg("Chat info is missing last message")
+		return
 	}
-
-	now := time.Now()
-
 	// chat-read-status-changed fires when the local BlueBubbles user marks a chat read/unread.
-	receipt := imessage.ReadReceipt{
+	now := time.Now()
+	bb.emit(&imessage.ReadReceipt{
 		SenderGUID:     rec.ChatGUID,
 		IsFromMe:       true,
 		ChatGUID:       rec.ChatGUID,
-		ReadUpTo:       chatInfo.Data.LastMessage.GUID,
+		ReadUpTo:       chat.LastMessage.GUID,
 		ReadAt:         now,
 		JSONUnixReadAt: timeToFloat(now),
-	}
-
-	select {
-	case bb.events <- &receipt:
-	default:
-		bb.log.Warn().Msg("Incoming receipt buffer is full")
-	}
-	return nil
-}
-
-func (bb *blueBubbles) handleTypingIndicator(data json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("data", data).Msg("handleTypingIndicator")
-
-	var typingNotification TypingNotification
-	err = json.Unmarshal(data, &typingNotification)
-	if err != nil {
-		return err
-	}
-
-	notif := imessage.TypingNotification{
-		ChatGUID: typingNotification.GUID,
-		Typing:   typingNotification.Display,
-	}
-
-	select {
-	case bb.events <- &notif:
-	default:
-		bb.log.Warn().Msg("Incoming typing notification buffer is full")
-	}
-	return nil
-}
-
-func (bb *blueBubbles) handleIMessageAliasRemoved(data json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("data", data).Msg("handleIMessageAliasRemoved")
-	return ErrNotImplemented
+	})
 }

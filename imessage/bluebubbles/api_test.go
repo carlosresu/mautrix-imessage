@@ -243,7 +243,7 @@ func TestConvertBBMessageEdgeCases(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/attachment/att-ok":
-			_ = json.NewEncoder(w).Encode(AttachmentResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
 				Status: 200,
 				Data:   Attachment{GUID: "att-ok", TransferName: "photo.jpg", MimeType: "image/jpeg"},
 			})
@@ -389,7 +389,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 			_, gotHasSubject = r.MultipartForm.Value["subject"]
 			gotSubject = r.FormValue("subject")
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(SendTextResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data:   Message{GUID: "att-msg-1", DateCreated: 1700000000000},
 			})
@@ -397,7 +397,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 			mu.Lock()
 			textMessageCalls++
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(SendTextResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data:   Message{GUID: "txt-msg-1", DateCreated: 1700000000000},
 			})
@@ -416,7 +416,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 			mu.Lock()
 			gotCreateGroupReq = req
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(CreateChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Chat]{
 				Status: 200,
 				Data:   Chat{GUID: "iMessage;+;chat999", GroupID: "grp-999"},
 			})
@@ -435,7 +435,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 			mu.Lock()
 			gotReactionRequests = append(gotReactionRequests, req)
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(SendReactionResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data:   Message{GUID: "react-guid-1", DateCreated: 1700000000000},
 			})
@@ -553,7 +553,7 @@ func TestHTTPStatusErrorsAndBasePathURL(t *testing.T) {
 			_, _ = w.Write([]byte("internal server error"))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+		_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 	}))
 	defer srv.Close()
 
@@ -561,8 +561,7 @@ func TestHTTPStatusErrorsAndBasePathURL(t *testing.T) {
 	if err := bb.RefreshContactList(); err != nil {
 		t.Fatalf("expected base path '/bb' to be preserved, got error: %v", err)
 	}
-	var info ServerInfoResponse
-	if err := bb.apiGet("/api/v1/server/info", nil, &info); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+	if _, err := bb.fetchServerInfo(); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("expected HTTP 500 error, got %v", err)
 	}
 }
@@ -575,11 +574,11 @@ func TestWebSocketHandshakeEventsAndReconnect(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/server/info":
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{Status: 200, Data: ServerInfo{PrivateAPI: true}})
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{Status: 200, Data: ServerInfo{PrivateAPI: true}})
 		case "/api/v1/contact":
-			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 		case "/api/v1/chat/iMessage;-;+15551234567":
-			_ = json.NewEncoder(w).Encode(ChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[*Chat]{
 				Status: 200,
 				Data: &Chat{
 					GUID:        "iMessage;-;+15551234567",
@@ -723,9 +722,9 @@ func TestWebSocketNamespaceRejectionAndTimeout(t *testing.T) {
 	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/server/info":
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{Status: 200, Data: ServerInfo{PrivateAPI: true}})
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{Status: 200, Data: ServerInfo{PrivateAPI: true}})
 		case "/api/v1/contact":
-			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 		case "/socket.io/":
 			ws, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -754,9 +753,9 @@ func TestWebSocketNamespaceRejectionAndTimeout(t *testing.T) {
 	silentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/server/info":
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{Status: 200, Data: ServerInfo{PrivateAPI: true}})
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{Status: 200, Data: ServerInfo{PrivateAPI: true}})
 		case "/api/v1/contact":
-			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 		case "/socket.io/":
 			ws, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -797,11 +796,11 @@ func TestReconnectPrivateAPIRaceAndTransientError(t *testing.T) {
 				_, _ = w.Write([]byte("temporary failure"))
 				return
 			}
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{Status: 200, Data: ServerInfo{PrivateAPI: true}})
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{Status: 200, Data: ServerInfo{PrivateAPI: true}})
 		case "/api/v1/contact":
-			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 		case "/api/v1/message/text":
-			_ = json.NewEncoder(w).Encode(SendTextResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data:   Message{GUID: "m-1", DateCreated: 1700000000000},
 			})
@@ -892,7 +891,7 @@ func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
 	editPayload := json.RawMessage(fmt.Sprintf(`{"guid":"ed-drop","text":"updated text","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":"iMessage;-;+15551234567"}]}`, baseMs, baseMs+5000))
 
 	// First attempt drops because messageChan is full; must NOT mark edit timestamp as processed.
-	if err := bb.handleMessageUpdated(editPayload); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("handleMessageUpdated failed: %v", err)
 	}
 
@@ -902,7 +901,7 @@ func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
 	}
 
 	// Repeat of the exact same edit update must now succeed and enqueue.
-	if err := bb.handleMessageUpdated(editPayload); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("second handleMessageUpdated failed: %v", err)
 	}
 	select {
@@ -916,7 +915,7 @@ func TestDroppedEditNotSuppressedWhenBufferFull(t *testing.T) {
 	}
 
 	// A 3rd identical edit update after successful enqueue SHOULD now be deduplicated.
-	if err := bb.handleMessageUpdated(editPayload); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("third handleMessageUpdated failed: %v", err)
 	}
 	select {
@@ -933,7 +932,7 @@ func TestEditMessageSuppressesOwnEcho(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(EditMessageResponse{
+		_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 			Status: 200,
 			Data: Message{
 				GUID:        "msg-edit-1",
@@ -956,7 +955,7 @@ func TestEditMessageSuppressesOwnEcho(t *testing.T) {
 
 	// BlueBubbles echoes back an updated-message event with the same dateEdited: must NOT emit to messageChan.
 	sameEcho := json.RawMessage(fmt.Sprintf(`{"guid":"msg-edit-1","isFromMe":true,"text":"fixed typo","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":"iMessage;-;+15551234567"}]}`, baseMs, baseMs+10000))
-	if err := bb.handleMessageUpdated(sameEcho); err != nil {
+	if err := bb.handleEvent(MessageUpdated, sameEcho); err != nil {
 		t.Fatalf("handleMessageUpdated echo failed: %v", err)
 	}
 	select {
@@ -967,7 +966,7 @@ func TestEditMessageSuppressesOwnEcho(t *testing.T) {
 
 	// A subsequent edit from another Apple device with a newer dateEdited SHOULD still be bridged.
 	newerEdit := json.RawMessage(fmt.Sprintf(`{"guid":"msg-edit-1","isFromMe":true,"text":"edited again on phone","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":"iMessage;-;+15551234567"}]}`, baseMs, baseMs+20000))
-	if err := bb.handleMessageUpdated(newerEdit); err != nil {
+	if err := bb.handleEvent(MessageUpdated, newerEdit); err != nil {
 		t.Fatalf("handleMessageUpdated newer edit failed: %v", err)
 	}
 	select {
@@ -992,11 +991,11 @@ func TestEditMessageSuppressesEchoWithoutDateEditedAndBeforeHTTPResponse(t *test
 			if triggerEarlyEcho.Load() {
 				// Simulate WebSocket updated-message arriving BEFORE the HTTP response returns.
 				earlyEcho := json.RawMessage(fmt.Sprintf(`{"guid":"msg-early","isFromMe":true,"text":"early edit","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":"iMessage;-;+15551234567"}]}`, baseMs, baseMs+30000))
-				if err := bb.handleMessageUpdated(earlyEcho); err != nil {
+				if err := bb.handleEvent(MessageUpdated, earlyEcho); err != nil {
 					t.Errorf("early handleMessageUpdated failed: %v", err)
 				}
 			}
-			_ = json.NewEncoder(w).Encode(EditMessageResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data: Message{
 					GUID:        "msg-early",
@@ -1009,7 +1008,7 @@ func TestEditMessageSuppressesEchoWithoutDateEditedAndBeforeHTTPResponse(t *test
 			})
 		case "/api/v1/message/msg-no-ts/edit":
 			// Simulate older server omitting dateEdited in HTTP response.
-			_ = json.NewEncoder(w).Encode(EditMessageResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data: Message{
 					GUID:        "msg-no-ts",
@@ -1045,7 +1044,7 @@ func TestEditMessageSuppressesEchoWithoutDateEditedAndBeforeHTTPResponse(t *test
 		t.Fatalf("EditMessage no-ts failed: %v", err)
 	}
 	noTsEcho := json.RawMessage(fmt.Sprintf(`{"guid":"msg-no-ts","isFromMe":true,"text":"no ts edit","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":"iMessage;-;+15551234567"}]}`, baseMs, baseMs+40000))
-	if err := bb.handleMessageUpdated(noTsEcho); err != nil {
+	if err := bb.handleEvent(MessageUpdated, noTsEcho); err != nil {
 		t.Fatalf("handleMessageUpdated no-ts echo failed: %v", err)
 	}
 	select {
@@ -1092,7 +1091,7 @@ func TestCredentialSanitizationInErrors(t *testing.T) {
 	assertNoSecret("SendMessage", err)
 	_, err = bb.SendFile("iMessage;-;+15551234567", "", "test.txt", tmpFile, "", 0, "text/plain", false, nil)
 	assertNoSecret("SendFile", err)
-	_, err = bb.downloadAttachment("att-1")
+	_, err = bb.downloadAttachment("att-1", nil)
 	assertNoSecret("downloadAttachment", err)
 	_, err = bb.connectToWebSocket()
 	assertNoSecret("connectToWebSocket", err)
@@ -1102,7 +1101,7 @@ func TestResolveIdentifierFirstContact404AndErrorPropagation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/handle/+15551112222":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15551112222", Service: "SMS"},
 			})
@@ -1140,7 +1139,7 @@ func TestSendTimeoutUsesSendClientAndPreservesUncertainty(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/message/text" {
 			time.Sleep(80 * time.Millisecond)
-			_ = json.NewEncoder(w).Encode(SendTextResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data:   Message{GUID: "slow-msg-1", DateCreated: 1700000000000},
 			})
@@ -1195,7 +1194,7 @@ func TestUpdatedMessageStatusDoesNotDownloadAttachments(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"attachments": [{"guid": "att-1", "transferName": "pic.jpg", "mimeType": "image/jpeg"}]
 	}`)
-	if err := bb.handleMessageUpdated(deliveredWithAttachment); err != nil {
+	if err := bb.handleEvent(MessageUpdated, deliveredWithAttachment); err != nil {
 		t.Fatalf("handleMessageUpdated failed: %v", err)
 	}
 	if attachmentRequests.Load() != 0 {
@@ -1221,7 +1220,7 @@ func TestHealthReportingAndHelperDisconnected(t *testing.T) {
 		switch mode.Load() {
 		case 0:
 			helperTrue := true
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{
 				Status: 200,
 				Data: ServerInfo{
 					ServerVersion:   "1.9.7",
@@ -1233,7 +1232,7 @@ func TestHealthReportingAndHelperDisconnected(t *testing.T) {
 			})
 		case 1:
 			helperFalse := false
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{
 				Status: 200,
 				Data: ServerInfo{
 					ServerVersion:   "1.9.7",
@@ -1292,14 +1291,14 @@ func TestReconnectCatchUpSync(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/server/info":
 			helperTrue := true
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{
 				Status: 200,
 				Data:   ServerInfo{PrivateAPI: true, HelperConnected: &helperTrue, ServerVersion: "1.9.7"},
 			})
 		case "/api/v1/contact":
-			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 		case "/api/v1/chat/query":
-			_ = json.NewEncoder(w).Encode(ChatQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Chat]{
 				Status: 200,
 				Data: []Chat{
 					{GUID: "iMessage;-;+15551111111", LastMessage: &Message{GUID: "msg-missed-2", DateCreated: nowMs}},
@@ -1309,7 +1308,7 @@ func TestReconnectCatchUpSync(t *testing.T) {
 			})
 		case "/api/v1/chat/iMessage;-;+15551111111/message":
 			// Returned in DESC order (newest first), as BlueBubbles does.
-			_ = json.NewEncoder(w).Encode(MessageQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
 				Status: 200,
 				Data: []Message{
 					{
@@ -1337,7 +1336,7 @@ func TestReconnectCatchUpSync(t *testing.T) {
 				Metadata: PageMetadata{Total: 3, Limit: 100, Offset: 0, Count: 3},
 			})
 		case "/api/v1/chat/any;-;+15552222222/message":
-			_ = json.NewEncoder(w).Encode(MessageQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
 				Status: 200,
 				Data: []Message{
 					{
@@ -1354,7 +1353,7 @@ func TestReconnectCatchUpSync(t *testing.T) {
 			http.NotFound(w, r)
 		case "/api/v1/attachment/att-missed":
 			missedAttachmentDownloads.Add(1)
-			_ = json.NewEncoder(w).Encode(AttachmentResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
 				Status: 200,
 				Data:   Attachment{GUID: "att-missed", TransferName: "doc.txt", MimeType: "text/plain"},
 			})
@@ -1468,7 +1467,7 @@ func TestBackfillQueriesIncludeChatAndFallback(t *testing.T) {
 			if call == 1 {
 				// Intentionally omit `chats` on returned messages to verify chatID fallback,
 				// and return Total > Count with Limit=0 to verify pagination loop guard.
-				_ = json.NewEncoder(w).Encode(MessageQueryResponse{
+				_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
 					Status: 200,
 					Data: []Message{
 						{GUID: "m-2", DateCreated: 1700000002000, Text: "second", Handle: Handle{Address: "+15551234567", Service: "iMessage"}},
@@ -1510,17 +1509,17 @@ func TestSequoiaAnyChatResolution(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/handle/+15551112222":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15551112222", Service: "iMessage"},
 			})
 		case "/api/v1/chat/any;-;+15551112222":
-			_ = json.NewEncoder(w).Encode(ChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[*Chat]{
 				Status: 200,
 				Data:   &Chat{GUID: "any;-;+15551112222"},
 			})
 		case "/api/v1/handle/+15553334444":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15553334444", Service: "RCS"},
 			})
@@ -1563,17 +1562,17 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 			mu.Lock()
 			_ = json.NewDecoder(r.Body).Decode(&gotRename)
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(GenericResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/chat/iMessage;+;chat123/participant/add":
 			mu.Lock()
 			_ = json.NewDecoder(r.Body).Decode(&gotAdded)
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(GenericResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/chat/iMessage;+;chat123/participant/remove":
 			mu.Lock()
 			_ = json.NewDecoder(r.Body).Decode(&gotRemoved)
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(GenericResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/chat/iMessage;+;chat123/icon":
 			_, fh, err := r.FormFile("icon")
 			if err != nil {
@@ -1583,17 +1582,17 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 			mu.Lock()
 			gotIconName = fh.Filename
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(GenericResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/chat/iMessage;+;chat123/icon":
 			mu.Lock()
 			gotIconDeleted = true
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(GenericResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/chat/iMessage;+;chat123/leave":
 			mu.Lock()
 			gotLeft = true
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(GenericResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -1632,7 +1631,7 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 		t.Fatalf("unexpected rename payload: %+v", gotRename)
 	}
 	renameEcho := json.RawMessage(`{"guid":"rn-1","itemType":2,"groupTitle":"Weekend Trip","dateCreated":1700000000000,"chats":[{"guid":"iMessage;+;chat123"}]}`)
-	if err := bb.handleNewMessage(renameEcho); err != nil {
+	if err := bb.handleEvent(NewMessage, renameEcho); err != nil {
 		t.Fatalf("handleNewMessage rename echo failed: %v", err)
 	}
 	select {
@@ -1643,7 +1642,7 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 
 	// Another rename from iMessage should still come through
 	remoteRename := json.RawMessage(`{"guid":"rn-2","itemType":2,"groupTitle":"Beach Trip","dateCreated":1700000001000,"chats":[{"guid":"iMessage;+;chat123"}]}`)
-	if err := bb.handleNewMessage(remoteRename); err != nil {
+	if err := bb.handleEvent(NewMessage, remoteRename); err != nil {
 		t.Fatalf("handleNewMessage remote rename failed: %v", err)
 	}
 	select {
@@ -1701,7 +1700,7 @@ func TestReconnectCatchUpRecoversPreWindowRetraction(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/chat/query":
-			_ = json.NewEncoder(w).Encode(ChatQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Chat]{
 				Status: 200,
 				Data: []Chat{
 					{
@@ -1731,13 +1730,13 @@ func TestReconnectCatchUpRecoversPreWindowRetraction(t *testing.T) {
 		case "/api/v1/chat/iMessage;-;+15551000001/message":
 			// Query uses 20m lookback, so the 2-hour-old message is not returned here;
 			// catch-up must still discover it via chat.LastMessage.
-			_ = json.NewEncoder(w).Encode(MessageQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
 				Status:   200,
 				Data:     []Message{},
 				Metadata: PageMetadata{Total: 0, Limit: 100, Offset: 0, Count: 0},
 			})
 		case "/api/v1/chat/iMessage;-;+15551000002/message":
-			_ = json.NewEncoder(w).Encode(MessageQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
 				Status: 200,
 				Data: []Message{
 					{
@@ -1799,22 +1798,22 @@ func TestCreateGroupPreservesSMSServiceThroughAnyChat(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/handle/+15551111111":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15551111111", Service: "SMS"},
 			})
 		case "/api/v1/chat/any;-;+15551111111":
-			_ = json.NewEncoder(w).Encode(ChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[*Chat]{
 				Status: 200,
 				Data:   &Chat{GUID: "any;-;+15551111111"},
 			})
 		case "/api/v1/handle/+15552222222":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15552222222", Service: "iMessage"},
 			})
 		case "/api/v1/handle/+15553333333":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15553333333", Service: "SMS"},
 			})
@@ -1824,7 +1823,7 @@ func TestCreateGroupPreservesSMSServiceThroughAnyChat(t *testing.T) {
 			mu.Lock()
 			gotCreate = append(gotCreate, req)
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(CreateChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Chat]{
 				Status: 200,
 				Data:   Chat{GUID: "SMS;+;chat777", GroupID: "grp-777"},
 			})
@@ -1898,7 +1897,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"attachments": [{"guid": "att-1", "transferName": "pic.jpg", "mimeType": "image/jpeg"}]
 	}`, baseMs, edit1TS))
-	if err := bb1.handleMessageUpdated(initialEdit); err != nil {
+	if err := bb1.handleEvent(MessageUpdated, initialEdit); err != nil {
 		t.Fatalf("bb1.handleMessageUpdated failed: %v", err)
 	}
 	select {
@@ -1924,7 +1923,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	bb2 := api2.(*blueBubbles)
-	if err := bb2.handleMessageUpdated(initialEdit); err != nil {
+	if err := bb2.handleEvent(MessageUpdated, initialEdit); err != nil {
 		t.Fatalf("bb2.handleMessageUpdated retry after crash failed: %v", err)
 	}
 	select {
@@ -1938,7 +1937,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 
 	// Failed Matrix send must clear inflight state so a subsequent retry still works even without restart.
 	bb2.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-persist-1", "", false)
-	if err := bb2.handleMessageUpdated(initialEdit); err != nil {
+	if err := bb2.handleEvent(MessageUpdated, initialEdit); err != nil {
 		t.Fatalf("bb2.handleMessageUpdated retry after failure failed: %v", err)
 	}
 	select {
@@ -1972,7 +1971,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"attachments": [{"guid": "att-1", "transferName": "pic.jpg", "mimeType": "image/jpeg"}]
 	}`, baseMs, edit1TS, read1TS))
-	if err := bb3.handleMessageUpdated(postRestartRead); err != nil {
+	if err := bb3.handleEvent(MessageUpdated, postRestartRead); err != nil {
 		t.Fatalf("bb3.handleMessageUpdated failed: %v", err)
 	}
 	select {
@@ -2002,7 +2001,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 		"dateDelivered": %d,
 		"chats": [{"guid": "iMessage;-;+15551234567"}]
 	}`, baseMs, edit2TS, delivered2TS))
-	if err := bb3.handleMessageUpdated(newerEditWithDelivered); err != nil {
+	if err := bb3.handleEvent(MessageUpdated, newerEditWithDelivered); err != nil {
 		t.Fatalf("bb3.handleMessageUpdated newer edit failed: %v", err)
 	}
 	select {
@@ -2032,7 +2031,7 @@ func TestEditedMessagePersistsAcrossRestartAndPreservesReceipts(t *testing.T) {
 		"dateRetracted": %d,
 		"chats": [{"guid": "iMessage;-;+15551234567"}]
 	}`, baseMs, edit2TS, retractTS))
-	if err := bb3.handleMessageUpdated(retractUpdate); err != nil {
+	if err := bb3.handleEvent(MessageUpdated, retractUpdate); err != nil {
 		t.Fatalf("bb3.handleMessageUpdated retract failed: %v", err)
 	}
 	<-bb3.MessageChan()
@@ -2047,12 +2046,12 @@ func TestHealthAndAnyChatLookupDoNotBlockOnRequestLock(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/server/info":
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{
 				Status: 200,
 				Data:   ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true, HelperConnected: &helperTrue},
 			})
 		case "/api/v1/chat/any;-;+15551112222":
-			_ = json.NewEncoder(w).Encode(ChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[*Chat]{
 				Status: 200,
 				Data:   &Chat{GUID: "any;-;+15551112222"},
 			})
@@ -2103,7 +2102,7 @@ func TestQueryChatsPaginationGuardAndFullPreLookbackFetch(t *testing.T) {
 				http.Error(w, "loop", http.StatusInternalServerError)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(ChatQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Chat]{
 				Status: 200,
 				Data: []Chat{
 					{
@@ -2120,14 +2119,14 @@ func TestQueryChatsPaginationGuardAndFullPreLookbackFetch(t *testing.T) {
 				Metadata: PageMetadata{Total: 50, Limit: 0, Offset: 0, Count: 1},
 			})
 		case "/api/v1/chat/iMessage;-;+15554445555/message":
-			_ = json.NewEncoder(w).Encode(MessageQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
 				Status:   200,
 				Data:     []Message{},
 				Metadata: PageMetadata{Total: 0, Limit: 100, Offset: 0, Count: 0},
 			})
 		case "/api/v1/message/old-edited-last":
 			fullMsgFetched.Store(true)
-			_ = json.NewEncoder(w).Encode(MessageResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data: Message{
 					GUID:        "old-edited-last",
@@ -2189,10 +2188,10 @@ func TestAckingEditADoesNotPersistQueuedEditB(t *testing.T) {
 	}`, baseMs, editBTS))
 
 	// Enqueue both edit A and edit B before either is acknowledged by Matrix.
-	if err := bb1.handleMessageUpdated(editA); err != nil {
+	if err := bb1.handleEvent(MessageUpdated, editA); err != nil {
 		t.Fatalf("handleMessageUpdated A failed: %v", err)
 	}
-	if err := bb1.handleMessageUpdated(editB); err != nil {
+	if err := bb1.handleEvent(MessageUpdated, editB); err != nil {
 		t.Fatalf("handleMessageUpdated B failed: %v", err)
 	}
 	msgA := <-bb1.MessageChan()
@@ -2214,7 +2213,7 @@ func TestAckingEditADoesNotPersistQueuedEditB(t *testing.T) {
 	}
 	bb2 := api2.(*blueBubbles)
 
-	if err := bb2.handleMessageUpdated(editA); err != nil {
+	if err := bb2.handleEvent(MessageUpdated, editA); err != nil {
 		t.Fatalf("bb2 handleMessageUpdated A failed: %v", err)
 	}
 	select {
@@ -2223,7 +2222,7 @@ func TestAckingEditADoesNotPersistQueuedEditB(t *testing.T) {
 	default:
 	}
 
-	if err := bb2.handleMessageUpdated(editB); err != nil {
+	if err := bb2.handleEvent(MessageUpdated, editB); err != nil {
 		t.Fatalf("bb2 handleMessageUpdated B failed: %v", err)
 	}
 	select {
@@ -2241,7 +2240,7 @@ func TestCustomEmojiTapbacksConfigAndServerVersionHelper(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/server/info":
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{
 				Status: 200,
 				Data:   ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true},
 			})
@@ -2249,7 +2248,7 @@ func TestCustomEmojiTapbacksConfigAndServerVersionHelper(t *testing.T) {
 			var req SendReactionRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			gotReactions = append(gotReactions, req)
-			_ = json.NewEncoder(w).Encode(SendReactionResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data:   Message{GUID: "react-1", DateCreated: 1700000000000},
 			})
@@ -2337,7 +2336,7 @@ func TestReconnectCatchUpEarlyStopBoundsChatPagination(t *testing.T) {
 		switch req.Offset {
 		case 0:
 			// Page 1: active recent chat + quiet chat 1h ago (both within 24h scan window -> fetch page 2)
-			_ = json.NewEncoder(w).Encode(ChatQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Chat]{
 				Status: 200,
 				Data: []Chat{
 					{
@@ -2354,7 +2353,7 @@ func TestReconnectCatchUpEarlyStopBoundsChatPagination(t *testing.T) {
 		case 2:
 			// Page 2: quiet chat created 2h ago whose LastMessage was retracted during disconnect,
 			// followed by an old chat created 48h ago (past 24h scan window -> early stop!).
-			_ = json.NewEncoder(w).Encode(ChatQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Chat]{
 				Status: 200,
 				Data: []Chat{
 					{
@@ -2481,7 +2480,7 @@ func TestEditKVCleanupPrunesExpiredEntries(t *testing.T) {
 		"dateRead": %d,
 		"chats": [{"guid": "iMessage;-;+15551234567"}]
 	}`, expiredTS-1000, expiredTS, now.UnixMilli()))
-	if err := bb.handleMessageUpdated(lateRead); err != nil {
+	if err := bb.handleEvent(MessageUpdated, lateRead); err != nil {
 		t.Fatalf("handleMessageUpdated for pruned edit failed: %v", err)
 	}
 	select {
@@ -2508,7 +2507,7 @@ func TestReconnectCatchUpRecoversEditDuring31DayDisconnect(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/chat/iMessage;-;+15558889999/message" {
-			_ = json.NewEncoder(w).Encode(MessageQueryResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
 				Status: 200,
 				Data: []Message{
 					{
@@ -2564,7 +2563,7 @@ func TestReconnectCatchUpRecoversEditDuring31DayDisconnect(t *testing.T) {
 		"dateEdited": %d,
 		"chats": [{"guid": "iMessage;-;+15558889999"}]
 	}`, createdMs, editedMs))
-	if err := bb.handleMessageUpdated(unsolicitedOld); err != nil {
+	if err := bb.handleEvent(MessageUpdated, unsolicitedOld); err != nil {
 		t.Fatalf("handleMessageUpdated failed: %v", err)
 	}
 	select {
@@ -2615,15 +2614,15 @@ func TestSendReadReceiptAsyncDoesNotBlockSendsOrMetadataLookups(t *testing.T) {
 			case <-r.Context().Done():
 				return
 			}
-			_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 			close(readFinished)
 		case "/api/v1/message/text":
-			_ = json.NewEncoder(w).Encode(SendTextResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data:   Message{GUID: "sent-during-stall", DateCreated: time.Now().UnixMilli(), Chats: []Chat{{GUID: "iMessage;-;+15551234567"}}},
 			})
 		case "/api/v1/chat/iMessage;-;+15551234567":
-			_ = json.NewEncoder(w).Encode(ChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[*Chat]{
 				Status: 200,
 				Data: &Chat{
 					GUID:        "iMessage;-;+15551234567",
@@ -2727,7 +2726,7 @@ func TestSendReadReceiptCoalescingAndDeadlineUpdate(t *testing.T) {
 		receivedPaths = append(receivedPaths, r.URL.Path)
 		count := len(receivedPaths)
 		mu.Unlock()
-		_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+		_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 		if count == 3 {
 			close(allDone)
 		}
@@ -2864,7 +2863,7 @@ func TestSendReadReceiptDeadlineAndExpiredDrop(t *testing.T) {
 			// Verify fast still gets its own per-request timeout after slow timed out.
 			time.Sleep(30 * time.Millisecond)
 		}
-		_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+		_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 		close(fastDone)
 	}))
 	defer srv.Close()
@@ -3012,12 +3011,12 @@ func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/server/info":
-			_ = json.NewEncoder(w).Encode(ServerInfoResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[ServerInfo]{
 				Status: 200,
 				Data:   ServerInfo{PrivateAPI: true, ServerVersion: "1.9.7"},
 			})
 		case "/api/v1/contact":
-			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 		case "/socket.io/":
 			ws, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -3033,14 +3032,14 @@ func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
 				}
 			}
 		case "/api/v1/chat/iMessage;-;chat-1/read":
-			_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 			close(firstReadDone)
 		case "/api/v1/chat/iMessage;-;chat-2/read":
 			close(secondReadStarted)
 			<-r.Context().Done()
 			close(secondReadCancelled)
 		case "/api/v1/chat/iMessage;-;chat-restarted/read":
-			_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: 200, Message: "ok"})
 			close(restartedReadDone)
 		default:
 			http.NotFound(w, r)
@@ -3131,10 +3130,10 @@ func TestRejectEmptyChatGUID(t *testing.T) {
 
 	// handleNewMessage and handleMessageUpdated propagate the rejection without enqueueing.
 	emptyChatPayload := json.RawMessage(`{"guid":"msg-empty-guid","text":"hi","dateCreated":1700000000000,"chats":[{"guid":""}]}`)
-	if err := bb.handleNewMessage(emptyChatPayload); err == nil {
+	if err := bb.handleEvent(NewMessage, emptyChatPayload); err == nil {
 		t.Fatal("expected handleNewMessage error when Chats[0].GUID is empty")
 	}
-	if err := bb.handleMessageUpdated(emptyChatPayload); err == nil {
+	if err := bb.handleEvent(MessageUpdated, emptyChatPayload); err == nil {
 		t.Fatal("expected handleMessageUpdated error when Chats[0].GUID is empty")
 	}
 	select {
@@ -3144,10 +3143,10 @@ func TestRejectEmptyChatGUID(t *testing.T) {
 	}
 
 	// 2) handleMessageSendError ignores missing Chats and empty Chats[0].GUID.
-	if err := bb.handleMessageSendError(json.RawMessage(`{"guid":"err-1","error":22,"chats":[]}`)); err != nil {
+	if err := bb.handleEvent(MessageSendError, json.RawMessage(`{"guid":"err-1","error":22,"chats":[]}`)); err != nil {
 		t.Fatalf("expected nil error for empty Chats in handleMessageSendError, got %v", err)
 	}
-	if err := bb.handleMessageSendError(json.RawMessage(`{"guid":"err-2","error":22,"chats":[{"guid":""}]}`)); err != nil {
+	if err := bb.handleEvent(MessageSendError, json.RawMessage(`{"guid":"err-2","error":22,"chats":[{"guid":""}]}`)); err != nil {
 		t.Fatalf("expected nil error for empty Chats[0].GUID in handleMessageSendError, got %v", err)
 	}
 	select {
@@ -3156,7 +3155,7 @@ func TestRejectEmptyChatGUID(t *testing.T) {
 	default:
 	}
 	// Sanity check: non-empty Chats[0].GUID still produces a failed status.
-	if err := bb.handleMessageSendError(json.RawMessage(`{"guid":"err-3","error":22,"chats":[{"guid":"iMessage;-;+15551234567"}]}`)); err != nil {
+	if err := bb.handleEvent(MessageSendError, json.RawMessage(`{"guid":"err-3","error":22,"chats":[{"guid":"iMessage;-;+15551234567"}]}`)); err != nil {
 		t.Fatalf("handleMessageSendError with valid chat GUID failed: %v", err)
 	}
 	select {
@@ -3169,10 +3168,10 @@ func TestRejectEmptyChatGUID(t *testing.T) {
 	}
 
 	// 3) chatRoomUpdate rejects empty Chats and empty Chats[0].GUID.
-	if err := bb.chatRoomUpdate(json.RawMessage(`{"chats":[]}`), "handleParticipantAdded"); err == nil {
+	if err := bb.handleEvent(ParticipantAdded, json.RawMessage(`{"chats":[]}`)); err == nil {
 		t.Fatal("expected error from chatRoomUpdate when Chats is empty")
 	}
-	if err := bb.chatRoomUpdate(json.RawMessage(`{"chats":[{"guid":""}]}`), "handleParticipantAdded"); err == nil {
+	if err := bb.handleEvent(ParticipantAdded, json.RawMessage(`{"chats":[{"guid":""}]}`)); err == nil {
 		t.Fatal("expected error from chatRoomUpdate when Chats[0].GUID is empty")
 	}
 	select {
@@ -3192,7 +3191,7 @@ func TestSendCustomEmojiTapbackValidation(t *testing.T) {
 			}
 			requests = append(requests, req)
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(SendReactionResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 				Status: 200,
 				Data: Message{
 					GUID:        "react-guid",
@@ -3397,7 +3396,7 @@ func TestRefreshContactListSerializedAndConcurrentReads(t *testing.T) {
 		if n == 1 {
 			close(firstStarted)
 			<-releaseFirst
-			_ = json.NewEncoder(w).Encode(ContactResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{
 				Status: 200,
 				Data: []Contact{{
 					ID:           "c1",
@@ -3408,7 +3407,7 @@ func TestRefreshContactListSerializedAndConcurrentReads(t *testing.T) {
 			})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(ContactResponse{
+		_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{
 			Status: 200,
 			Data: []Contact{{
 				ID:           "c1",
@@ -3489,9 +3488,9 @@ func TestRefreshContactListRetainsCacheOnEmptyAndError(t *testing.T) {
 		}
 		switch mode.Load() {
 		case 0, 2:
-			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 		case 1:
-			_ = json.NewEncoder(w).Encode(ContactResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{
 				Status: 200,
 				Data: []Contact{{
 					ID:           "c1",
@@ -3599,7 +3598,7 @@ func TestStartSkipsContactRefreshLoopWhenPeriodicSyncEnabled(t *testing.T) {
 				})
 			case "/api/v1/contact":
 				contactHits.Add(1)
-				_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+				_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 			case "/socket.io/":
 				ws, err := upgrader.Upgrade(w, r, nil)
 				if err != nil {
@@ -3676,7 +3675,7 @@ func TestContactRefreshLoopNotifiesContactsRefreshedListener(t *testing.T) {
 				http.Error(w, "upstream error", http.StatusInternalServerError)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Contact]{Status: 200, Data: []Contact{}})
 		case "/socket.io/":
 			ws, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -3818,10 +3817,10 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 		"handle": {"address": "+15551234567", "service": "iMessage"}
 	}`, baseMs, editTS))
 
-	if err := bb.handleNewMessage(orig1); err != nil {
+	if err := bb.handleEvent(NewMessage, orig1); err != nil {
 		t.Fatalf("handleNewMessage orig1 failed: %v", err)
 	}
-	if err := bb.handleMessageUpdated(edit1); err != nil {
+	if err := bb.handleEvent(MessageUpdated, edit1); err != nil {
 		t.Fatalf("handleMessageUpdated edit1 failed: %v", err)
 	}
 
@@ -3843,7 +3842,7 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 		t.Fatalf("failed edit must not persist edit timestamp, got %q", gotKV)
 	}
 
-	if err := bb.handleMessageUpdated(edit1); err != nil {
+	if err := bb.handleEvent(MessageUpdated, edit1); err != nil {
 		t.Fatalf("replay handleMessageUpdated edit1 failed: %v", err)
 	}
 	select {
@@ -3860,7 +3859,7 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("expected persisted edit timestamp %d after successful replay, got %q", editTS, gotKV)
 	}
-	if err := bb.handleMessageUpdated(edit1); err != nil {
+	if err := bb.handleEvent(MessageUpdated, edit1); err != nil {
 		t.Fatalf("duplicate handleMessageUpdated edit1 failed: %v", err)
 	}
 	select {
@@ -3888,10 +3887,10 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 		"handle": {"address": "+15551234567", "service": "iMessage"}
 	}`, baseMs, editTS))
 
-	if err := bb.handleNewMessage(orig2); err != nil {
+	if err := bb.handleEvent(NewMessage, orig2); err != nil {
 		t.Fatalf("handleNewMessage orig2 failed: %v", err)
 	}
-	if err := bb.handleMessageUpdated(edit2); err != nil {
+	if err := bb.handleEvent(MessageUpdated, edit2); err != nil {
 		t.Fatalf("handleMessageUpdated edit2 failed: %v", err)
 	}
 	origMsg2 := <-bb.MessageChan()
@@ -3899,7 +3898,7 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 
 	// Edit fails before original completes; edit is replayed, then original succeeds.
 	bb.MessageBridged(editMsg2, false)
-	if err := bb.handleMessageUpdated(edit2); err != nil {
+	if err := bb.handleEvent(MessageUpdated, edit2); err != nil {
 		t.Fatalf("replay handleMessageUpdated edit2 failed: %v", err)
 	}
 	var replayedEdit2 *imessage.Message
@@ -3917,7 +3916,7 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("expected persisted edit2 timestamp %d, got %q", editTS, gotKV)
 	}
-	if err := bb.handleMessageUpdated(edit2); err != nil {
+	if err := bb.handleEvent(MessageUpdated, edit2); err != nil {
 		t.Fatalf("duplicate handleMessageUpdated edit2 failed: %v", err)
 	}
 	select {
@@ -3944,10 +3943,10 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"handle": {"address": "+15551234567", "service": "iMessage"}
 	}`, baseMs, editTS+1000))
-	if err := bb.handleNewMessage(orig3); err != nil {
+	if err := bb.handleEvent(NewMessage, orig3); err != nil {
 		t.Fatalf("handleNewMessage orig3 failed: %v", err)
 	}
-	if err := bb.handleMessageUpdated(retract3); err != nil {
+	if err := bb.handleEvent(MessageUpdated, retract3); err != nil {
 		t.Fatalf("handleMessageUpdated retract3 failed: %v", err)
 	}
 	origMsg3 := <-bb.MessageChan()
@@ -3972,33 +3971,33 @@ func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/handle/+15551110002":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15551110002", Service: "iMessage"},
 			})
 		case "/api/v1/handle/+15551110003":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15551110003", Service: "RCS"},
 			})
 		case "/api/v1/chat/any;-;+15551110003":
-			_ = json.NewEncoder(w).Encode(ChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[*Chat]{
 				Status: 200,
 				Data:   &Chat{GUID: "any;-;+15551110003"},
 			})
 		case "/api/v1/handle/+15551110004":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15551110004", Service: "RCS"},
 			})
 		case "/api/v1/handle/+15551110006":
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15551110006", Service: "SMS"},
 			})
 		case "/api/v1/handle/+15551110007":
 			probedAfterSMS.Add(1)
-			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Handle]{
 				Status: 200,
 				Data:   Handle{Address: "+15551110007", Service: "iMessage"},
 			})
@@ -4008,7 +4007,7 @@ func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 			mu.Lock()
 			gotCreate = append(gotCreate, req)
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(CreateChatResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Chat]{
 				Status: 200,
 				Data:   Chat{GUID: req.Service + ";+;chat-group-1", GroupID: "grp-1"},
 			})
@@ -4095,7 +4094,7 @@ func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"handle": {"address": "+15551234567", "service": "iMessage"}
 	}`, baseMs, editTS))
-	if err := bb.handleMessageUpdated(editPayload); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("handleMessageUpdated failed: %v", err)
 	}
 	<-bb.MessageChan()
@@ -4109,7 +4108,7 @@ func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
 			"chats": [{"guid": "iMessage;-;+15551234567"}],
 			"handle": {"address": "+15551234567", "service": "iMessage"}
 		}`, i, baseMs))
-		if err := bb.handleNewMessage(plain); err != nil {
+		if err := bb.handleEvent(NewMessage, plain); err != nil {
 			t.Fatalf("handleNewMessage %d failed: %v", i, err)
 		}
 		<-bb.MessageChan()
@@ -4142,7 +4141,7 @@ func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"handle": {"address": "+15551234567", "service": "iMessage"}
 	}`, baseMs, editTS))
-	if err := bb.handleMessageUpdated(editTTLPayload); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editTTLPayload); err != nil {
 		t.Fatalf("handleMessageUpdated ttl failed: %v", err)
 	}
 	<-bb.MessageChan()
@@ -4158,7 +4157,7 @@ func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
 	bb.inflightOpCap = 20
 	bb.editedLock.Unlock()
 
-	if err := bb.handleMessageUpdated(editPayload); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("handleMessageUpdated batch test failed: %v", err)
 	}
 	<-bb.MessageChan()
@@ -4171,7 +4170,7 @@ func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
 			"chats": [{"guid": "iMessage;-;+15551234567"}],
 			"handle": {"address": "+15551234567", "service": "iMessage"}
 		}`, i, baseMs))
-		if err := bb.handleNewMessage(plain); err != nil {
+		if err := bb.handleEvent(NewMessage, plain); err != nil {
 			t.Fatalf("handleNewMessage batch %d failed: %v", i, err)
 		}
 		<-bb.MessageChan()
@@ -4216,7 +4215,7 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"handle": {"address": "+15551234567", "service": "iMessage"}
 	}`, baseMs, editTS))
-	if err := bb.handleMessageUpdated(editPayload); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("handleMessageUpdated failed: %v", err)
 	}
 	editMsg := <-bb.MessageChan()
@@ -4233,7 +4232,7 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("expected aged edit ack to persist timestamp %d, got %q", editTS, gotKV)
 	}
-	if err := bb.handleMessageUpdated(editPayload); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload); err != nil {
 		t.Fatalf("replay handleMessageUpdated failed: %v", err)
 	}
 	select {
@@ -4252,7 +4251,7 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"handle": {"address": "+15551234567", "service": "iMessage"}
 	}`, baseMs, editTS))
-	if err := bb.handleMessageUpdated(editPayload2); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload2); err != nil {
 		t.Fatalf("handleMessageUpdated 2 failed: %v", err)
 	}
 	editMsg2 := <-bb.MessageChan()
@@ -4264,7 +4263,7 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-evicted-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("expected evicted edit ack to persist timestamp %d, got %q", editTS, gotKV)
 	}
-	if err := bb.handleMessageUpdated(editPayload2); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload2); err != nil {
 		t.Fatalf("replay handleMessageUpdated 2 failed: %v", err)
 	}
 	select {
@@ -4291,14 +4290,14 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 		"chats": [{"guid": "iMessage;-;+15551234567"}],
 		"handle": {"address": "+15551234567", "service": "iMessage"}
 	}`, baseMs, editTS))
-	if err := bb.handleNewMessage(origPayload3); err != nil {
+	if err := bb.handleEvent(NewMessage, origPayload3); err != nil {
 		t.Fatalf("handleNewMessage 3 failed: %v", err)
 	}
 	origMsg3 := <-bb.MessageChan()
 	bb.editedLock.Lock()
 	bb.inflightOps["msg-aged-orig-3"][0].enqueuedAt = time.Now().Add(-11 * time.Minute)
 	bb.editedLock.Unlock()
-	if err := bb.handleMessageUpdated(editPayload3); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload3); err != nil {
 		t.Fatalf("handleMessageUpdated 3 failed: %v", err)
 	}
 	editMsg3 := <-bb.MessageChan()
@@ -4310,7 +4309,7 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 	}
 	// editMsg3 fails -> must remain replayable.
 	bb.MessageBridged(editMsg3, false)
-	if err := bb.handleMessageUpdated(editPayload3); err != nil {
+	if err := bb.handleEvent(MessageUpdated, editPayload3); err != nil {
 		t.Fatalf("replay handleMessageUpdated 3 failed: %v", err)
 	}
 	select {

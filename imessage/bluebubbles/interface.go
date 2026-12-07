@@ -81,13 +81,6 @@ const (
 	MessageQueryWithPayloadData      MessageQueryWith = "message.payloadData"
 )
 
-type MessageQueryResponse struct {
-	Status   int64        `json:"status"`
-	Message  string       `json:"message"`
-	Data     []Message    `json:"data"`
-	Metadata PageMetadata `json:"metadata"`
-}
-
 type ChatQuerySort string
 
 const (
@@ -109,19 +102,6 @@ const (
 	ChatQueryWithLastMessage ChatQueryWith = "lastMessage"
 )
 
-type ChatQueryResponse struct {
-	Status   int64        `json:"status"`
-	Message  string       `json:"message"`
-	Data     []Chat       `json:"data"`
-	Metadata PageMetadata `json:"metadata"`
-}
-
-type ChatResponse struct {
-	Status  int64  `json:"status"`
-	Message string `json:"message"`
-	Data    *Chat  `json:"data,omitempty"`
-}
-
 type Chat struct {
 	// TODO How to get timestamp
 	GUID           string           `json:"guid"`
@@ -139,16 +119,6 @@ type ChatProperties struct {
 
 type Participant struct {
 	Address string `json:"address"`
-}
-
-type ContactQueryRequest struct {
-	Addresses []string `json:"addresses"`
-}
-
-type ContactResponse struct {
-	Status  int64     `json:"status"`
-	Message string    `json:"message"`
-	Data    []Contact `json:"data"`
 }
 
 type Contact struct {
@@ -274,26 +244,6 @@ func (a *Attachment) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type AttachmentResponse struct {
-	Status  int64      `json:"status"`
-	Message string     `json:"message"`
-	Data    Attachment `json:"data"`
-}
-
-type GetMessagesResponse struct {
-	Status  int64     `json:"status"`
-	Message string    `json:"message"`
-	Data    []Message `json:"data"`
-	Error   any       `json:"error,omitempty"`
-}
-
-type MessageResponse struct {
-	Status  int64   `json:"status"`
-	Message string  `json:"message"`
-	Data    Message `json:"data"`
-	Error   any     `json:"error,omitempty"`
-}
-
 type Handle struct {
 	Address           string `json:"address,omitempty"`
 	Country           string `json:"country,omitempty"`
@@ -324,51 +274,11 @@ type EditMessage struct {
 	PartIndex                     int    `json:"partIndex"`
 }
 
-type UnsendMessageResponse struct {
-	Status  int64   `json:"status"`
-	Message string  `json:"message"`
-	Data    Message `json:"data,omitempty"`
-	Error   any     `json:"error"`
-}
-
-type EditMessageResponse struct {
-	Status  int64   `json:"status"`
-	Message string  `json:"message"`
-	Data    Message `json:"data,omitempty"`
-	Error   any     `json:"error"`
-}
-
-type SendTextResponse struct {
-	Status  int64   `json:"status"`
-	Message string  `json:"message"`
-	Data    Message `json:"data,omitempty"`
-	Error   any     `json:"error,omitempty"`
-}
-
 type SendReactionRequest struct {
 	ChatGUID            string `json:"chatGuid"`
 	Reaction            string `json:"reaction"`
 	SelectedMessageGUID string `json:"selectedMessageGuid"`
 	PartIndex           int    `json:"partIndex"`
-}
-
-type SendReactionResponse struct {
-	Status  int64   `json:"status"`
-	Message string  `json:"message"`
-	Data    Message `json:"data,omitempty"`
-	Error   any     `json:"error"`
-}
-
-type ReadReceiptResponse struct {
-	Status  int64  `json:"status"`
-	Message string `json:"message"`
-	Error   any    `json:"error"`
-}
-
-type TypingResponse struct {
-	Status  int64  `json:"status"`
-	Message string `json:"message"`
-	Error   any    `json:"error"`
 }
 
 type MessageReadResponse struct {
@@ -384,12 +294,6 @@ type ServerInfo struct {
 	ProxyService    string `json:"proxy_service,omitempty"`
 }
 
-type ServerInfoResponse struct {
-	Status  int64      `json:"status"`
-	Message string     `json:"message"`
-	Data    ServerInfo `json:"data"`
-}
-
 type UpdateChatRequest struct {
 	DisplayName string `json:"displayName"`
 }
@@ -398,29 +302,10 @@ type ChatParticipantRequest struct {
 	Address string `json:"address"`
 }
 
-type GenericResponse struct {
-	Status  int64  `json:"status"`
-	Message string `json:"message"`
-	Error   any    `json:"error,omitempty"`
-}
-
-type ResolveIdentifierResponse struct {
-	Status  int64  `json:"status"`
-	Message string `json:"message"`
-	Data    Handle `json:"data"`
-}
-
 type CreateChatRequest struct {
 	Addresses []string `json:"addresses"`
 	Service   string   `json:"service,omitempty"`
 	Method    string   `json:"method,omitempty"`
 	Message   string   `json:"message,omitempty"`
 	TempGUID  string   `json:"tempGuid,omitempty"`
-}
-
-type CreateChatResponse struct {
-	Status  int64  `json:"status"`
-	Message string `json:"message"`
-	Data    Chat   `json:"data"`
-	Error   any    `json:"error,omitempty"`
 }

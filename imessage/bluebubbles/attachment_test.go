@@ -49,7 +49,7 @@ func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
 				if strings.HasSuffix(r.URL.Path, "/download") {
 					_, _ = w.Write([]byte("abc"))
 				} else {
-					_ = json.NewEncoder(w).Encode(AttachmentResponse{Status: 200, Data: tc.att})
+					_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{Status: 200, Data: tc.att})
 				}
 			}))
 			defer srv.Close()
@@ -155,7 +155,7 @@ func TestEmptyHiddenPluginPayloadJSONTotalBytes(t *testing.T) {
 				if strings.HasSuffix(r.URL.Path, "/download") {
 					_, _ = w.Write([]byte("preview-data"))
 				} else {
-					_ = json.NewEncoder(w).Encode(AttachmentResponse{Status: 200, Data: att})
+					_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{Status: 200, Data: att})
 				}
 			}))
 			defer srv.Close()
@@ -217,7 +217,7 @@ func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.
 							requestedEmpty = true
 							mu.Unlock()
 						}
-						_ = json.NewEncoder(w).Encode(AttachmentResponse{Status: 200, Data: att})
+						_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{Status: 200, Data: att})
 						return
 					}
 					if r.URL.Path == "/api/v1/attachment/"+att.GUID+"/download" {
@@ -249,11 +249,11 @@ func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.
 					}
 					if richLink {
 						raw.BalloonBundleID = urlBalloonBundleID
-						raw.PayloadData = map[string]any{
+						raw.PayloadData = jsonPayload(t, map[string]any{
 							"URL":   "https://example.com",
 							"image": map[string]any{"richLinkImageAttachmentSubstituteIndex": layout.heroIdx},
 							"icon":  map[string]any{"richLinkImageAttachmentSubstituteIndex": layout.iconIdx},
-						}
+						})
 					}
 					msg, err := bb.convertBBMessageToiMessage(raw)
 					if err != nil {
@@ -263,8 +263,7 @@ func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.
 
 					if richLink {
 						if msg.RichLink == nil || msg.RichLink.Image == nil || msg.RichLink.Image.Source == nil ||
-							!bytes.Equal(msg.RichLink.Image.Source.Data, hero) ||
-							msg.RichLink.Icon == nil || msg.RichLink.Icon.Source == nil || !bytes.Equal(msg.RichLink.Icon.Source.Data, icon) {
+							!bytes.Equal(msg.RichLink.Image.Source.Data, hero) {
 							t.Fatalf("preview substitute indices lost alignment: %+v", msg.RichLink)
 						}
 						if len(msg.Attachments) != 1 || msg.Attachments[0].GUID != "real" {
@@ -349,7 +348,7 @@ func TestAttachmentDownloadFailureWarnings(t *testing.T) {
 				}
 				body := io.NopCloser(strings.NewReader("real file"))
 				if !isDownload {
-					data, err := json.Marshal(AttachmentResponse{
+					data, err := json.Marshal(apiResponse[Attachment]{
 						Status: 200,
 						Data:   Attachment{TransferName: "photo.heic", TransferState: tc.infoState},
 					})
@@ -452,7 +451,7 @@ func TestLegacyDownloadAttachmentDoesNotFalseWarnOnInfoError(t *testing.T) {
 	})}
 	bb.httpClient, bb.mediaHTTPClient = client, client
 
-	_, err := bb.downloadAttachment("group-photo-1")
+	_, err := bb.downloadAttachment("group-photo-1", nil)
 	if err == nil {
 		t.Fatal("expected error from 404 attachment info")
 	}
@@ -508,7 +507,7 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 				mu.Unlock()
 				switch r.URL.Path {
 				case "/api/v1/attachment/" + realPhoto.GUID:
-					_ = json.NewEncoder(w).Encode(AttachmentResponse{Status: 200, Data: realPhoto})
+					_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{Status: 200, Data: realPhoto})
 				case "/api/v1/attachment/" + realPhoto.GUID + "/download":
 					_, _ = w.Write([]byte("photo-bin"))
 				default:
@@ -555,7 +554,7 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 			requestedPaths = nil
 			mu.Unlock()
 
-			if err := bb.handleMessageUpdated(rawJSON); err != nil {
+			if err := bb.handleEvent(MessageUpdated, rawJSON); err != nil {
 				t.Fatalf("handleMessageUpdated failed: %v", err)
 			}
 

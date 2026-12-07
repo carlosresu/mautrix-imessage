@@ -82,9 +82,7 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 	if message.Service == "" {
 		message.Service = imessage.ParseIdentifier(message.ChatGUID).Service
 	}
-	if message.Service != "" && message.Service != "any" {
-		bb.setChatService(message.ChatGUID, message.Service)
-	}
+	bb.services.set(message.ChatGUID, message.Service)
 	message.IsFromMe = bbMessage.IsFromMe
 	message.IsRead = bbMessage.DateRead != 0
 	if message.IsRead {
@@ -150,7 +148,7 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 				}
 				continue
 			}
-			downloaded, err := bb.downloadAttachmentWithMetadata(bbAttachment.GUID, &bbAttachment)
+			downloaded, err := bb.downloadAttachment(bbAttachment.GUID, &bbAttachment)
 			if err != nil {
 				bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
 				message.Attachments[i] = &imessage.Attachment{
@@ -257,9 +255,8 @@ func (bb *blueBubbles) convertBBTapbackToImessageTapback(associatedMessageType, 
 	return tbType, customEmoji
 }
 
-func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) (*imessage.ChatInfo, error) {
+func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) *imessage.ChatInfo {
 	members := make([]string, len(bbChat.Participants))
-
 	for i, participant := range bbChat.Participants {
 		members[i] = participant.Address
 	}
@@ -271,11 +268,9 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) (*imessage.ChatI
 	} else if service == "any" {
 		service = ""
 	}
-	if service != "" {
-		bb.setChatService(bbChat.GUID, service)
-	}
+	bb.services.set(bbChat.GUID, service)
 
-	chatInfo := &imessage.ChatInfo{
+	return &imessage.ChatInfo{
 		JSONChatGUID: bbChat.GUID,
 		Identifier:   parsed,
 		DisplayName:  bbChat.DisplayName,
@@ -283,120 +278,84 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) (*imessage.ChatI
 		ThreadID:     bbChat.GroupID,
 		Service:      service,
 	}
-
-	return chatInfo, nil
 }
 
-func (bb *blueBubbles) downloadAttachment(guid string) (*imessage.Attachment, error) {
-	return bb.downloadAttachmentWithMetadata(guid, nil)
-}
-
-func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Attachment) (attachment *imessage.Attachment, err error) {
-	var attachmentResponse AttachmentResponse
-	infoReceived := false
-	localIOFailure := false
-	failureMsg := ""
-	defer func() {
-		if err == nil {
-			return
-		}
-		err = bb.sanitizeError(err)
-		fileName := attachmentResponse.Data.TransferName
-		transferState := attachmentResponse.Data.TransferState
-		if metadata != nil {
-			if fileName == "" {
-				fileName = metadata.TransferName
-			}
-			if !infoReceived {
-				transferState = metadata.TransferState
-			}
-		}
-		timedOut := !localIOFailure && isTimeoutError(err)
-		iCloudState := !localIOFailure && (metadata != nil || infoReceived) && transferState == 0
-		if timedOut || iCloudState {
-			warnMsg := "Attachment download failed; file may be iCloud-only and not downloaded locally"
-			if timedOut {
-				warnMsg = "Attachment download timed out; file may be iCloud-only or not downloaded locally"
-			}
-			bb.log.Warn().
-				Err(err).
-				Str("attachmentGUID", guid).
-				Str("fileName", fileName).
-				Int("transferState", transferState).
-				Msg(warnMsg)
-			return
-		}
-		if failureMsg != "" {
-			bb.log.Error().Err(err).Str("guid", guid).Msg(failureMsg)
-		}
-	}()
-
-	bb.log.Trace().Str("guid", guid).Msg("downloadAttachment")
-
-	err = bb.apiGet(fmt.Sprintf("/api/v1/attachment/%s", guid), nil, &attachmentResponse)
+// downloadAttachment saves attachment guid to a temp file. metadata is the
+// attachment as listed on its message, if known; it improves the log when the
+// download fails.
+func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*imessage.Attachment, error) {
+	info, err := call[Attachment](bb, apiRequest{method: http.MethodGet, path: "/api/v1/attachment/" + guid, quiet: true})
 	if err != nil {
-		failureMsg = "Failed to get attachment from BlueBubbles"
-		return nil, err
+		return nil, bb.downloadFailed(guid, metadata, nil, err, "Failed to get attachment from BlueBubbles")
 	}
-	infoReceived = true
-
-	downloadPath := fmt.Sprintf("/api/v1/attachment/%s/download", guid)
-	reqURL, err := bb.apiURL(downloadPath, nil)
+	// The download skips bbRequestLock: a large file mustn't hold up sends.
+	resp, err := bb.open(apiRequest{
+		method:   http.MethodGet,
+		path:     "/api/v1/attachment/" + guid + "/download",
+		client:   clientMedia,
+		unlocked: true,
+		quiet:    true,
+	})
 	if err != nil {
-		return nil, err
+		return nil, bb.downloadFailed(guid, metadata, &info.Data, err, "BlueBubbles attachment download failed")
 	}
+	defer resp.Body.Close()
 
-	req, err := http.NewRequestWithContext(bb.context(), http.MethodGet, reqURL, nil)
+	tempFile, err := os.CreateTemp("", "bb-attachment-*")
 	if err != nil {
+		bb.log.Error().Err(err).Str("guid", guid).Msg("Error creating temp file")
 		return nil, err
 	}
-
-	response, err := bb.getHTTPClient(clientMedia).Do(req)
-	if err != nil {
-		failureMsg = "Error downloading attachment from BlueBubbles"
-		return nil, err
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		bodySnippet, readErr := io.ReadAll(io.LimitReader(response.Body, 256))
-		if readErr != nil {
-			bb.log.Debug().Err(readErr).Msg("Failed to read error body of attachment download")
-		}
-		err = checkHTTPStatus(http.MethodGet, downloadPath, response, bodySnippet)
-		failureMsg = "BlueBubbles attachment download failed"
-		return nil, err
-	}
-
-	tempFile, err := os.CreateTemp(os.TempDir(), "bb-attachment-*")
-	if err != nil {
-		localIOFailure = true
-		failureMsg = "Error creating temp file"
-		return nil, err
-	}
-	tempPath := tempFile.Name()
-
-	_, copyErr := io.Copy(tempFile, response.Body)
+	_, copyErr := io.Copy(tempFile, resp.Body)
 	closeErr := tempFile.Close()
+	if copyErr != nil || closeErr != nil {
+		bb.removeTempFile(tempFile.Name())
+	}
 	if copyErr != nil {
-		bb.removeTempFile(tempPath)
-		failureMsg = "Error copying response body to temp file"
-		return nil, copyErr
+		return nil, bb.downloadFailed(guid, metadata, &info.Data, copyErr, "Error copying response body to temp file")
 	}
 	if closeErr != nil {
-		bb.removeTempFile(tempPath)
-		localIOFailure = true
-		failureMsg = "Error closing temp file"
+		bb.log.Error().Err(closeErr).Str("guid", guid).Msg("Error closing temp file")
 		return nil, closeErr
 	}
-
 	return &imessage.Attachment{
 		GUID:       guid,
-		PathOnDisk: tempPath,
-		FileName:   attachmentResponse.Data.TransferName,
-		MimeType:   attachmentResponse.Data.MimeType,
+		PathOnDisk: tempFile.Name(),
+		FileName:   info.Data.TransferName,
+		MimeType:   info.Data.MimeType,
 		IsTemp:     true,
 	}, nil
+}
+
+// downloadFailed sanitizes err and logs it. A timeout or transfer state 0
+// usually means the file is in iCloud and not downloaded to the Mac, so those
+// get a warning that says so instead of an error.
+func (bb *blueBubbles) downloadFailed(guid string, metadata, info *Attachment, err error, msg string) error {
+	err = bb.sanitizeError(err)
+	var fileName string
+	transferState, stateKnown := 0, false
+	if info != nil {
+		fileName, transferState, stateKnown = info.TransferName, info.TransferState, true
+	}
+	if metadata != nil {
+		if fileName == "" {
+			fileName = metadata.TransferName
+		}
+		if !stateKnown {
+			transferState, stateKnown = metadata.TransferState, true
+		}
+	}
+	timedOut := isTimeoutError(err)
+	if !timedOut && (!stateKnown || transferState != 0) {
+		bb.log.Error().Err(err).Str("guid", guid).Msg(msg)
+		return err
+	}
+	warnMsg := "Attachment download failed; file may be iCloud-only and not downloaded locally"
+	if timedOut {
+		warnMsg = "Attachment download timed out; file may be iCloud-only or not downloaded locally"
+	}
+	bb.log.Warn().Err(err).Str("attachmentGUID", guid).Str("fileName", fileName).Int("transferState", transferState).Msg(warnMsg)
+	return err
 }
 
 func timeToFloat(time time.Time) float64 {

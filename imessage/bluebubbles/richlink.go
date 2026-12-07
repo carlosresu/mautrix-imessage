@@ -1,19 +1,20 @@
 package bluebubbles
 
+// Rich link previews. BlueBubbles exposes a link's metadata only as the raw
+// NSKeyedArchiver plist of the message's payloadData (converted to JSON by
+// bplist-parser), plus hidden .pluginPayloadAttachment files holding the
+// preview images. This file unarchives just enough of that to fill
+// imessage.RichLink.
+
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/gabriel-vasile/mimetype"
 
@@ -29,258 +30,52 @@ const (
 
 var errPreviewAttachmentTooLarge = errors.New("rich link preview attachment exceeds maximum allowed size")
 
-// textContainsURL reports whether text contains at least one valid http:// or https:// URL.
-// It intentionally requires an explicit http(s):// scheme rather than matching bare domains
-// to avoid false-positive ddScan requests on filenames or dotted tokens.
-func textContainsURL(text string) bool {
-	for i := 0; i < len(text); i++ {
-		schemeLen, ok := hasHTTPSSchemeAt(text, i)
-		if !ok {
-			continue
-		}
-
-		// Ensure the scheme is not part of a longer scheme name (e.g. "foohttp://").
-		if i > 0 && isURLSchemeChar(text[i-1]) {
-			continue
-		}
-
-		end := i + schemeLen
-		for end < len(text) {
-			b := text[end]
-			if b <= ' ' || b == '<' || b == '>' || b == '"' || b == '\'' || b == 0x7f {
-				break
-			}
-			end++
-		}
-
-		candidate := trimTrailingURLPunctuation(text[i:end])
-		if isValidHTTPURL(candidate) {
-			return true
-		}
-
-		// Advance past the scheme prefix so we continue scanning any subsequent URLs.
-		i += schemeLen - 1
-	}
-	return false
-}
-
-func hasHTTPSSchemeAt(s string, i int) (int, bool) {
-	rem := s[i:]
-	if len(rem) >= 8 && strings.EqualFold(rem[:8], "https://") {
-		return 8, true
-	}
-	if len(rem) >= 7 && strings.EqualFold(rem[:7], "http://") {
-		return 7, true
-	}
-	return 0, false
-}
-
-func isURLSchemeChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') ||
-		(b >= 'A' && b <= 'Z') ||
-		(b >= '0' && b <= '9') ||
-		b == '+' || b == '-' || b == '.'
-}
-
-func trimTrailingURLPunctuation(raw string) string {
-	for len(raw) > 0 {
-		last := raw[len(raw)-1]
-		switch last {
-		case '.', ',', '!', '?', ';', ':', '\'', '"':
-			raw = raw[:len(raw)-1]
-		case ')':
-			if strings.Count(raw, ")") > strings.Count(raw, "(") {
-				raw = raw[:len(raw)-1]
-				continue
-			}
-			return raw
-		case ']':
-			if strings.Count(raw, "]") > strings.Count(raw, "[") {
-				raw = raw[:len(raw)-1]
-				continue
-			}
-			return raw
-		case '}':
-			if strings.Count(raw, "}") > strings.Count(raw, "{") {
-				raw = raw[:len(raw)-1]
-				continue
-			}
-			return raw
-		default:
-			return raw
-		}
-	}
-	return raw
-}
-
-func isValidHTTPURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false
-	}
-	if u.Host == "" {
-		return false
-	}
-	host := u.Hostname()
-	if host == "" {
-		return false
-	}
-	return isValidURLHost(host)
-}
-
-func isValidURLHost(host string) bool {
-	if net.ParseIP(host) != nil {
-		return true
-	}
-	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
-		return false
-	}
-	labels := strings.Split(host, ".")
-	if len(labels) < 2 {
-		return false
-	}
-	for _, label := range labels {
-		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-			return false
-		}
-		for _, r := range label {
-			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' {
-				return false
-			}
-		}
-	}
-	tld := labels[len(labels)-1]
-	if strings.HasPrefix(strings.ToLower(tld), "xn--") {
-		return len(tld) >= 5
-	}
-	letterCount := 0
-	for _, r := range tld {
-		if !unicode.IsLetter(r) {
-			return false
-		}
-		letterCount++
-	}
-	return letterCount >= 2
-}
-
-type parsedRichLink struct {
-	richLink          *imessage.RichLink
-	imageSubIdx       int
-	iconSubIdx        int
-	extraImageSubIdxs []int
-}
-
+// nsKeyedUnarchiver resolves the UID references of an NSKeyedArchiver plist,
+// bounded in depth and work so cyclic or exponential archives can't hang it.
 type nsKeyedUnarchiver struct {
 	objects    []any
 	visiting   map[int]bool
 	resolveOps int
 }
 
-func balloonBundleIDString(raw any) string {
-	if s, ok := raw.(string); ok {
-		return strings.TrimSpace(s)
-	}
-	return ""
+func (u *nsKeyedUnarchiver) budgetLeft() bool {
+	u.resolveOps++
+	return u.resolveOps <= maxArchiveResolveOps
 }
 
+// getArchiveField reads $name or name.
 func getArchiveField(m map[string]any, name string) (any, bool) {
 	if v, ok := m["$"+name]; ok {
 		return v, true
 	}
-	if v, ok := m[name]; ok {
-		return v, true
-	}
-	return nil, false
+	v, ok := m[name]
+	return v, ok
 }
 
+// asNonNegInt reads a non-negative integer from a JSON number.
 func asNonNegInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case int:
-		if n >= 0 {
-			return n, true
-		}
-	case int32:
-		if n >= 0 {
-			return int(n), true
-		}
-	case int64:
-		if n >= 0 && n <= math.MaxInt {
-			return int(n), true
-		}
-	case uint:
-		if n <= math.MaxInt {
-			return int(n), true
-		}
-	case uint32:
-		return int(n), true
-	case uint64:
-		if n <= math.MaxInt {
-			return int(n), true
-		}
-	case float64:
-		if !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 && n == math.Trunc(n) && n <= float64(math.MaxInt) {
-			return int(n), true
-		}
-	case json.Number:
-		if i, err := n.Int64(); err == nil && i >= 0 && i <= math.MaxInt {
-			return int(i), true
-		}
+	n, ok := v.(float64)
+	if !ok || n < 0 || n != math.Trunc(n) || n > math.MaxInt32 {
+		return 0, false
 	}
-	return 0, false
+	return int(n), true
 }
 
-func asFiniteFloat(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		if !math.IsNaN(n) && !math.IsInf(n, 0) {
-			return n, true
-		}
-	case float32:
-		f := float64(n)
-		if !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return f, true
-		}
-	case int:
-		return float64(n), true
-	case int32:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case uint:
-		return float64(n), true
-	case uint32:
-		return float64(n), true
-	case uint64:
-		return float64(n), true
-	case json.Number:
-		if f, err := n.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return f, true
-		}
-	}
-	return 0, false
-}
-
+// extractUID reads a {"UID": n} reference.
 func extractUID(v any) (int, bool) {
 	m, ok := v.(map[string]any)
 	if !ok || len(m) != 1 {
 		return 0, false
 	}
-	if raw, ok := m["UID"]; ok {
-		return asNonNegInt(raw)
-	}
-	if raw, ok := m["CF$UID"]; ok {
-		return asNonNegInt(raw)
-	}
-	if raw, ok := m["$uid"]; ok {
-		return asNonNegInt(raw)
+	for _, key := range []string{"UID", "CF$UID", "$uid"} {
+		if raw, ok := m[key]; ok {
+			return asNonNegInt(raw)
+		}
 	}
 	return 0, false
 }
 
+// decodeNodeBuffer reads a Node.js Buffer serialized as {"type":"Buffer","data":[...]}.
 func decodeNodeBuffer(m map[string]any) ([]byte, bool) {
 	if t, ok := m["type"].(string); !ok || t != "Buffer" {
 		return nil, false
@@ -301,192 +96,129 @@ func decodeNodeBuffer(m map[string]any) ([]byte, bool) {
 }
 
 func (u *nsKeyedUnarchiver) resolveUID(uid int, depth int) any {
-	if depth > maxArchiveDepth || uid < 0 || uid >= len(u.objects) {
+	if depth > maxArchiveDepth || uid >= len(u.objects) || u.visiting[uid] || !u.budgetLeft() {
 		return nil
 	}
-	if uid == 0 {
-		if s, ok := u.objects[0].(string); ok && (s == "$null" || s == "null") {
-			return nil
-		}
-	}
-	if u.visiting[uid] {
+	if s, ok := u.objects[uid].(string); ok && uid == 0 && (s == "$null" || s == "null") {
 		return nil
 	}
-	u.resolveOps++
-	if u.resolveOps > maxArchiveResolveOps {
-		return nil
-	}
-
 	u.visiting[uid] = true
 	defer delete(u.visiting, uid)
-
 	return u.resolveValue(u.objects[uid], depth+1)
 }
 
 func (u *nsKeyedUnarchiver) resolveValue(v any, depth int) any {
-	if v == nil || depth > maxArchiveDepth {
+	if v == nil || depth > maxArchiveDepth || !u.budgetLeft() {
 		return nil
 	}
-	u.resolveOps++
-	if u.resolveOps > maxArchiveResolveOps {
-		return nil
+	if uid, ok := extractUID(v); ok && len(u.objects) > 0 {
+		return u.resolveUID(uid, depth)
 	}
-
-	if len(u.objects) > 0 {
-		if uid, ok := extractUID(v); ok {
-			return u.resolveUID(uid, depth)
-		}
-	}
-
 	switch val := v.(type) {
 	case string:
 		if val == "$null" {
 			return nil
 		}
 		return val
-	case []byte:
-		return val
 	case []any:
-		out := make([]any, 0, len(val))
-		for _, item := range val {
-			if u.resolveOps > maxArchiveResolveOps {
-				break
-			}
-			out = append(out, u.resolveValue(item, depth+1))
-		}
-		return out
+		return u.resolveList(val, depth)
 	case map[string]any:
 		return u.resolveMap(val, depth)
-	default:
-		return val
 	}
+	return v
 }
 
+func (u *nsKeyedUnarchiver) resolveList(list []any, depth int) []any {
+	out := make([]any, 0, len(list))
+	for _, item := range list {
+		if u.resolveOps > maxArchiveResolveOps {
+			break
+		}
+		out = append(out, u.resolveValue(item, depth+1))
+	}
+	return out
+}
+
+// resolveClassInfo returns the object's class name and class hierarchy.
 func (u *nsKeyedUnarchiver) resolveClassInfo(m map[string]any, depth int) (string, []string) {
 	rawClass, ok := getArchiveField(m, "class")
 	if !ok {
 		return "", nil
 	}
-	var classMap map[string]any
+	classMap, _ := rawClass.(map[string]any)
 	if uid, isUID := extractUID(rawClass); isUID && len(u.objects) > 0 {
-		if depth >= maxArchiveDepth || uid < 0 || uid >= len(u.objects) || u.visiting[uid] {
-			return "", nil
-		}
-		u.resolveOps++
-		if u.resolveOps > maxArchiveResolveOps {
+		if depth >= maxArchiveDepth || uid >= len(u.objects) || u.visiting[uid] || !u.budgetLeft() {
 			return "", nil
 		}
 		classMap, _ = u.objects[uid].(map[string]any)
-	} else {
-		classMap, _ = rawClass.(map[string]any)
 	}
-	if classMap == nil {
-		return "", nil
-	}
-
 	var className string
 	if rawName, ok := getArchiveField(classMap, "classname"); ok {
 		className, _ = rawName.(string)
 	}
 	var classes []string
 	if rawClasses, ok := getArchiveField(classMap, "classes"); ok {
-		if list, ok := rawClasses.([]any); ok {
-			for _, item := range list {
-				if s, ok := item.(string); ok && s != "" {
-					classes = append(classes, s)
-				}
+		list, _ := rawClasses.([]any)
+		for _, item := range list {
+			if s, ok := item.(string); ok && s != "" {
+				classes = append(classes, s)
 			}
 		}
 	}
 	return className, classes
 }
 
+// resolveFoundation decodes the Foundation classes a link preview uses
+// (NSURL, NSDictionary, NSArray, NSString, NSData, NSValue).
+func (u *nsKeyedUnarchiver) resolveFoundation(m map[string]any, className string, depth int) (any, bool) {
+	if _, hasRel := m["NS.relative"]; hasRel || className == "NSURL" {
+		rel, _ := u.resolveValue(m["NS.relative"], depth+1).(string)
+		base, _ := u.resolveValue(m["NS.base"], depth+1).(string)
+		if resolved := resolveNSURL(base, rel); resolved != "" {
+			return resolved, true
+		}
+		return nil, true
+	}
+	if rawBase, hasBase := m["NS.base"]; hasBase {
+		if base, _ := u.resolveValue(rawBase, depth+1).(string); base != "" {
+			return base, true
+		}
+		return nil, true
+	}
+	keys, keysOK := m["NS.keys"].([]any)
+	objs, objsOK := m["NS.objects"].([]any)
+	switch {
+	case keysOK && objsOK:
+		out := make(map[string]any, min(len(keys), len(objs)))
+		for i := 0; i < len(keys) && i < len(objs) && u.resolveOps <= maxArchiveResolveOps; i++ {
+			if k, ok := u.resolveValue(keys[i], depth+1).(string); ok && k != "" {
+				out[k] = u.resolveValue(objs[i], depth+1)
+			}
+		}
+		return out, true
+	case objsOK:
+		return u.resolveList(objs, depth), true
+	}
+	if s, ok := u.resolveValue(m["NS.string"], depth+1).(string); ok {
+		return s, true
+	}
+	if b, ok := u.resolveValue(m["NS.data"], depth+1).([]byte); ok {
+		return b, true
+	}
+	if rawSize, hasSize := m["NS.sizeval"]; hasSize {
+		return u.resolveValue(rawSize, depth+1), true
+	}
+	return nil, false
+}
+
 func (u *nsKeyedUnarchiver) resolveMap(m map[string]any, depth int) any {
 	if buf, ok := decodeNodeBuffer(m); ok {
 		return buf
 	}
-
 	className, classHierarchy := u.resolveClassInfo(m, depth)
-
-	// NSURL: NS.relative + NS.base
-	if _, hasRel := m["NS.relative"]; hasRel || className == "NSURL" {
-		rel, _ := u.resolveValue(m["NS.relative"], depth+1).(string)
-		base, _ := u.resolveValue(m["NS.base"], depth+1).(string)
-		resolved := resolveNSURL(base, rel)
-		if resolved == "" {
-			return nil
-		}
-		return resolved
+	if v, ok := u.resolveFoundation(m, className, depth); ok {
+		return v
 	}
-	if _, hasBase := m["NS.base"]; hasBase {
-		base, _ := u.resolveValue(m["NS.base"], depth+1).(string)
-		if base == "" {
-			return nil
-		}
-		return base
-	}
-
-	// NSDictionary / NSMutableDictionary: NS.keys + NS.objects
-	if rawKeys, hasKeys := m["NS.keys"]; hasKeys {
-		if rawObjs, hasObjs := m["NS.objects"]; hasObjs {
-			keys, keysOK := rawKeys.([]any)
-			objs, objsOK := rawObjs.([]any)
-			if keysOK && objsOK {
-				limit := len(keys)
-				if len(objs) < limit {
-					limit = len(objs)
-				}
-				out := make(map[string]any, limit)
-				for i := 0; i < limit; i++ {
-					if u.resolveOps > maxArchiveResolveOps {
-						break
-					}
-					k, ok := u.resolveValue(keys[i], depth+1).(string)
-					if !ok || k == "" {
-						continue
-					}
-					out[k] = u.resolveValue(objs[i], depth+1)
-				}
-				return out
-			}
-		}
-	}
-
-	// NSArray / NSMutableArray / NSSet: NS.objects without NS.keys
-	if rawObjs, hasObjs := m["NS.objects"]; hasObjs {
-		if objs, ok := rawObjs.([]any); ok {
-			out := make([]any, 0, len(objs))
-			for _, item := range objs {
-				if u.resolveOps > maxArchiveResolveOps {
-					break
-				}
-				out = append(out, u.resolveValue(item, depth+1))
-			}
-			return out
-		}
-	}
-
-	// NSString / NSMutableString: NS.string
-	if rawStr, hasStr := m["NS.string"]; hasStr {
-		if s, ok := u.resolveValue(rawStr, depth+1).(string); ok {
-			return s
-		}
-	}
-
-	// NSData / NSMutableData: NS.data
-	if rawData, hasData := m["NS.data"]; hasData {
-		if resolved := u.resolveValue(rawData, depth+1); resolved != nil {
-			if b, ok := resolved.([]byte); ok {
-				return b
-			}
-		}
-	}
-
-	// NSValue wrapping CGSize: NS.sizeval
-	if rawSize, hasSize := m["NS.sizeval"]; hasSize {
-		return u.resolveValue(rawSize, depth+1)
-	}
-
 	out := make(map[string]any, len(m)+2)
 	for k, v := range m {
 		if k == "$class" || k == "class" {
@@ -507,13 +239,9 @@ func (u *nsKeyedUnarchiver) resolveMap(m map[string]any, depth int) any {
 }
 
 func resolveNSURL(base, rel string) string {
-	base = strings.TrimSpace(base)
-	rel = strings.TrimSpace(rel)
-	if base == "" {
-		return rel
-	}
-	if rel == "" {
-		return base
+	base, rel = strings.TrimSpace(base), strings.TrimSpace(rel)
+	if base == "" || rel == "" {
+		return base + rel
 	}
 	baseURL, err := url.Parse(base)
 	if err != nil {
@@ -526,11 +254,8 @@ func resolveNSURL(base, rel string) string {
 	return baseURL.ResolveReference(relURL).String()
 }
 
+// unarchivePayloadData resolves payloadData into its root object.
 func unarchivePayloadData(payloadData any) map[string]any {
-	if payloadData == nil {
-		return nil
-	}
-
 	root := payloadData
 	// BlueBubbles's bplist-parser wraps the root plist object in a single-element array.
 	if arr, ok := root.([]any); ok {
@@ -539,102 +264,86 @@ func unarchivePayloadData(payloadData any) map[string]any {
 		}
 		root = arr[0]
 	}
-
 	rootMap, ok := root.(map[string]any)
 	if !ok || len(rootMap) == 0 {
 		return nil
 	}
+	u := &nsKeyedUnarchiver{visiting: make(map[int]bool)}
 
 	rawObjects, hasObjects := getArchiveField(rootMap, "objects")
 	rawTop, hasTop := getArchiveField(rootMap, "top")
-	if hasObjects && hasTop {
-		objects, ok := rawObjects.([]any)
-		if !ok || len(objects) == 0 {
-			return nil
-		}
-		topMap, ok := rawTop.(map[string]any)
-		if !ok || len(topMap) == 0 {
-			return nil
-		}
-
-		var rootRef any
-		if v, ok := topMap["root"]; ok {
-			rootRef = v
-		} else if v, ok := topMap["$0"]; ok {
-			rootRef = v
-		} else if v, ok := topMap["richLinkMetadata"]; ok {
-			rootRef = v
-		} else if len(topMap) == 1 {
-			for _, v := range topMap {
-				rootRef = v
-			}
-		} else {
-			return nil
-		}
-
-		u := &nsKeyedUnarchiver{
-			objects:  objects,
-			visiting: make(map[int]bool),
-		}
-
-		var resolved any
-		if uid, ok := extractUID(rootRef); ok {
-			resolved = u.resolveUID(uid, 0)
-		} else if uid, ok := asNonNegInt(rootRef); ok {
-			resolved = u.resolveUID(uid, 0)
-		} else {
-			resolved = u.resolveValue(rootRef, 0)
-		}
-
-		m, _ := resolved.(map[string]any)
+	if !hasObjects || !hasTop {
+		// Already unarchived: still normalize through the bounded resolver.
+		m, _ := u.resolveValue(rootMap, 0).(map[string]any)
 		return m
 	}
-
-	// Non-keyed / already-unarchived payload map: still normalize through depth-guarded resolver.
-	u := &nsKeyedUnarchiver{
-		visiting: make(map[int]bool),
+	objects, _ := rawObjects.([]any)
+	topMap, _ := rawTop.(map[string]any)
+	if len(objects) == 0 || len(topMap) == 0 {
+		return nil
 	}
-	resolved := u.resolveValue(rootMap, 0)
+	var rootRef any
+	for _, key := range []string{"root", "$0", "richLinkMetadata"} {
+		if v, ok := topMap[key]; ok {
+			rootRef = v
+			break
+		}
+	}
+	if rootRef == nil && len(topMap) == 1 {
+		for _, v := range topMap {
+			rootRef = v
+		}
+	}
+	if rootRef == nil {
+		return nil
+	}
+	u.objects = objects
+	var resolved any
+	if uid, ok := extractUID(rootRef); ok {
+		resolved = u.resolveUID(uid, 0)
+	} else if uid, ok := asNonNegInt(rootRef); ok {
+		resolved = u.resolveUID(uid, 0)
+	} else {
+		resolved = u.resolveValue(rootRef, 0)
+	}
 	m, _ := resolved.(map[string]any)
 	return m
 }
 
 func matchObjectClass(m map[string]any, match func(string) bool) bool {
-	if m == nil {
-		return false
-	}
 	if rawName, ok := getArchiveField(m, "classname"); ok {
 		if name, ok := rawName.(string); ok && match(name) {
 			return true
 		}
 	}
-	if rawClasses, ok := getArchiveField(m, "classes"); ok {
-		switch list := rawClasses.(type) {
-		case []string:
-			for _, c := range list {
-				if match(c) {
-					return true
-				}
+	rawClasses, _ := getArchiveField(m, "classes")
+	switch list := rawClasses.(type) {
+	case []string:
+		for _, c := range list {
+			if match(c) {
+				return true
 			}
-		case []any:
-			for _, item := range list {
-				if c, ok := item.(string); ok && match(c) {
-					return true
-				}
+		}
+	case []any:
+		for _, item := range list {
+			if c, ok := item.(string); ok && match(c) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
+// isAppExtensionObject reports iMessage app, Digital Touch, payment and
+// handwriting payloads, which aren't link previews.
 func isAppExtensionObject(m map[string]any) bool {
 	return matchObjectClass(m, func(name string) bool {
-		return strings.HasPrefix(name, "MSMessage") ||
-			strings.HasPrefix(name, "CKBrowser") ||
-			strings.HasPrefix(name, "PKPeerPayment") ||
-			strings.HasPrefix(name, "ETMessage") ||
-			strings.HasPrefix(name, "HWHandwriting") ||
-			strings.HasPrefix(name, "IMBalloonApp")
+		for _, prefix := range []string{"MSMessage", "CKBrowser", "PKPeerPayment", "ETMessage", "HWHandwriting", "IMBalloonApp"} {
+			if strings.HasPrefix(name, prefix) {
+				return true
+			}
+		}
+		return false
 	})
 }
 
@@ -655,53 +364,46 @@ func firstNonEmptyString(m map[string]any, keys ...string) string {
 	return ""
 }
 
+// parseCGSize reads a CGSize as "{w, h}" or {"width": w, "height": h}.
 func parseCGSize(v any) *imessage.RichLinkAssetSize {
-	if v == nil {
-		return nil
-	}
+	var w, h float64
 	switch val := v.(type) {
 	case string:
 		s := strings.TrimSpace(val)
 		if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
 			return nil
 		}
-		inner := strings.TrimSpace(s[1 : len(s)-1])
-		parts := strings.Split(inner, ",")
+		parts := strings.Split(s[1:len(s)-1], ",")
 		if len(parts) != 2 {
 			return nil
 		}
-		w, errW := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
-		h, errH := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-		if errW != nil || errH != nil || math.IsNaN(w) || math.IsInf(w, 0) || math.IsNaN(h) || math.IsInf(h, 0) {
+		var errW, errH error
+		w, errW = strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+		h, errH = strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+		if errW != nil || errH != nil {
 			return nil
 		}
-		if w <= 0 || h <= 0 {
-			return nil
-		}
-		return &imessage.RichLinkAssetSize{Width: w, Height: h}
 	case map[string]any:
 		if nested, ok := val["NS.sizeval"]; ok {
 			return parseCGSize(nested)
 		}
-		rawW, hasW := val["width"]
-		if !hasW {
-			rawW, hasW = val["Width"]
+		var okW, okH bool
+		if w, okW = val["width"].(float64); !okW {
+			w, okW = val["Width"].(float64)
 		}
-		rawH, hasH := val["height"]
-		if !hasH {
-			rawH, hasH = val["Height"]
+		if h, okH = val["height"].(float64); !okH {
+			h, okH = val["Height"].(float64)
 		}
-		if !hasW || !hasH {
+		if !okW || !okH {
 			return nil
 		}
-		w, okW := asFiniteFloat(rawW)
-		h, okH := asFiniteFloat(rawH)
-		if !okW || !okH || w <= 0 || h <= 0 {
-			return nil
-		}
-		return &imessage.RichLinkAssetSize{Width: w, Height: h}
+	default:
+		return nil
 	}
-	return nil
+	if !(w > 0 && h > 0) || math.IsInf(w, 0) || math.IsInf(h, 0) {
+		return nil
+	}
+	return &imessage.RichLinkAssetSize{Width: w, Height: h}
 }
 
 func stripMimeParams(mime string) string {
@@ -712,66 +414,44 @@ func stripMimeParams(mime string) string {
 }
 
 func normalizeImageMimeType(mime string) string {
-	clean := stripMimeParams(mime)
-	if strings.HasPrefix(clean, "image/") {
+	if clean := stripMimeParams(mime); strings.HasPrefix(clean, "image/") {
 		return clean
 	}
 	return ""
 }
 
+// parseRichLinkAsset reads an image's metadata and the index of the
+// attachment holding its bytes (-1 if none).
 func parseRichLinkAsset(raw any) (*imessage.RichLinkAsset, int) {
-	subIdx := -1
-	m, ok := raw.(map[string]any)
-	if !ok || len(m) == 0 {
-		return nil, subIdx
+	m, _ := raw.(map[string]any)
+	if len(m) == 0 {
+		return nil, -1
 	}
-
-	if rawIdx, ok := m["richLinkImageAttachmentSubstituteIndex"]; ok {
-		if idx, ok := asNonNegInt(rawIdx); ok {
-			subIdx = idx
-		}
-	} else if rawIdx, ok := m["richLinkAttachmentSubstituteIndex"]; ok {
-		if idx, ok := asNonNegInt(rawIdx); ok {
-			subIdx = idx
-		}
+	subIdx := -1
+	rawIdx, ok := m["richLinkImageAttachmentSubstituteIndex"]
+	if !ok {
+		rawIdx = m["richLinkAttachmentSubstituteIndex"]
+	}
+	if idx, ok := asNonNegInt(rawIdx); ok {
+		subIdx = idx
 	}
 
 	asset := &imessage.RichLinkAsset{}
-
-	// MIME type
 	if mt := firstNonEmptyString(m, "MIMEType", "mimeType"); mt != "" {
 		asset.MimeType = stripMimeParams(mt)
 	} else if t := firstNonEmptyString(m, "type"); strings.Contains(t, "/") {
 		asset.MimeType = stripMimeParams(t)
 	}
-
-	// Accessibility text (direct or nested under properties)
-	asset.AccessibilityText = firstNonEmptyString(m, "accessibilityText")
 	if props, ok := m["properties"].(map[string]any); ok {
-		if asset.AccessibilityText == "" {
-			asset.AccessibilityText = firstNonEmptyString(props, "accessibilityText")
-		}
-		if asset.Size == nil {
-			asset.Size = parseCGSize(props["size"])
-		}
+		asset.Size = parseCGSize(props["size"])
 	}
-
-	// Size
 	if asset.Size == nil {
 		asset.Size = parseCGSize(m["size"])
 	}
-
-	// OriginalURL metadata only (never populate Source with URL-only struct)
-	if origURL := firstNonEmptyString(m, "originalURL", "URL", "url"); origURL != "" && isValidHTTPURL(origURL) {
-		asset.OriginalURL = origURL
-	}
-
-	// Only set Source when inline raw bytes are actually present.
 	if inlineData, ok := m["data"].([]byte); ok && len(inlineData) > 0 {
 		asset.Source = &imessage.RichLinkAssetSource{Data: inlineData}
 	}
-
-	if asset.MimeType == "" && asset.AccessibilityText == "" && asset.OriginalURL == "" && asset.Size == nil && asset.Source == nil {
+	if asset.MimeType == "" && asset.Size == nil && asset.Source == nil {
 		return nil, subIdx
 	}
 	return asset, subIdx
@@ -786,208 +466,162 @@ func mergeRichLinkAsset(dst **imessage.RichLinkAsset, src *imessage.RichLinkAsse
 		*dst = &copied
 		return
 	}
-	if (*dst).MimeType == "" && src.MimeType != "" {
-		(*dst).MimeType = src.MimeType
+	d := *dst
+	if d.MimeType == "" {
+		d.MimeType = src.MimeType
 	}
-	if (*dst).AccessibilityText == "" && src.AccessibilityText != "" {
-		(*dst).AccessibilityText = src.AccessibilityText
+	if d.Size == nil {
+		d.Size = src.Size
 	}
-	if (*dst).OriginalURL == "" && src.OriginalURL != "" {
-		(*dst).OriginalURL = src.OriginalURL
-	}
-	if (*dst).Size == nil && src.Size != nil {
-		sz := *src.Size
-		(*dst).Size = &sz
-	}
-	if ((*dst).Source == nil || len((*dst).Source.Data) == 0) && src.Source != nil && len(src.Source.Data) > 0 {
-		(*dst).Source = &imessage.RichLinkAssetSource{Data: src.Source.Data}
+	if !hasAssetData(d) {
+		d.Source = src.Source
 	}
 }
 
-func parseRichLinkPayload(bbMessage Message) *parsedRichLink {
-	bundleID := balloonBundleIDString(bbMessage.BalloonBundleID)
-	if bundleID != "" && bundleID != urlBalloonBundleID {
-		// Skip iMessage app extension / Digital Touch / sticker / payment balloons.
-		return nil
-	}
+func hasAssetData(asset *imessage.RichLinkAsset) bool {
+	return asset != nil && asset.Source != nil && len(asset.Source.Data) > 0
+}
 
-	root := unarchivePayloadData(bbMessage.PayloadData)
-	if root == nil || isAppExtensionObject(root) {
-		return nil
-	}
+// parsedRichLink is a link preview plus the attachment indices of its images.
+type parsedRichLink struct {
+	richLink    *imessage.RichLink
+	imageSubIdx int
+	// iconSubIdx is the site icon's attachment, which isn't bridged.
+	iconSubIdx        int
+	extraImageSubIdxs []int
+}
 
-	// Unwrap container objects (e.g. NSDictionary["richLinkMetadata"] -> RichLink -> LPLinkMetadata).
-	meta := root
-	sawRichLinkWrapper := isRichLinkClassObject(root)
-	for depth := 0; depth < 4; depth++ {
-		if next, ok := meta["richLinkMetadata"].(map[string]any); ok {
+// unwrapLinkMetadata finds the LPLinkMetadata inside container objects (e.g.
+// NSDictionary["richLinkMetadata"] -> RichLink -> LPLinkMetadata).
+func unwrapLinkMetadata(root map[string]any) (meta map[string]any, sawRichLinkWrapper bool, ok bool) {
+	meta = root
+	sawRichLinkWrapper = isRichLinkClassObject(root)
+	for range 4 {
+		if next, isMap := meta["richLinkMetadata"].(map[string]any); isMap {
 			if isAppExtensionObject(next) {
-				return nil
+				return nil, false, false
 			}
-			sawRichLinkWrapper = true
-			meta = next
-			if isRichLinkClassObject(meta) {
-				sawRichLinkWrapper = true
-			}
+			meta, sawRichLinkWrapper = next, true
 			continue
 		}
-		if next, ok := meta["metadata"].(map[string]any); ok && isRichLinkClassObject(next) {
-			sawRichLinkWrapper = true
-			meta = next
+		if next, isMap := meta["metadata"].(map[string]any); isMap && isRichLinkClassObject(next) {
+			meta, sawRichLinkWrapper = next, true
 			continue
 		}
 		break
 	}
-	if isAppExtensionObject(meta) {
+	return meta, sawRichLinkWrapper, !isAppExtensionObject(meta)
+}
+
+func parseRichLinkPayload(bbMessage Message) *parsedRichLink {
+	bundleID, _ := bbMessage.BalloonBundleID.(string)
+	bundleID = strings.TrimSpace(bundleID)
+	if bundleID != "" && bundleID != urlBalloonBundleID {
+		// Skip iMessage app extension / Digital Touch / sticker / payment balloons.
+		return nil
+	}
+	root := unarchivePayloadData(bbMessage.PayloadData)
+	if root == nil || isAppExtensionObject(root) {
+		return nil
+	}
+	meta, sawRichLinkWrapper, ok := unwrapLinkMetadata(root)
+	if !ok {
 		return nil
 	}
 
 	rl := &imessage.RichLink{
-		OriginalURL:            firstNonEmptyString(meta, "originalURL", "originalUrl"),
-		URL:                    firstNonEmptyString(meta, "URL", "url"),
-		Title:                  firstNonEmptyString(meta, "title"),
-		Summary:                firstNonEmptyString(meta, "summary"),
-		SelectedText:           firstNonEmptyString(meta, "selectedText"),
-		SiteName:               firstNonEmptyString(meta, "siteName"),
-		RelatedURL:             firstNonEmptyString(meta, "relatedURL", "relatedUrl"),
-		Creator:                firstNonEmptyString(meta, "creator"),
-		CreatorFacebookProfile: firstNonEmptyString(meta, "creatorFacebookProfile"),
-		CreatorTwitterUsername: firstNonEmptyString(meta, "creatorTwitterUsername"),
-		ItemType:               firstNonEmptyString(meta, "itemType"),
+		OriginalURL:  firstNonEmptyString(meta, "originalURL", "originalUrl"),
+		URL:          firstNonEmptyString(meta, "URL", "url"),
+		Title:        firstNonEmptyString(meta, "title"),
+		Summary:      firstNonEmptyString(meta, "summary"),
+		SelectedText: firstNonEmptyString(meta, "selectedText"),
+		ItemType:     firstNonEmptyString(meta, "itemType"),
 	}
+	// A site name alone still makes a preview (whose attachments get consumed).
+	hasSiteName := firstNonEmptyString(meta, "siteName") != ""
+	parsed := &parsedRichLink{richLink: rl, imageSubIdx: -1, iconSubIdx: -1}
 
-	imageSubIdx := -1
-	iconSubIdx := -1
-	var extraImageSubIdxs []int
-
-	if imgAsset, idx := parseRichLinkAsset(meta["image"]); imgAsset != nil || idx >= 0 {
-		mergeRichLinkAsset(&rl.Image, imgAsset)
-		if idx >= 0 {
-			imageSubIdx = idx
+	for _, key := range []string{"image", "imageMetadata"} {
+		asset, idx := parseRichLinkAsset(meta[key])
+		mergeRichLinkAsset(&rl.Image, asset)
+		if parsed.imageSubIdx < 0 {
+			parsed.imageSubIdx = idx
 		}
 	}
-	if imgMeta, idx := parseRichLinkAsset(meta["imageMetadata"]); imgMeta != nil || idx >= 0 {
-		mergeRichLinkAsset(&rl.Image, imgMeta)
-		if imageSubIdx < 0 && idx >= 0 {
-			imageSubIdx = idx
+	for _, key := range []string{"icon", "iconMetadata"} {
+		if _, idx := parseRichLinkAsset(meta[key]); parsed.iconSubIdx < 0 {
+			parsed.iconSubIdx = idx
 		}
 	}
-
-	if iconAsset, idx := parseRichLinkAsset(meta["icon"]); iconAsset != nil || idx >= 0 {
-		mergeRichLinkAsset(&rl.Icon, iconAsset)
-		if idx >= 0 {
-			iconSubIdx = idx
-		}
-	}
-	if iconMeta, idx := parseRichLinkAsset(meta["iconMetadata"]); iconMeta != nil || idx >= 0 {
-		mergeRichLinkAsset(&rl.Icon, iconMeta)
-		if iconSubIdx < 0 && idx >= 0 {
-			iconSubIdx = idx
-		}
-	}
-
 	for _, listKey := range []string{"images", "alternateImages"} {
-		if rawList, ok := meta[listKey].([]any); ok {
-			for _, item := range rawList {
-				asset, idx := parseRichLinkAsset(item)
-				if idx >= 0 {
-					extraImageSubIdxs = append(extraImageSubIdxs, idx)
-				}
-				if asset != nil {
-					rl.Images = append(rl.Images, *asset)
-				}
+		list, _ := meta[listKey].([]any)
+		for _, item := range list {
+			if _, idx := parseRichLinkAsset(item); idx >= 0 {
+				parsed.extraImageSubIdxs = append(parsed.extraImageSubIdxs, idx)
 			}
 		}
 	}
-
-	// Parse specialization metadata (Apple Music, Maps, Podcasts, YouTube, App Store, etc.) as fallback.
 	if spec, ok := meta["specialization"].(map[string]any); ok && !isAppExtensionObject(spec) {
-		if rl.Title == "" {
-			rl.Title = firstNonEmptyString(spec, "title", "name", "song", "album")
-		}
-		if rl.Summary == "" {
-			rl.Summary = firstNonEmptyString(spec, "summary", "subtitle", "caption", "artist", "address", "category")
-		}
-		if rl.SiteName == "" {
-			rl.SiteName = firstNonEmptyString(spec, "siteName", "store", "publisher")
-		}
-		if rl.Creator == "" {
-			rl.Creator = firstNonEmptyString(spec, "creator", "artist", "author")
-		}
-		if rl.URL == "" {
-			rl.URL = firstNonEmptyString(spec, "URL", "url")
-		}
-		if rl.OriginalURL == "" {
-			rl.OriginalURL = firstNonEmptyString(spec, "originalURL", "originalUrl")
-		}
-
-		for _, imgKey := range []string{"artwork", "image", "thumbnail", "darkImage", "artworkMetadata", "imageMetadata"} {
-			if rawImg, exists := spec[imgKey]; exists {
-				asset, idx := parseRichLinkAsset(rawImg)
-				if asset != nil {
-					mergeRichLinkAsset(&rl.Image, asset)
-				}
-				if imageSubIdx < 0 && idx >= 0 {
-					imageSubIdx = idx
-				} else if idx >= 0 && idx != imageSubIdx {
-					extraImageSubIdxs = append(extraImageSubIdxs, idx)
-				}
-			}
-		}
-		for _, iconKey := range []string{"icon", "iconMetadata"} {
-			if rawIcon, exists := spec[iconKey]; exists {
-				asset, idx := parseRichLinkAsset(rawIcon)
-				if asset != nil {
-					mergeRichLinkAsset(&rl.Icon, asset)
-				}
-				if iconSubIdx < 0 && idx >= 0 {
-					iconSubIdx = idx
-				} else if idx >= 0 && idx != iconSubIdx {
-					extraImageSubIdxs = append(extraImageSubIdxs, idx)
-				}
-			}
-		}
+		hasSiteName = parsed.applySpecialization(spec) || hasSiteName
 	}
 
-	if rl.URL == "" && rl.OriginalURL != "" {
+	if rl.URL == "" {
 		rl.URL = rl.OriginalURL
-	} else if rl.OriginalURL == "" && rl.URL != "" {
+	} else if rl.OriginalURL == "" {
 		rl.OriginalURL = rl.URL
 	}
-
-	hasMetadata := rl.URL != "" || rl.OriginalURL != "" || rl.Title != "" || rl.Summary != "" || rl.SelectedText != "" || rl.SiteName != ""
-	if !hasMetadata {
+	if rl.URL == "" && rl.Title == "" && rl.Summary == "" && rl.SelectedText == "" && !hasSiteName {
 		return nil
 	}
-
-	// If neither URLBalloonProvider nor RichLink/LPLinkMetadata class was present, require an HTTP(S) URL
+	// Without a URL balloon or RichLink/LPLinkMetadata class, require an HTTP(S) URL
 	// so unrelated non-URL payloadData blobs are not misclassified as rich links.
 	if bundleID == "" && !sawRichLinkWrapper && !isValidHTTPURL(rl.URL) && !isValidHTTPURL(rl.OriginalURL) {
 		return nil
 	}
+	return parsed
+}
 
-	return &parsedRichLink{
-		richLink:          rl,
-		imageSubIdx:       imageSubIdx,
-		iconSubIdx:        iconSubIdx,
-		extraImageSubIdxs: extraImageSubIdxs,
+// applySpecialization fills gaps from Apple Music, Maps, Podcasts, App Store
+// and similar specialization metadata. It reports whether a site name was found.
+func (p *parsedRichLink) applySpecialization(spec map[string]any) bool {
+	rl := p.richLink
+	if rl.Title == "" {
+		rl.Title = firstNonEmptyString(spec, "title", "name", "song", "album")
 	}
+	if rl.Summary == "" {
+		rl.Summary = firstNonEmptyString(spec, "summary", "subtitle", "caption", "artist", "address", "category")
+	}
+	if rl.URL == "" {
+		rl.URL = firstNonEmptyString(spec, "URL", "url")
+	}
+	if rl.OriginalURL == "" {
+		rl.OriginalURL = firstNonEmptyString(spec, "originalURL", "originalUrl")
+	}
+	for _, key := range []string{"artwork", "image", "thumbnail", "darkImage", "artworkMetadata", "imageMetadata", "icon", "iconMetadata"} {
+		raw, exists := spec[key]
+		if !exists {
+			continue
+		}
+		asset, idx := parseRichLinkAsset(raw)
+		slot := &p.iconSubIdx
+		if !strings.HasPrefix(key, "icon") {
+			mergeRichLinkAsset(&rl.Image, asset)
+			slot = &p.imageSubIdx
+		}
+		if *slot < 0 {
+			*slot = idx
+		} else if idx >= 0 && idx != *slot {
+			p.extraImageSubIdxs = append(p.extraImageSubIdxs, idx)
+		}
+	}
+	return firstNonEmptyString(spec, "siteName", "store", "publisher") != ""
 }
 
 func isRichLinkPreviewAttachment(bbAtt Attachment, downloaded *imessage.Attachment) bool {
-	if bbAtt.HideAttachment {
-		return true
-	}
-	if strings.HasSuffix(strings.ToLower(bbAtt.TransferName), ".pluginpayloadattachment") {
-		return true
-	}
-	if strings.Contains(strings.ToLower(bbAtt.UTI), "pluginpayloadattachment") {
-		return true
-	}
-	if downloaded != nil && strings.HasSuffix(strings.ToLower(downloaded.FileName), ".pluginpayloadattachment") {
-		return true
-	}
-	return false
+	return bbAtt.HideAttachment ||
+		strings.HasSuffix(strings.ToLower(bbAtt.TransferName), ".pluginpayloadattachment") ||
+		strings.Contains(strings.ToLower(bbAtt.UTI), "pluginpayloadattachment") ||
+		(downloaded != nil && strings.HasSuffix(strings.ToLower(downloaded.FileName), ".pluginpayloadattachment"))
 }
 
 func detectPreviewImageMimeType(declaredMime string, data []byte) string {
@@ -1000,49 +634,18 @@ func detectPreviewImageMimeType(declaredMime string, data []byte) string {
 	if detected := http.DetectContentType(data); strings.HasPrefix(detected, "image/") {
 		return stripMimeParams(detected)
 	}
-	if m := mimetype.Detect(data); m != nil && strings.HasPrefix(m.String(), "image/") {
+	if m := mimetype.Detect(data); strings.HasPrefix(m.String(), "image/") {
 		return stripMimeParams(m.String())
 	}
 	return ""
 }
 
-func setRichLinkAssetData(asset **imessage.RichLinkAsset, data []byte, mimeType string, width, height int64) {
-	if len(data) == 0 {
-		return
-	}
-	if *asset == nil {
-		*asset = &imessage.RichLinkAsset{}
-	}
-	(*asset).Source = &imessage.RichLinkAssetSource{Data: data}
-	if mimeType != "" && normalizeImageMimeType((*asset).MimeType) == "" {
-		(*asset).MimeType = mimeType
-	}
-	if (*asset).Size == nil && width > 0 && height > 0 {
-		(*asset).Size = &imessage.RichLinkAssetSize{
-			Width:  float64(width),
-			Height: float64(height),
-		}
-	}
-}
-
 func readFileCapped(path string, maxBytes int64) ([]byte, error) {
-	if strings.HasPrefix(path, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get home directory: %w", err)
-		}
-		path = filepath.Join(home, path[2:])
-	}
-	f, err := os.Open(path) //nolint:gosec // G304: path is a BlueBubbles attachment path on this Mac, size-capped below
+	f, err := os.Open(path) //nolint:gosec // G304: path is the connector's own temp file, size-capped below
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close() //nolint:errcheck // closing a read-only file can't lose data
-
-	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
-		return nil, errPreviewAttachmentTooLarge
-	}
-
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
@@ -1053,40 +656,22 @@ func readFileCapped(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+// readAndDeletePreviewAttachment reads a downloaded preview image and deletes
+// its temp file. It returns no data unless the file is a readable image.
 func (bb *blueBubbles) readAndDeletePreviewAttachment(bbAtt Attachment, att *imessage.Attachment) ([]byte, string) {
-	if att == nil {
+	defer bb.deletePreviewAttachment(att)
+	if att == nil || att.DownloadError != "" || att.PathOnDisk == "" {
 		return nil, ""
 	}
-	defer func() {
-		if att.IsTemp && att.PathOnDisk != "" {
-			if err := att.Delete(); err != nil && !errors.Is(err, os.ErrNotExist) {
-				bb.log.Warn().Err(err).Str("path", att.PathOnDisk).Str("attachmentGUID", att.GUID).Msg("Failed to delete consumed rich link preview temp file")
-			}
-		}
-	}()
-
-	if att.DownloadError != "" || att.PathOnDisk == "" {
-		return nil, ""
-	}
-
 	if bbAtt.TotalBytes > maxInlineDataBytes {
-		bb.log.Warn().Int64("totalBytes", bbAtt.TotalBytes).Int("maxBytes", maxInlineDataBytes).Str("attachmentGUID", att.GUID).Msg("Skipping oversized rich link preview attachment")
+		bb.log.Warn().Int64("totalBytes", bbAtt.TotalBytes).Str("attachmentGUID", att.GUID).Msg("Skipping oversized rich link preview attachment")
 		return nil, ""
 	}
-
 	data, err := readFileCapped(att.PathOnDisk, maxInlineDataBytes)
 	if err != nil {
-		if errors.Is(err, errPreviewAttachmentTooLarge) {
-			bb.log.Warn().Int("maxBytes", maxInlineDataBytes).Str("path", att.PathOnDisk).Str("attachmentGUID", att.GUID).Msg("Skipping oversized rich link preview attachment")
-		} else {
-			bb.log.Warn().Err(err).Str("path", att.PathOnDisk).Str("attachmentGUID", att.GUID).Msg("Failed to read rich link preview attachment")
-		}
+		bb.log.Warn().Err(err).Str("attachmentGUID", att.GUID).Msg("Failed to read rich link preview attachment")
 		return nil, ""
 	}
-	if len(data) == 0 {
-		return nil, ""
-	}
-
 	declaredMime := att.MimeType
 	if declaredMime == "" {
 		declaredMime = bbAtt.MimeType
@@ -1098,111 +683,82 @@ func (bb *blueBubbles) readAndDeletePreviewAttachment(bbAtt Attachment, att *ime
 	return data, mimeType
 }
 
+func (bb *blueBubbles) deletePreviewAttachment(att *imessage.Attachment) {
+	if att == nil || !att.IsTemp || att.PathOnDisk == "" {
+		return
+	}
+	if err := att.Delete(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		bb.log.Warn().Err(err).Str("attachmentGUID", att.GUID).Msg("Failed to delete consumed rich link preview temp file")
+	}
+}
+
+// applyRichLinkAttachments sets message.RichLink and moves its preview images
+// out of message.Attachments, so Matrix doesn't get raw .pluginPayloadAttachment
+// files (and CaptionInMessage doesn't merge the link text onto a preview image).
+// The remaining attachments are compacted, so a plain rich-link message has its
+// text at part 0.
 func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parsedRichLink, message *imessage.Message) {
-	if parsed == nil || parsed.richLink == nil {
-		return
-	}
-
 	message.RichLink = parsed.richLink
-
-	if len(bbMessage.Attachments) == 0 || len(message.Attachments) == 0 {
+	n := min(len(message.Attachments), len(bbMessage.Attachments))
+	if n == 0 {
 		return
 	}
-
 	consumed := make(map[int]bool)
-
-	// Pass 1: apply preview attachments explicitly referenced by richLinkImageAttachmentSubstituteIndex.
-	// Always require isRichLinkPreviewAttachment so a payload index can never delete a real user attachment.
-	var cachedImgIdx = -1
-	var cachedImgData []byte
-	var cachedImgMime string
-
-	if parsed.imageSubIdx >= 0 && parsed.imageSubIdx < len(message.Attachments) && parsed.imageSubIdx < len(bbMessage.Attachments) {
-		idx := parsed.imageSubIdx
+	isPreview := func(idx int) bool {
+		return idx >= 0 && idx < n && !consumed[idx] && isRichLinkPreviewAttachment(bbMessage.Attachments[idx], message.Attachments[idx])
+	}
+	// useImage consumes preview attachment idx, taking it as the link image
+	// when overwrite is set or no image data is known yet. A payload index
+	// never consumes an attachment that isn't a preview.
+	useImage := func(idx int, overwrite bool) {
+		if !isPreview(idx) {
+			return
+		}
+		consumed[idx] = true
+		if !overwrite && hasAssetData(parsed.richLink.Image) {
+			bb.deletePreviewAttachment(message.Attachments[idx])
+			return
+		}
 		bbAtt := bbMessage.Attachments[idx]
-		if isRichLinkPreviewAttachment(bbAtt, message.Attachments[idx]) {
-			data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
-			if len(data) > 0 {
-				setRichLinkAssetData(&parsed.richLink.Image, data, mimeType, bbAtt.Width, bbAtt.Height)
-				cachedImgIdx = idx
-				cachedImgData = data
-				cachedImgMime = mimeType
-			}
-			consumed[idx] = true
-		}
-	}
-
-	if parsed.iconSubIdx >= 0 && parsed.iconSubIdx < len(message.Attachments) && parsed.iconSubIdx < len(bbMessage.Attachments) {
-		idx := parsed.iconSubIdx
-		bbAtt := bbMessage.Attachments[idx]
-		if isRichLinkPreviewAttachment(bbAtt, message.Attachments[idx]) {
-			if idx == cachedImgIdx && len(cachedImgData) > 0 {
-				setRichLinkAssetData(&parsed.richLink.Icon, cachedImgData, cachedImgMime, bbAtt.Width, bbAtt.Height)
-			} else if !consumed[idx] {
-				data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
-				if len(data) > 0 {
-					setRichLinkAssetData(&parsed.richLink.Icon, data, mimeType, bbAtt.Width, bbAtt.Height)
-				}
-			}
-			consumed[idx] = true
-		}
-	}
-
-	for _, idx := range parsed.extraImageSubIdxs {
-		if idx >= 0 && idx < len(message.Attachments) && idx < len(bbMessage.Attachments) && !consumed[idx] {
-			bbAtt := bbMessage.Attachments[idx]
-			if !isRichLinkPreviewAttachment(bbAtt, message.Attachments[idx]) {
-				continue
-			}
-			data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
-			if len(data) > 0 && (parsed.richLink.Image == nil || parsed.richLink.Image.Source == nil || len(parsed.richLink.Image.Source.Data) == 0) {
-				setRichLinkAssetData(&parsed.richLink.Image, data, mimeType, bbAtt.Width, bbAtt.Height)
-			}
-			consumed[idx] = true
-		}
-	}
-
-	// Pass 2: consume any remaining .pluginPayloadAttachment / hidden preview attachments.
-	for i := 0; i < len(message.Attachments) && i < len(bbMessage.Attachments); i++ {
-		if consumed[i] {
-			continue
-		}
-		bbAtt := bbMessage.Attachments[i]
-		att := message.Attachments[i]
-		if !isRichLinkPreviewAttachment(bbAtt, att) {
-			continue
-		}
-
-		data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, att)
-		consumed[i] = true
+		data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
 		if len(data) == 0 {
-			continue
+			return
 		}
-
-		if parsed.richLink.Image == nil || parsed.richLink.Image.Source == nil || len(parsed.richLink.Image.Source.Data) == 0 {
-			setRichLinkAssetData(&parsed.richLink.Image, data, mimeType, bbAtt.Width, bbAtt.Height)
-		} else if parsed.richLink.Icon == nil || parsed.richLink.Icon.Source == nil || len(parsed.richLink.Icon.Source.Data) == 0 {
-			setRichLinkAssetData(&parsed.richLink.Icon, data, mimeType, bbAtt.Width, bbAtt.Height)
+		image := parsed.richLink.Image
+		if image == nil {
+			image = &imessage.RichLinkAsset{}
+			parsed.richLink.Image = image
+		}
+		image.Source = &imessage.RichLinkAssetSource{Data: data}
+		if normalizeImageMimeType(image.MimeType) == "" {
+			image.MimeType = mimeType
+		}
+		if image.Size == nil && bbAtt.Width > 0 && bbAtt.Height > 0 {
+			image.Size = &imessage.RichLinkAssetSize{Width: float64(bbAtt.Width), Height: float64(bbAtt.Height)}
 		}
 	}
 
-	// Pass 3: exclude consumed preview attachments from message.Attachments so Matrix does
-	// not receive raw duplicate .pluginPayloadAttachment files (and CaptionInMessage does not
-	// merge the URL text onto a preview image and drop com.beeper.linkpreviews).
-	// Intentionally compacts remaining attachments so plain rich-link messages place the text
-	// at part 0 (note: this shifts part indices relative to chat.db's raw attachment list,
-	// which means edits to rich-link messages bridged before this change may miss their old part).
-	if len(consumed) > 0 {
-		remaining := make([]*imessage.Attachment, 0, len(message.Attachments)-len(consumed))
-		for i, att := range message.Attachments {
-			if !consumed[i] {
-				remaining = append(remaining, att)
-			}
+	useImage(parsed.imageSubIdx, true)
+	// The site icon isn't bridged, but its attachment is still a preview file.
+	if isPreview(parsed.iconSubIdx) {
+		consumed[parsed.iconSubIdx] = true
+		bb.deletePreviewAttachment(message.Attachments[parsed.iconSubIdx])
+	}
+	for _, idx := range parsed.extraImageSubIdxs {
+		useImage(idx, false)
+	}
+	for i := range n {
+		useImage(i, false)
+	}
+
+	remaining := message.Attachments[:0]
+	for i, att := range message.Attachments {
+		if !consumed[i] {
+			remaining = append(remaining, att)
 		}
-		if len(remaining) == 0 {
-			message.Attachments = nil
-		} else {
-			message.Attachments = remaining
-		}
+	}
+	message.Attachments = remaining
+	if len(remaining) == 0 {
+		message.Attachments = nil
 	}
 }

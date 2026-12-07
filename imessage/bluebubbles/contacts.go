@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -14,11 +15,7 @@ import (
 )
 
 func (bb *blueBubbles) contactRefreshLoop() {
-	interval := bb.contactRefreshInterval
-	if interval <= 0 {
-		interval = defaultContactRefreshInterval
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(bb.contactRefreshInterval)
 	defer ticker.Stop()
 
 	for {
@@ -223,11 +220,11 @@ func (bb *blueBubbles) RefreshContactList() error {
 	bb.contactsRefreshLock.Lock()
 	defer bb.contactsRefreshLock.Unlock()
 
-	var contactResponse ContactResponse
-
-	err := bb.apiGet("/api/v1/contact", map[string]string{
-		"extraProperties": "avatar",
-	}, &contactResponse)
+	contactResponse, err := call[[]Contact](bb, apiRequest{
+		method: http.MethodGet,
+		path:   "/api/v1/contact",
+		query:  map[string]string{"extraProperties": "avatar"},
+	})
 	if err != nil {
 		return err
 	}

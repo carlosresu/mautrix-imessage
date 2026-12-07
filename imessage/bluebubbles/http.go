@@ -16,78 +16,211 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
+// maxErrorBodyBytes bounds how much of a non-2xx response body is read for the error message.
+const maxErrorBodyBytes = 4096
+
 type httpClientKind int
 
 const (
-	clientDefault httpClientKind = iota
-	clientProbe
-	clientSend
-	clientMedia
+	clientDefault httpClientKind = iota // 30s, for ordinary API calls
+	clientProbe                         // 5s, for capability and chat-existence probes
+	clientSend                          // 2m, for sends that Messages.app may take a while to accept
+	clientMedia                         // 2m, for uploads and downloads of attachments
 )
 
-func (bb *blueBubbles) getHTTPClient(kind httpClientKind) *http.Client {
+func (bb *blueBubbles) client(kind httpClientKind) *http.Client {
 	switch kind {
 	case clientProbe:
-		if bb.probeHTTPClient != nil {
-			return bb.probeHTTPClient
-		}
-		return &http.Client{Timeout: defaultProbeHTTPTimeout}
+		return bb.probeHTTPClient
 	case clientSend:
-		if bb.sendHTTPClient != nil {
-			return bb.sendHTTPClient
-		}
-		return &http.Client{Timeout: defaultSendHTTPTimeout}
+		return bb.sendHTTPClient
 	case clientMedia:
-		if bb.mediaHTTPClient != nil {
-			return bb.mediaHTTPClient
-		}
-		return &http.Client{Timeout: defaultMediaHTTPTimeout}
+		return bb.mediaHTTPClient
 	case clientDefault:
-		fallthrough
-	default:
-		if bb.httpClient != nil {
-			return bb.httpClient
-		}
-		return &http.Client{Timeout: defaultHTTPTimeout}
 	}
+	return bb.httpClient
 }
 
-func (bb *blueBubbles) apiProbeGet(path string, queryParams map[string]string, target interface{}) error {
-	reqURL, err := bb.apiURL(path, queryParams)
-	if err != nil {
-		return bb.sanitizeError(err)
-	}
-	req, err := http.NewRequestWithContext(bb.context(), http.MethodGet, reqURL, nil)
-	if err != nil {
-		return bb.sanitizeError(err)
-	}
-	response, err := bb.getHTTPClient(clientProbe).Do(req)
-	if err != nil {
-		return bb.sanitizeError(err)
-	}
-	defer response.Body.Close()
+// apiResponse is the envelope every BlueBubbles REST endpoint returns.
+type apiResponse[T any] struct {
+	Status   int64        `json:"status"`
+	Message  string       `json:"message"`
+	Data     T            `json:"data"`
+	Metadata PageMetadata `json:"metadata,omitzero"`
+	Error    any          `json:"error,omitempty"`
+}
 
-	responseBody, err := io.ReadAll(response.Body)
+// statusResponse is a response whose data the bridge doesn't read.
+type statusResponse = apiResponse[any]
+
+// apiRequest describes one call to the BlueBubbles REST API.
+type apiRequest struct {
+	method string
+	path   string
+	query  map[string]string
+	// body is JSON-encoded, unless it is a form.
+	body   any
+	client httpClientKind
+	// send marks a request that may have reached Messages.app even if it timed
+	// out, so timeouts are reported as imessage.ErrSendTimeout.
+	send bool
+	// unlocked skips bbRequestLock, so probes, read receipts and attachment
+	// downloads never wait behind a slow send (and vice versa).
+	unlocked bool
+	// quiet leaves logging failures to the caller.
+	quiet bool
+	// ctx defaults to the connector's lifetime context.
+	ctx context.Context
+	// maxBody caps how much of a successful response is read (0: no cap).
+	maxBody int64
+}
+
+// form is a multipart/form-data body with one file part.
+type form struct {
+	fields   map[string]string
+	fileKey  string
+	fileName string
+	file     []byte
+}
+
+// call sends r and decodes the response envelope.
+func call[T any](bb *blueBubbles, r apiRequest) (apiResponse[T], error) {
+	var res apiResponse[T]
+	err := bb.do(r, &res)
+	return res, err
+}
+
+// do sends r and decodes a non-empty response body into target (if non-nil).
+func (bb *blueBubbles) do(r apiRequest, target any) error {
+	resp, err := bb.open(r)
 	if err != nil {
-		return bb.sanitizeError(err)
+		return err
 	}
-	if err := checkHTTPStatus(http.MethodGet, path, response, responseBody); err != nil {
-		return bb.sanitizeError(err)
+	defer resp.Body.Close()
+
+	var reader io.Reader = resp.Body
+	if r.maxBody > 0 {
+		reader = io.LimitReader(resp.Body, r.maxBody)
 	}
-	if target != nil {
-		if err := json.Unmarshal(responseBody, target); err != nil {
-			return err
-		}
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return bb.requestFailed(r, err)
+	}
+	if target == nil || len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(body, target); err != nil {
+		return bb.requestFailed(r, fmt.Errorf("failed to decode response: %w", err))
 	}
 	return nil
 }
 
-type formFile struct {
-	Filename string
-	Data     []byte
+// open sends r and returns the response when its status is 2xx. The caller
+// must close the body. Every returned error is sanitized.
+func (bb *blueBubbles) open(r apiRequest) (*http.Response, error) {
+	req, err := bb.newRequest(r)
+	if err != nil {
+		return nil, bb.requestFailed(r, err)
+	}
+	if !r.unlocked {
+		bb.bbRequestLock.Lock()
+	}
+	resp, err := bb.client(r.client).Do(req)
+	if !r.unlocked {
+		bb.bbRequestLock.Unlock()
+	}
+	if err != nil {
+		return nil, bb.requestFailed(r, err)
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	snippet, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	if err != nil {
+		return nil, bb.requestFailed(r, err)
+	}
+	return nil, bb.requestFailed(r, newHTTPStatusError(r.method, r.path, resp.StatusCode, snippet))
 }
 
-func (bb *blueBubbles) joinBasePath(basePath, relPath string) string {
+func (bb *blueBubbles) newRequest(r apiRequest) (*http.Request, error) {
+	reqURL, err := bb.apiURL(r.path, r.query)
+	if err != nil {
+		return nil, err
+	}
+	var body io.Reader
+	contentType := ""
+	switch b := r.body.(type) {
+	case nil:
+		if r.method != http.MethodGet {
+			contentType = "application/json"
+		}
+	case form:
+		buf, ct, err := b.encode()
+		if err != nil {
+			return nil, err
+		}
+		body, contentType = buf, ct
+	default:
+		payload, err := json.Marshal(b)
+		if err != nil {
+			return nil, err
+		}
+		body, contentType = bytes.NewReader(payload), "application/json"
+	}
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = bb.context()
+	}
+	req, err := http.NewRequestWithContext(ctx, r.method, reqURL, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return req, nil
+}
+
+func (f form) encode() (*bytes.Buffer, string, error) {
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	for key, value := range f.fields {
+		if err := w.WriteField(key, value); err != nil {
+			return nil, "", err
+		}
+	}
+	fileName := f.fileName
+	if fileName == "" {
+		fileName = "attachment"
+	}
+	part, err := w.CreateFormFile(f.fileKey, fileName)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := part.Write(f.file); err != nil {
+		return nil, "", err
+	}
+	if err := w.Close(); err != nil {
+		return nil, "", err
+	}
+	return &buf, w.FormDataContentType(), nil
+}
+
+// requestFailed sanitizes err, marks send timeouts, and logs the failure
+// unless the request is quiet or the connector is stopping.
+func (bb *blueBubbles) requestFailed(r apiRequest, err error) error {
+	err = bb.sanitizeError(err)
+	if r.send && isTimeoutError(err) {
+		err = fmt.Errorf("%w: %w", imessage.ErrSendTimeout, err)
+	}
+	if !r.quiet && bb.context().Err() == nil {
+		bb.log.Warn().Err(err).Str("method", r.method).Str("path", r.path).Msg("BlueBubbles request failed")
+	}
+	return err
+}
+
+func joinBasePath(basePath, relPath string) string {
 	base := strings.TrimRight(basePath, "/")
 	rel := strings.TrimLeft(relPath, "/")
 	if base == "" {
@@ -96,36 +229,41 @@ func (bb *blueBubbles) joinBasePath(basePath, relPath string) string {
 	return base + "/" + rel
 }
 
-func (bb *blueBubbles) apiURL(path string, queryParams map[string]string) (string, error) {
+// serverURL parses bluebubbles_url and checks it uses one of the given schemes.
+func (bb *blueBubbles) serverURL(schemes ...string) (*url.URL, error) {
 	rawURL := strings.TrimSpace(bb.bridge.GetConnectorConfig().BlueBubblesURL)
 	if rawURL == "" {
-		return "", errors.New("bluebubbles_url is not configured")
+		return nil, errors.New("bluebubbles_url is not configured")
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		bb.log.Error().Err(err).Msg("Error parsing BlueBubbles URL")
-		return "", fmt.Errorf("invalid bluebubbles_url: %w", err)
+		return nil, fmt.Errorf("invalid bluebubbles_url: %w", err)
 	}
-	switch u.Scheme {
-	case "http", "https":
-	default:
-		return "", fmt.Errorf("unsupported bluebubbles_url scheme %q", u.Scheme)
+	ok := false
+	for _, scheme := range schemes {
+		ok = ok || u.Scheme == scheme
+	}
+	if !ok {
+		return nil, fmt.Errorf("unsupported bluebubbles_url scheme %q", u.Scheme)
 	}
 	if u.Host == "" {
-		return "", errors.New("invalid bluebubbles_url: missing host")
+		return nil, errors.New("invalid bluebubbles_url: missing host")
 	}
+	return u, nil
+}
 
-	u.Path = bb.joinBasePath(u.Path, path)
-
+func (bb *blueBubbles) apiURL(path string, queryParams map[string]string) (string, error) {
+	u, err := bb.serverURL("http", "https")
+	if err != nil {
+		return "", err
+	}
+	u.Path = joinBasePath(u.Path, path)
 	q := u.Query()
 	q.Set("password", bb.bridge.GetConnectorConfig().BlueBubblesPassword)
-
 	for key, value := range queryParams {
 		q.Add(key, value)
 	}
-
 	u.RawQuery = q.Encode()
-
 	return u.String(), nil
 }
 
@@ -140,15 +278,27 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("BlueBubbles %s %s returned HTTP %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
 }
 
+func newHTTPStatusError(method, path string, status int, body []byte) *HTTPStatusError {
+	snippet := strings.TrimSpace(string(body))
+	if len(snippet) > 256 {
+		snippet = snippet[:256] + "..."
+	}
+	return &HTTPStatusError{Method: method, Path: path, StatusCode: status, Body: snippet}
+}
+
+// statusError reports a response envelope whose status isn't 200 as a failure
+// to do action.
+func statusError(action string, status int64, message string) error {
+	return fmt.Errorf("could not %s (status %d: %s)", action, status, message)
+}
+
 type redactedError struct {
 	msg   string
 	cause error
 }
 
 func (e *redactedError) Error() string { return e.msg }
-
 func (e *redactedError) Unwrap() error { return e.cause }
-
 func (e *redactedError) Timeout() bool { return isTimeoutError(e.cause) }
 
 func isTimeoutError(err error) bool {
@@ -192,14 +342,13 @@ func redactURLString(rawURL, secret string) string {
 	return redactSecret(rawURL, secret)
 }
 
+// sanitizeError redacts bluebubbles_password from err while keeping its
+// Timeout() behaviour.
 func (bb *blueBubbles) sanitizeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var secret string
-	if bb.bridge != nil && bb.bridge.GetConnectorConfig() != nil {
-		secret = bb.bridge.GetConnectorConfig().BlueBubblesPassword
-	}
+	secret := bb.bridge.GetConnectorConfig().BlueBubblesPassword
 
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
@@ -223,248 +372,4 @@ func (bb *blueBubbles) sanitizeError(err error) error {
 		return &redactedError{msg: redacted, cause: err}
 	}
 	return err
-}
-
-func checkHTTPStatus(method, path string, resp *http.Response, body []byte) error {
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return nil
-	}
-	snippet := strings.TrimSpace(string(body))
-	if len(snippet) > 256 {
-		snippet = snippet[:256] + "..."
-	}
-	return &HTTPStatusError{
-		Method:     method,
-		Path:       path,
-		StatusCode: resp.StatusCode,
-		Body:       snippet,
-	}
-}
-
-func (bb *blueBubbles) apiGet(path string, queryParams map[string]string, target interface{}) (err error) {
-	reqURL, err := bb.apiURL(path, queryParams)
-	if err != nil {
-		return bb.sanitizeError(err)
-	}
-
-	req, err := http.NewRequestWithContext(bb.context(), http.MethodGet, reqURL, nil)
-	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Str("path", path).Msg("Error creating GET request")
-		return err
-	}
-
-	bb.bbRequestLock.Lock()
-	response, err := bb.getHTTPClient(clientDefault).Do(req)
-	bb.bbRequestLock.Unlock()
-	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Str("path", path).Msg("Error making GET request")
-		return err
-	}
-	defer response.Body.Close()
-
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Str("path", path).Msg("Error reading response body")
-		return err
-	}
-
-	if err := checkHTTPStatus(http.MethodGet, path, response, responseBody); err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Int("status", response.StatusCode).Str("path", path).Msg("BlueBubbles GET request failed")
-		return err
-	}
-
-	if target != nil {
-		if err := json.Unmarshal(responseBody, target); err != nil {
-			bb.log.Error().Err(err).Str("path", path).Msg("Error unmarshalling response body")
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (bb *blueBubbles) apiPost(path string, payload interface{}, target interface{}) error {
-	return bb.apiRequestWithClient(http.MethodPost, path, payload, target, clientDefault, false)
-}
-
-func (bb *blueBubbles) apiPut(path string, payload interface{}, target interface{}) error {
-	return bb.apiRequestWithClient(http.MethodPut, path, payload, target, clientDefault, false)
-}
-
-func (bb *blueBubbles) apiSendPost(path string, payload interface{}, target interface{}) error {
-	return bb.apiRequestWithClient(http.MethodPost, path, payload, target, clientSend, true)
-}
-
-func (bb *blueBubbles) apiDelete(path string, payload interface{}, target interface{}) error {
-	return bb.apiRequestWithClient(http.MethodDelete, path, payload, target, clientDefault, false)
-}
-
-func (bb *blueBubbles) apiRequestWithClient(method, path string, payload interface{}, target interface{}, clientKind httpClientKind, isSend bool) (err error) {
-	reqURL, err := bb.apiURL(path, nil)
-	if err != nil {
-		return bb.sanitizeError(err)
-	}
-
-	var bodyReader io.Reader
-	if payload != nil {
-		payloadJSON, err := json.Marshal(payload)
-		if err != nil {
-			bb.log.Error().Err(err).Str("path", path).Msg("Error marshalling payload")
-			return err
-		}
-		bodyReader = bytes.NewBuffer(payloadJSON)
-	}
-
-	req, err := http.NewRequestWithContext(bb.context(), method, reqURL, bodyReader)
-	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Str("method", method).Str("path", path).Msg("Error creating request")
-		return err
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-
-	bb.bbRequestLock.Lock()
-	response, err := bb.getHTTPClient(clientKind).Do(req)
-	bb.bbRequestLock.Unlock()
-	if err != nil {
-		err = bb.sanitizeError(err)
-		if isSend && isTimeoutError(err) {
-			err = fmt.Errorf("%w: %w", imessage.ErrSendTimeout, err)
-		}
-		bb.log.Error().Err(err).Str("method", method).Str("path", path).Msg("Error making request")
-		return err
-	}
-	defer response.Body.Close()
-
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		err = bb.sanitizeError(err)
-		if isSend && isTimeoutError(err) {
-			err = fmt.Errorf("%w: %w", imessage.ErrSendTimeout, err)
-		}
-		bb.log.Error().Err(err).Str("path", path).Msg("Error reading response body")
-		return err
-	}
-
-	if err := checkHTTPStatus(method, path, response, responseBody); err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Int("status", response.StatusCode).Str("method", method).Str("path", path).Msg("BlueBubbles request failed")
-		return err
-	}
-
-	if target != nil {
-		if err := json.Unmarshal(responseBody, target); err != nil {
-			bb.log.Error().Err(err).Str("path", path).Msg("Error unmarshalling response body")
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (bb *blueBubbles) apiPostAsFormData(path string, formData map[string]interface{}, target interface{}) error {
-	reqURL, err := bb.apiURL(path, nil)
-	if err != nil {
-		return bb.sanitizeError(err)
-	}
-
-	// Create a new buffer to store the file content
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-
-	for key, value := range formData {
-		switch v := value.(type) {
-		case int, bool:
-			if err := writer.WriteField(key, fmt.Sprint(v)); err != nil {
-				return err
-			}
-		case string:
-			if err := writer.WriteField(key, v); err != nil {
-				return err
-			}
-		case formFile:
-			fname := v.Filename
-			if fname == "" {
-				fname = "attachment"
-			}
-			part, err := writer.CreateFormFile(key, fname)
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error creating form-data field")
-				return err
-			}
-			if _, err = part.Write(v.Data); err != nil {
-				bb.log.Error().Err(err).Msg("Error writing file to form-data")
-				return err
-			}
-		case []byte:
-			part, err := writer.CreateFormFile(key, "attachment")
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error creating form-data field")
-				return err
-			}
-			if _, err = part.Write(v); err != nil {
-				bb.log.Error().Err(err).Msg("Error writing file to form-data")
-				return err
-			}
-		default:
-			return fmt.Errorf("unable to serialize %s (type %T) into form-data", key, v)
-		}
-	}
-
-	// Close the multipart writer
-	if err := writer.Close(); err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(bb.context(), http.MethodPost, reqURL, &body)
-	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Str("path", path).Msg("Error creating multipart POST request")
-		return err
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-
-	// Make the HTTP POST request
-	bb.bbRequestLock.Lock()
-	response, err := bb.getHTTPClient(clientMedia).Do(req)
-	bb.bbRequestLock.Unlock()
-	if err != nil {
-		err = bb.sanitizeError(err)
-		if isTimeoutError(err) {
-			err = fmt.Errorf("%w: %w", imessage.ErrSendTimeout, err)
-		}
-		bb.log.Error().Err(err).Str("path", path).Msg("Error making POST request")
-		return err
-	}
-	defer response.Body.Close()
-
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		err = bb.sanitizeError(err)
-		if isTimeoutError(err) {
-			err = fmt.Errorf("%w: %w", imessage.ErrSendTimeout, err)
-		}
-		bb.log.Error().Err(err).Str("path", path).Msg("Error reading response body")
-		return err
-	}
-
-	if err := checkHTTPStatus(http.MethodPost, path, response, responseBody); err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Int("status", response.StatusCode).Str("path", path).Msg("BlueBubbles multipart POST failed")
-		return err
-	}
-
-	if target != nil {
-		if err := json.Unmarshal(responseBody, target); err != nil {
-			bb.log.Error().Err(err).Str("path", path).Msg("Error unmarshalling response body")
-			return err
-		}
-	}
-
-	return nil
 }

@@ -7,11 +7,7 @@ import (
 func (bb *blueBubbles) computeCatchUpSince(disconnectedAtNano int64, now time.Time) time.Time {
 	overlap := bb.catchUpOverlap
 	if overlap <= 0 {
-		readTimeout := time.Duration(bb.wsReadTimeout.Load())
-		if readTimeout <= 0 {
-			readTimeout = defaultWSReadTimeout
-		}
-		overlap = readTimeout + defaultCatchUpExtraMargin
+		overlap = time.Duration(bb.wsReadTimeout.Load()) + defaultCatchUpExtraMargin
 	}
 	base := now
 	if disconnectedAtNano > 0 {
@@ -21,30 +17,17 @@ func (bb *blueBubbles) computeCatchUpSince(disconnectedAtNano int64, now time.Ti
 }
 
 func (bb *blueBubbles) getChatsWithActivityAfter(since, editLookback time.Time) ([]Chat, error) {
-	request := ChatQueryRequest{
-		Limit:  1000,
-		Offset: 0,
-		With: []ChatQueryWith{
-			ChatQueryWithLastMessage,
-			ChatQueryWithSMS,
-		},
-		Sort: QuerySortLastMessage,
-	}
-	scanWindow := bb.catchUpChatScanWindow
-	if scanWindow <= 0 {
-		scanWindow = defaultCatchUpChatScanWindow
-	}
 	// Stop paginating once LastMessage.DateCreated falls past the scan window
 	// (generously wider than Apple's edit/unsend windows and editLookback) so
 	// reconnect catch-up avoids scanning full historical chat archives while
 	// still discovering quiet chats whose pre-window LastMessage was recently
 	// edited or retracted.
-	stopBefore := since.Add(-scanWindow)
+	stopBefore := since.Add(-bb.catchUpChatScanWindow)
 	// Defensive guard in case catchUpChatScanWindow is configured shorter than editLookback.
 	if editLookback.Before(stopBefore) {
 		stopBefore = editLookback
 	}
-	chats, err := bb.queryChatsWithStop(request, []Chat{}, stopBefore.UnixMilli())
+	chats, err := bb.queryChats(stopBefore.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +112,7 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		Sort:     MessageQuerySortDesc,
 	}
 
-	rawMessages, err := bb.queryChatMessages(request, []Message{}, true)
+	rawMessages, err := bb.queryChatMessages(request, true)
 	if err != nil {
 		return 0, err
 	}
@@ -150,7 +133,7 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		}
 		if !inRaw {
 			lm := *chat.LastMessage
-			if full, fetchErr := bb.getMessageWithDetails(chat.LastMessage.GUID); fetchErr == nil && full != nil && full.GUID != "" {
+			if full, fetchErr := bb.getMessage(chat.LastMessage.GUID, messageDetails); fetchErr == nil && full != nil && full.GUID != "" {
 				lm = *full
 			}
 			if len(lm.Chats) == 0 {
@@ -194,7 +177,7 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		isRetracted := raw.DateRetracted != 0
 		isNewEdit := false
 		if raw.DateEdited != 0 {
-			if bb.consumePendingEdit(raw.GUID, raw.Text) {
+			if bb.echoes.consume("edit:"+raw.GUID, raw.Text) {
 				bb.markEdited(raw.GUID, raw.DateEdited)
 			} else if raw.DateEdited >= sinceMs {
 				// Inside the explicit reconnect disconnect window: allow recovering unseen

@@ -1,80 +1,67 @@
 package bluebubbles
 
 import (
-	"fmt"
-	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, allResults []Message, paginate bool) ([]Message, error) {
-	bb.log.Info().Interface("query", query).Msg("queryChatMessages")
+// maxQueryPage is the largest page BlueBubbles serves for message and chat queries.
+const maxQueryPage = 1000
 
-	var resp MessageQueryResponse
-	err := bb.apiGet(fmt.Sprintf("/api/v1/chat/%s/message", query.ChatGUID), bb.messageQueryRequestToMap(&query), &resp)
-	if err != nil {
-		return nil, err
-	}
-
-	allResults = append(allResults, resp.Data...)
-
-	nextPageOffset := resp.Metadata.Offset + resp.Metadata.Limit
-
-	// Determine the limit for the next page
-	var nextLimit int
-	if query.Max != nil && *query.Max > 0 {
-		nextLimit = int(math.Min(float64(*query.Max), 1000))
-	} else {
-		nextLimit = 1000
-	}
-
-	// If there are more messages to fetch and pagination is enabled
-	if paginate && len(resp.Data) > 0 && resp.Metadata.Limit > 0 && (nextPageOffset < resp.Metadata.Total) {
-		// If the next page offset exceeds the maximum limit, adjust the query
-		if nextLimit > 0 && nextPageOffset+int64(nextLimit) > resp.Metadata.Total {
-			nextLimit = int(resp.Metadata.Total - nextPageOffset)
+// queryChatMessages fetches query's page of messages and, when paginate is
+// set, every later page too.
+func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate bool) ([]Message, error) {
+	var all []Message
+	for {
+		bb.log.Debug().Interface("query", query).Msg("Querying chat messages")
+		res, err := call[[]Message](bb, apiRequest{
+			method: http.MethodGet,
+			path:   "/api/v1/chat/" + query.ChatGUID + "/message",
+			query:  query.params(),
+		})
+		if err != nil {
+			return nil, err
 		}
+		all = append(all, res.Data...)
 
-		// Update the query with the new offset and limit
-		query.Offset = int(nextPageOffset)
-		query.Limit = nextLimit
-
-		// Recursively call the function for the next page
-		return bb.queryChatMessages(query, allResults, paginate)
+		page := res.Metadata
+		next := page.Offset + page.Limit
+		if !paginate || len(res.Data) == 0 || page.Limit <= 0 || next >= page.Total {
+			return all, nil
+		}
+		limit := int64(maxQueryPage)
+		if query.Max != nil && *query.Max > 0 {
+			limit = min(int64(*query.Max), maxQueryPage)
+		}
+		query.Offset = int(next)
+		query.Limit = int(min(limit, page.Total-next))
 	}
-
-	return allResults, nil
 }
 
-func (bb *blueBubbles) messageQueryRequestToMap(req *MessageQueryRequest) map[string]string {
-	m := make(map[string]string)
-
-	m["limit"] = fmt.Sprintf("%d", req.Limit)
-	m["offset"] = fmt.Sprintf("%d", req.Offset)
-	m["sort"] = string(req.Sort)
-
-	if req.Before != nil {
-		m["before"] = fmt.Sprintf("%d", *req.Before)
+func (q *MessageQueryRequest) params() map[string]string {
+	m := map[string]string{
+		"limit":  strconv.Itoa(q.Limit),
+		"offset": strconv.Itoa(q.Offset),
+		"sort":   string(q.Sort),
 	}
-
-	if req.After != nil {
-		m["after"] = fmt.Sprintf("%d", *req.After)
+	if q.Before != nil {
+		m["before"] = strconv.FormatInt(*q.Before, 10)
 	}
-
-	// Handling slice of MessageQueryWith
-	if len(req.With) > 0 {
-		with := ""
-		for index, withItem := range req.With {
-			if index == 0 {
-				with = string(withItem)
-			} else {
-				with = with + "," + string(withItem)
-			}
+	if q.After != nil {
+		m["after"] = strconv.FormatInt(*q.After, 10)
+	}
+	if len(q.With) > 0 {
+		with := make([]string, len(q.With))
+		for i, w := range q.With {
+			with[i] = string(w)
 		}
-		m["with"] = with
+		m["with"] = strings.Join(with, ",")
 	}
-
 	return m
 }
 
@@ -90,6 +77,7 @@ func defaultMessageQueryWith() []MessageQueryWith {
 	}
 }
 
+// convertChatQueryMessages converts newest-first query results to oldest-first messages.
 func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Message) []*imessage.Message {
 	resp := make([]*imessage.Message, 0, len(messages))
 	for _, msg := range messages {
@@ -103,186 +91,106 @@ func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Messag
 		}
 		resp = append(resp, converted)
 	}
-	return reverseList(resp)
+	slices.Reverse(resp)
+	return resp
 }
 
-func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) (resp []*imessage.Message, err error) {
-	bb.log.Trace().Str("chatID", chatID).Time("minDate", minDate).Msg("GetMessagesSinceDate")
-
-	after := minDate.UnixNano() / int64(time.Millisecond)
-	request := MessageQueryRequest{
+func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([]*imessage.Message, error) {
+	after := minDate.UnixMilli()
+	messages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    100,
-		Offset:   0,
 		With:     defaultMessageQueryWith(),
 		After:    &after,
 		Sort:     MessageQuerySortDesc,
-	}
-
-	messages, err := bb.queryChatMessages(request, []Message{}, true)
+	}, true)
 	if err != nil {
-		bb.log.Error().Err(err).Interface("request", request).Str("chatID", chatID).Time("minDate", minDate).Str("search", "GetMessagesSinceDate").Msg("Failed to query chat Messages")
 		return nil, err
 	}
-
 	return bb.convertChatQueryMessages(chatID, messages), nil
 }
 
-func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) (resp []*imessage.Message, err error) {
-	bb.log.Trace().Str("chatID", chatID).Int("limit", limit).Msg("GetMessagesWithLimit")
-
-	queryLimit := limit
-	if queryLimit > 1000 {
-		queryLimit = 1000
-	}
-
-	request := MessageQueryRequest{
+func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]*imessage.Message, error) {
+	messages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
-		Limit:    queryLimit,
+		Limit:    min(limit, maxQueryPage),
 		Max:      &limit,
-		Offset:   0,
 		With:     defaultMessageQueryWith(),
 		Sort:     MessageQuerySortDesc,
-	}
-
-	messages, err := bb.queryChatMessages(request, []Message{}, false)
+	}, false)
 	if err != nil {
-		bb.log.Error().Err(err).Interface("request", request).Str("chatID", chatID).Int("limit", limit).Str("search", "GetMessagesWithLimit").Msg("Failed to query chat Messages")
 		return nil, err
 	}
-
 	return bb.convertChatQueryMessages(chatID, messages), nil
 }
 
-func (bb *blueBubbles) getMessage(guid string) (*Message, error) {
-	bb.log.Trace().Str("guid", guid).Msg("getMessage")
+// messageDetails is the related data needed to bridge a message.
+const messageDetails = "chats,attachment,handle,message.attributedBody,message.messageSummaryInfo,message.payloadData"
 
-	var messageResponse MessageResponse
-
-	err := bb.apiGet(fmt.Sprintf("/api/v1/message/%s", guid), map[string]string{
-		"with": "chats",
-	}, &messageResponse)
+// getMessage fetches one message with the given related data ("with").
+func (bb *blueBubbles) getMessage(guid, with string) (*Message, error) {
+	res, err := call[Message](bb, apiRequest{
+		method: http.MethodGet,
+		path:   "/api/v1/message/" + guid,
+		query:  map[string]string{"with": with},
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	return &messageResponse.Data, nil
+	return &res.Data, nil
 }
 
-func (bb *blueBubbles) getMessageWithDetails(guid string) (*Message, error) {
-	bb.log.Trace().Str("guid", guid).Msg("getMessageWithDetails")
-
-	var messageResponse MessageResponse
-	err := bb.apiGet(fmt.Sprintf("/api/v1/message/%s", guid), map[string]string{
-		"with": "chats,attachment,handle,message.attributedBody,message.messageSummaryInfo,message.payloadData",
-	}, &messageResponse)
+func (bb *blueBubbles) GetMessage(guid string) (*imessage.Message, error) {
+	message, err := bb.getMessage(guid, "chats")
 	if err != nil {
 		return nil, err
 	}
-
-	return &messageResponse.Data, nil
+	return bb.convertBBMessageToiMessage(*message)
 }
 
-func (bb *blueBubbles) GetMessage(guid string) (resp *imessage.Message, err error) {
-	bb.log.Trace().Str("guid", guid).Msg("GetMessage")
-
-	message, err := bb.getMessage(guid)
-
-	if err != nil {
-		bb.log.Err(err).Str("guid", guid).Any("response", message).Msg("Failed to get a message from BlueBubbles")
-
-		return nil, err
+// queryChats lists chats newest-activity first. With stopBeforeCreatedMs set,
+// it stops paginating after a page ending in a chat whose last message is
+// older than that.
+func (bb *blueBubbles) queryChats(stopBeforeCreatedMs int64) ([]Chat, error) {
+	query := ChatQueryRequest{
+		Limit: maxQueryPage,
+		With:  []ChatQueryWith{ChatQueryWithLastMessage, ChatQueryWithSMS},
+		Sort:  QuerySortLastMessage,
 	}
-
-	resp, err = bb.convertBBMessageToiMessage(*message)
-
-	if err != nil {
-		bb.log.Err(err).Str("guid", guid).Any("response", message).Msg("Failed to parse a message from BlueBubbles")
-
-		return nil, err
-	}
-
-	return resp, nil
-}
-
-func (bb *blueBubbles) queryChatsWithStop(query ChatQueryRequest, allResults []Chat, stopBeforeCreatedMs int64) ([]Chat, error) {
-	bb.log.Debug().Interface("query", query).Msg("queryChats")
-
-	var resp ChatQueryResponse
-	err := bb.apiPost("/api/v1/chat/query", query, &resp)
-	if err != nil {
-		return nil, err
-	}
-
-	allResults = append(allResults, resp.Data...)
-
-	if len(resp.Data) == 0 || resp.Metadata.Limit <= 0 {
-		return allResults, nil
-	}
-
-	if stopBeforeCreatedMs > 0 && query.Sort == QuerySortLastMessage {
-		lastChat := resp.Data[len(resp.Data)-1]
-		if lastChat.LastMessage == nil || lastChat.LastMessage.DateCreated < stopBeforeCreatedMs {
-			return allResults, nil
+	var all []Chat
+	for {
+		bb.log.Debug().Interface("query", query).Msg("Querying chats")
+		res, err := call[[]Chat](bb, apiRequest{method: http.MethodPost, path: "/api/v1/chat/query", body: query})
+		if err != nil {
+			return nil, err
 		}
+		all = append(all, res.Data...)
+		if len(res.Data) == 0 || res.Metadata.Limit <= 0 {
+			return all, nil
+		}
+		last := res.Data[len(res.Data)-1].LastMessage
+		if stopBeforeCreatedMs > 0 && (last == nil || last.DateCreated < stopBeforeCreatedMs) {
+			return all, nil
+		}
+		next := res.Metadata.Offset + res.Metadata.Limit
+		if next >= res.Metadata.Total {
+			return all, nil
+		}
+		query.Offset, query.Limit = next, res.Metadata.Limit
 	}
-
-	nextPageOffset := resp.Metadata.Offset + resp.Metadata.Limit
-	if nextPageOffset < resp.Metadata.Total {
-		query.Offset = nextPageOffset
-		query.Limit = resp.Metadata.Limit
-		return bb.queryChatsWithStop(query, allResults, stopBeforeCreatedMs)
-	}
-
-	return allResults, nil
 }
 
-func (bb *blueBubbles) GetChatsWithMessagesAfter(minDate time.Time) (resp []imessage.ChatIdentifier, err error) {
-	bb.log.Trace().Time("minDate", minDate).Msg("GetChatsWithMessagesAfter")
-
-	request := ChatQueryRequest{
-		Limit:  1000,
-		Offset: 0,
-		With: []ChatQueryWith{
-			ChatQueryWithLastMessage,
-			ChatQueryWithSMS,
-		},
-		Sort: QuerySortLastMessage,
-	}
-
-	chats, err := bb.queryChatsWithStop(request, []Chat{}, minDate.UnixMilli())
+func (bb *blueBubbles) GetChatsWithMessagesAfter(minDate time.Time) ([]imessage.ChatIdentifier, error) {
+	chats, err := bb.queryChats(minDate.UnixMilli())
 	if err != nil {
-		bb.log.Error().Err(err).Time("minDate", minDate).Str("search", "GetChatsWithMessagesAfter").Msg("Failed to search for chats")
 		return nil, err
 	}
-
+	var resp []imessage.ChatIdentifier
 	for _, chat := range chats {
-		if chat.LastMessage == nil {
+		if chat.LastMessage == nil || chat.LastMessage.DateCreated/1000 < minDate.Unix() {
 			continue
 		}
-		if (chat.LastMessage.DateCreated / 1000) < minDate.Unix() {
-			continue
-		}
-		resp = append(resp, imessage.ChatIdentifier{
-			ChatGUID: chat.GUID,
-			ThreadID: chat.GroupID,
-		})
+		resp = append(resp, imessage.ChatIdentifier{ChatGUID: chat.GUID, ThreadID: chat.GroupID})
 	}
-
 	return resp, nil
-}
-
-func reverseList(input []*imessage.Message) []*imessage.Message {
-	// Get the length of the slice
-	length := len(input)
-
-	// Create a new slice to store the reversed elements
-	reversed := make([]*imessage.Message, length)
-
-	// Iterate over the original slice in reverse order
-	for i, value := range input {
-		reversed[length-i-1] = value
-	}
-
-	return reversed
 }

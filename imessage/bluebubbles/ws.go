@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"net/url"
 	"strings"
 	"time"
 
@@ -58,9 +57,6 @@ func (bb *blueBubbles) connectToWebSocket() (*websocket.Conn, error) {
 		return nil, err
 	}
 	handshakeTimeout := bb.wsHandshakeTimeout
-	if handshakeTimeout <= 0 {
-		handshakeTimeout = defaultWSHandshakeTimeout
-	}
 
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = handshakeTimeout
@@ -122,7 +118,7 @@ func (bb *blueBubbles) connectToWebSocket() (*websocket.Conn, error) {
 
 func (bb *blueBubbles) wsLoop() {
 	for {
-		err := bb.pollMessages()
+		err := bb.readWSFrame()
 		if err == nil {
 			continue
 		}
@@ -130,7 +126,7 @@ func (bb *blueBubbles) wsLoop() {
 			bb.log.Debug().Msg("BlueBubbles WebSocket loop stopped")
 			return
 		}
-		bb.log.Error().Err(err).Msg("Error polling messages from WebSocket")
+		bb.log.Error().Err(err).Msg("Error reading from BlueBubbles WebSocket")
 		bb.wsConnected.Store(false)
 		bb.disconnectedAt.CompareAndSwap(0, time.Now().UnixNano())
 		bb.healthMu.Lock()
@@ -145,17 +141,13 @@ func (bb *blueBubbles) wsLoop() {
 	}
 }
 
-func (bb *blueBubbles) pollMessages() error {
+func (bb *blueBubbles) readWSFrame() error {
 	ws := bb.getWS()
 	if ws == nil {
 		return errors.New("websocket is not connected")
 	}
 
-	readTimeout := time.Duration(bb.wsReadTimeout.Load())
-	if readTimeout <= 0 {
-		readTimeout = defaultWSReadTimeout
-	}
-	_ = ws.SetReadDeadline(time.Now().Add(readTimeout))
+	_ = ws.SetReadDeadline(time.Now().Add(time.Duration(bb.wsReadTimeout.Load())))
 
 	_, payload, err := ws.ReadMessage()
 	if err != nil {
@@ -200,109 +192,28 @@ func (bb *blueBubbles) pollMessages() error {
 		return errors.New("BlueBubbles websocket requested disconnect")
 	}
 
-	if bytes.HasPrefix(payload, []byte("42")) {
-		payload = bytes.TrimPrefix(payload, []byte("42"))
-
-		var incomingWebsocketMessage []json.RawMessage
-		if err := json.Unmarshal(payload, &incomingWebsocketMessage); err != nil {
-			bb.log.Error().Err(err).Msg("Error parsing message from BlueBubbles websocket")
-			return nil
-		}
-		if len(incomingWebsocketMessage) < 1 {
-			bb.log.Warn().Msg("Received empty event array from BlueBubbles websocket")
-			return nil
-		}
-
-		var websocketMessageType string
-		if err := json.Unmarshal(incomingWebsocketMessage[0], &websocketMessageType); err != nil {
-			bb.log.Error().Err(err).Msg("Error parsing message type from BlueBubbles websocket")
-			return nil
-		}
-		if len(incomingWebsocketMessage) < 2 {
-			bb.log.Warn().Str("event", websocketMessageType).Msg("Received BlueBubbles websocket event without payload")
-			return nil
-		}
-		bb.lastEventAt.Store(time.Now().UnixNano())
-
-		switch websocketMessageType {
-		case NewMessage:
-			err = bb.handleNewMessage(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling new message")
-			}
-		case MessageSendError:
-			err = bb.handleMessageSendError(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling message send error")
-			}
-		case MessageUpdated:
-			err = bb.handleMessageUpdated(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling message updated")
-			}
-		case ParticipantRemoved:
-			err = bb.handleParticipantRemoved(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling participant removed")
-			}
-		case ParticipantAdded:
-			err = bb.handleParticipantAdded(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling participant added")
-			}
-		case ParticipantLeft:
-			err = bb.handleParticipantLeft(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling participant left")
-			}
-		case GroupIconChanged:
-			err = bb.handleGroupIconChanged(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling group icon changed")
-			}
-		case GroupIconRemoved:
-			err = bb.handleGroupIconRemoved(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling group icon removed")
-			}
-		case ChatReadStatusChanged:
-			err = bb.handleChatReadStatusChanged(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling chat read status changed")
-			}
-		case TypingIndicator:
-			err = bb.handleTypingIndicator(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling typing indicator")
-			}
-		case GroupNameChanged:
-			err = bb.handleGroupNameChanged(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling group name changed")
-			}
-		case IMessageAliasRemoved:
-			err = bb.handleIMessageAliasRemoved(incomingWebsocketMessage[1])
-			if err != nil {
-				bb.log.Error().Err(err).Msg("Error handling iMessage alias removed")
-			}
-		default:
-			bb.log.Warn().Str("WebsocketMessageType", websocketMessageType).Msg("Unknown websocket message type")
-		}
+	if !bytes.HasPrefix(payload, []byte("42")) {
+		return nil
+	}
+	var frame []json.RawMessage
+	if err := json.Unmarshal(payload[2:], &frame); err != nil || len(frame) < 2 {
+		bb.log.Warn().Err(err).Bytes("payload", payload).Msg("Ignoring malformed BlueBubbles websocket event")
+		return nil
+	}
+	var name string
+	if err := json.Unmarshal(frame[0], &name); err != nil {
+		bb.log.Warn().Err(err).Bytes("payload", payload).Msg("Ignoring BlueBubbles websocket event without a name")
+		return nil
+	}
+	bb.lastEventAt.Store(time.Now().UnixNano())
+	if err := bb.handleEvent(name, frame[1]); err != nil {
+		bb.log.Warn().Err(err).Str("event", name).Msg("Failed to handle BlueBubbles websocket event")
 	}
 	return nil
 }
 
 func (bb *blueBubbles) reconnect() bool {
-	baseDelay := bb.reconnectBaseDelay
-	if baseDelay <= 0 {
-		baseDelay = defaultReconnectBaseDelay
-	}
-	maxDelay := bb.reconnectMaxDelay
-	if maxDelay <= 0 {
-		maxDelay = defaultReconnectMaxDelay
-	}
-
-	delay := baseDelay
+	delay := bb.reconnectBaseDelay
 	attempt := 0
 	for {
 		attempt++
@@ -323,9 +234,7 @@ func (bb *blueBubbles) reconnect() bool {
 		if err != nil {
 			bb.log.Error().Err(err).Int("attempt", attempt).Msg("Error reconnecting to BlueBubbles WebSocket")
 			delay *= 2
-			if delay > maxDelay {
-				delay = maxDelay
-			}
+			delay = min(delay, bb.reconnectMaxDelay)
 			continue
 		}
 
@@ -368,36 +277,21 @@ func (bb *blueBubbles) stopListening() {
 }
 
 func (bb *blueBubbles) wsURL() (string, error) {
-	rawURL := strings.TrimSpace(bb.bridge.GetConnectorConfig().BlueBubblesURL)
-	if rawURL == "" {
-		return "", errors.New("bluebubbles_url is not configured")
-	}
-	u, err := url.Parse(rawURL)
+	u, err := bb.serverURL("http", "https", "ws", "wss")
 	if err != nil {
-		bb.log.Error().Err(err).Msg("Error parsing BlueBubbles URL")
-		return "", fmt.Errorf("invalid bluebubbles_url: %w", err)
+		return "", err
 	}
-
 	switch u.Scheme {
 	case "https":
 		u.Scheme = "wss"
 	case "http":
 		u.Scheme = "ws"
-	case "ws", "wss":
-	default:
-		return "", fmt.Errorf("unsupported bluebubbles_url scheme %q", u.Scheme)
 	}
-	if u.Host == "" {
-		return "", errors.New("invalid bluebubbles_url: missing host")
-	}
-
-	u.Path = bb.joinBasePath(u.Path, "socket.io/")
-
+	u.Path = joinBasePath(u.Path, "socket.io/")
 	q := u.Query()
 	q.Set("guid", bb.bridge.GetConnectorConfig().BlueBubblesPassword)
 	q.Set("EIO", "4")
 	q.Set("transport", "websocket")
 	u.RawQuery = q.Encode()
-
 	return u.String(), nil
 }

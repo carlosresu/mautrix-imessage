@@ -19,20 +19,6 @@ import (
 )
 
 const (
-	// Ref: https://github.com/BlueBubblesApp/bluebubbles-server/blob/master/packages/server/src/server/events.ts
-	NewMessage            string = "new-message"
-	MessageSendError      string = "message-send-error"
-	MessageUpdated        string = "updated-message"
-	ParticipantRemoved    string = "participant-removed"
-	ParticipantAdded      string = "participant-added"
-	ParticipantLeft       string = "participant-left"
-	GroupIconChanged      string = "group-icon-changed"
-	GroupIconRemoved      string = "group-icon-removed"
-	ChatReadStatusChanged string = "chat-read-status-changed"
-	TypingIndicator       string = "typing-indicator"
-	GroupNameChanged      string = "group-name-change"
-	IMessageAliasRemoved  string = "imessage-alias-removed"
-
 	defaultHTTPTimeout            = 30 * time.Second
 	defaultProbeHTTPTimeout       = 5 * time.Second
 	defaultReadReceiptTimeout     = 15 * time.Second
@@ -47,8 +33,6 @@ const (
 	defaultReconnectBaseDelay     = 1 * time.Second
 	defaultReconnectMaxDelay      = 60 * time.Second
 	defaultContactRefreshInterval = 1 * time.Hour
-	defaultPendingEditTTL         = 60 * time.Second
-	defaultPendingGroupActionTTL  = 60 * time.Second
 	defaultCatchUpExtraMargin     = 30 * time.Second
 	defaultEditRetractLookback    = 20 * time.Minute
 	defaultCatchUpChatScanWindow  = 24 * time.Hour
@@ -97,8 +81,7 @@ type blueBubbles struct {
 	// completed retraction. Bounded by retractionTombstoneTTL and inflightOpCap.
 	retractedOps           map[string]retractionTombstone
 	retractionTombstoneTTL time.Duration
-	pendingEdits           map[string]pendingEdit
-	pendingGroupNames      map[string]pendingGroupName
+	echoes                 pendingEchoes
 
 	httpClient      *http.Client
 	probeHTTPClient *http.Client
@@ -113,9 +96,7 @@ type blueBubbles struct {
 	readReceiptPending     map[string]time.Time
 	readReceiptNotify      chan struct{}
 
-	serviceCacheLock       sync.RWMutex
-	resolvedHandleServices map[string]string
-	chatServices           map[string]string
+	services serviceCache
 
 	reconnectBaseDelay time.Duration
 	reconnectMaxDelay  time.Duration
@@ -167,8 +148,6 @@ func New(bridge imessage.Bridge) imessage.API {
 		contactRefreshInterval: defaultContactRefreshInterval,
 		lastEdited:             make(map[string]int64),
 		inflightOps:            make(map[string][]inflightMessageOp),
-		pendingEdits:           make(map[string]pendingEdit),
-		pendingGroupNames:      make(map[string]pendingGroupName),
 
 		httpClient:      &http.Client{Timeout: defaultHTTPTimeout},
 		probeHTTPClient: &http.Client{Timeout: defaultProbeHTTPTimeout},
@@ -179,9 +158,6 @@ func New(bridge imessage.Bridge) imessage.API {
 		readReceiptMaxQueueAge: defaultReadReceiptMaxQueueAge,
 		readReceiptPending:     make(map[string]time.Time),
 		readReceiptNotify:      make(chan struct{}, 1),
-
-		resolvedHandleServices: make(map[string]string),
-		chatServices:           make(map[string]string),
 
 		reconnectBaseDelay:    defaultReconnectBaseDelay,
 		reconnectMaxDelay:     defaultReconnectMaxDelay,
@@ -483,18 +459,13 @@ func (bb *blueBubbles) Stop() {
 	bb.stopListening()
 }
 
-var ErrNotImplemented = errors.New("not implemented")
-
 func (bb *blueBubbles) Events() <-chan imessage.Event {
 	return bb.events
 }
 
 func (bb *blueBubbles) fetchServerInfo() (ServerInfo, error) {
-	var serverInfo ServerInfoResponse
-	if err := bb.apiProbeGet("/api/v1/server/info", nil, &serverInfo); err != nil {
-		return ServerInfo{}, err
-	}
-	return serverInfo.Data, nil
+	res, err := call[ServerInfo](bb, apiRequest{method: http.MethodGet, path: "/api/v1/server/info", client: clientProbe, unlocked: true, quiet: true})
+	return res.Data, err
 }
 
 func numericOnly(s string) string {

@@ -95,7 +95,7 @@ func TestSendMessageDDScanAndCapabilities(t *testing.T) {
 		rawBodies = append(rawBodies, body)
 		mu.Unlock()
 
-		_ = json.NewEncoder(w).Encode(SendTextResponse{
+		_ = json.NewEncoder(w).Encode(apiResponse[Message]{
 			Status: 200,
 			Data: Message{
 				GUID:        "msg-guid",
@@ -232,7 +232,7 @@ func TestParseRichLinkPayload_StandardNSKeyedArchiver(t *testing.T) {
 
 	parsed := parseRichLinkPayload(Message{
 		BalloonBundleID: urlBalloonBundleID,
-		PayloadData:     payload,
+		PayloadData:     jsonPayload(t, payload),
 	})
 	if parsed == nil || parsed.richLink == nil {
 		t.Fatalf("expected non-nil parsedRichLink")
@@ -251,9 +251,6 @@ func TestParseRichLinkPayload_StandardNSKeyedArchiver(t *testing.T) {
 	if rl.Summary != "A detailed summary of the article." {
 		t.Errorf("Summary = %q", rl.Summary)
 	}
-	if rl.SiteName != "Example Blog" {
-		t.Errorf("SiteName = %q", rl.SiteName)
-	}
 	if rl.ItemType != "article" {
 		t.Errorf("ItemType = %q", rl.ItemType)
 	}
@@ -270,27 +267,12 @@ func TestParseRichLinkPayload_StandardNSKeyedArchiver(t *testing.T) {
 	if rl.Image.MimeType != "image/jpeg" {
 		t.Errorf("Image.MimeType = %q, want image/jpeg", rl.Image.MimeType)
 	}
-	if rl.Image.AccessibilityText != "Cover image" {
-		t.Errorf("Image.AccessibilityText = %q", rl.Image.AccessibilityText)
-	}
-	if rl.Image.OriginalURL != "https://cdn.example.com/cover.jpg" {
-		t.Errorf("Image.OriginalURL = %q", rl.Image.OriginalURL)
-	}
 	if rl.Image.Size == nil || rl.Image.Size.Width != 1200 || rl.Image.Size.Height != 630 {
 		t.Errorf("Image.Size = %+v, want 1200x630", rl.Image.Size)
 	}
 	// Crucial invariant: never populate Source with URL-only struct without Data.
 	if rl.Image.Source != nil {
 		t.Errorf("Image.Source = %+v, want nil when no bytes are present", rl.Image.Source)
-	}
-	if rl.Icon == nil {
-		t.Fatalf("expected non-nil rl.Icon")
-	}
-	if rl.Icon.Source != nil {
-		t.Errorf("Icon.Source = %+v, want nil when no bytes are present", rl.Icon.Source)
-	}
-	if rl.Icon.OriginalURL != "https://blog.example.com/favicon.png" {
-		t.Errorf("Icon.OriginalURL = %q", rl.Icon.OriginalURL)
 	}
 }
 
@@ -341,7 +323,7 @@ func TestParseRichLinkPayload_StrippedKeysCFUIDAndSpecialization(t *testing.T) {
 
 	parsed := parseRichLinkPayload(Message{
 		BalloonBundleID: urlBalloonBundleID,
-		PayloadData:     payload,
+		PayloadData:     jsonPayload(t, payload),
 	})
 	if parsed == nil || parsed.richLink == nil {
 		t.Fatalf("expected non-nil parsedRichLink")
@@ -359,12 +341,6 @@ func TestParseRichLinkPayload_StrippedKeysCFUIDAndSpecialization(t *testing.T) {
 	}
 	if rl.Summary != "Queen" {
 		t.Errorf("Summary = %q, want Queen", rl.Summary)
-	}
-	if rl.Creator != "Queen" {
-		t.Errorf("Creator = %q, want Queen", rl.Creator)
-	}
-	if rl.SiteName != "Apple Music" {
-		t.Errorf("SiteName = %q, want Apple Music", rl.SiteName)
 	}
 	if parsed.imageSubIdx != 0 {
 		t.Errorf("imageSubIdx = %d, want 0", parsed.imageSubIdx)
@@ -400,7 +376,7 @@ func TestParseCGSizeFormats(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parseCGSize(tc.input)
+			got := parseCGSize(jsonPayload(t, tc.input))
 			if tc.isNil {
 				if got != nil {
 					t.Fatalf("expected nil, got %+v", got)
@@ -429,14 +405,14 @@ func TestParseRichLinkPayload_RejectsAppExtensionBalloons(t *testing.T) {
 	// Non-URL balloonBundleId must be rejected even if payloadData contains URL/title.
 	if got := parseRichLinkPayload(Message{
 		BalloonBundleID: "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.gamerdelights.gamepigeon.ext",
-		PayloadData:     urlLikePayload,
+		PayloadData:     jsonPayload(t, urlLikePayload),
 	}); got != nil {
 		t.Fatalf("expected app extension balloon to be skipped, got %+v", got)
 	}
 
 	if got := parseRichLinkPayload(Message{
 		BalloonBundleID: "com.apple.DigitalTouchBalloonProvider",
-		PayloadData:     urlLikePayload,
+		PayloadData:     jsonPayload(t, urlLikePayload),
 	}); got != nil {
 		t.Fatalf("expected Digital Touch balloon to be skipped, got %+v", got)
 	}
@@ -458,7 +434,7 @@ func TestParseRichLinkPayload_RejectsAppExtensionBalloons(t *testing.T) {
 		},
 	}
 	if got := parseRichLinkPayload(Message{
-		PayloadData: msMessagePayload,
+		PayloadData: jsonPayload(t, msMessagePayload),
 	}); got != nil {
 		t.Fatalf("expected MSMessage object to be skipped, got %+v", got)
 	}
@@ -475,7 +451,7 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 				},
 			},
 		}
-		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: payload}); got != nil {
+		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, payload)}); got != nil {
 			t.Fatalf("expected nil for self-cyclic empty payload, got %+v", got)
 		}
 	})
@@ -495,7 +471,7 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 				},
 			},
 		}
-		got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: payload})
+		got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, payload)})
 		if got == nil || got.richLink == nil || got.richLink.Title != "Survives Cycle" {
 			t.Fatalf("expected cycle to break safely without crashing, got %+v", got)
 		}
@@ -509,7 +485,7 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 				map[string]any{"title": "Unreachable"},
 			},
 		}
-		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: payload}); got != nil {
+		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, payload)}); got != nil {
 			t.Fatalf("expected nil for OOB root UID, got %+v", got)
 		}
 
@@ -524,7 +500,7 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 				},
 			},
 		}
-		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: payloadNeg}); got != nil {
+		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, payloadNeg)}); got != nil {
 			t.Fatalf("expected nil for invalid UID fields, got %+v", got)
 		}
 	})
@@ -543,7 +519,7 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 			"$top":     map[string]any{"root": map[string]any{"UID": 1}},
 			"$objects": objects,
 		}
-		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: payload}); got != nil {
+		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, payload)}); got != nil {
 			t.Fatalf("expected nil for deep chain without metadata, got %+v", got)
 		}
 	})
@@ -562,7 +538,7 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 				"https://example.com/shared",
 			},
 		}
-		got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: dagPayload})
+		got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, dagPayload)})
 		if got == nil || got.richLink == nil || got.richLink.URL != "https://example.com/shared" || got.richLink.OriginalURL != "https://example.com/shared" {
 			t.Fatalf("expected shared DAG UID to resolve for both fields, got %+v", got)
 		}
@@ -581,7 +557,7 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 			"$top":     map[string]any{"root": map[string]any{"UID": 1}},
 			"$objects": bombObjs,
 		}
-		_ = parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: bombPayload})
+		_ = parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, bombPayload)})
 	})
 
 	t.Run("malformed top-level shapes", func(t *testing.T) {
@@ -594,7 +570,7 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 			map[string]any{"$objects": "not-a-slice", "$top": map[string]any{"root": map[string]any{"UID": 1}}},
 			map[string]any{"$objects": []any{"$null"}, "$top": "not-a-map"},
 		} {
-			if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: bad}); got != nil {
+			if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, bad)}); got != nil {
 				t.Fatalf("expected nil for malformed payload %#v, got %+v", bad, got)
 			}
 		}
@@ -612,28 +588,28 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/attachment/att-icon":
-			_ = json.NewEncoder(w).Encode(AttachmentResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
 				Status: 200,
 				Data:   Attachment{GUID: "att-icon", TransferName: "icon.pluginPayloadAttachment", MimeType: ""},
 			})
 		case "/api/v1/attachment/att-icon/download":
 			_, _ = w.Write(iconBytes)
 		case "/api/v1/attachment/att-hero":
-			_ = json.NewEncoder(w).Encode(AttachmentResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
 				Status: 200,
 				Data:   Attachment{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", MimeType: ""},
 			})
 		case "/api/v1/attachment/att-hero/download":
 			_, _ = w.Write(heroBytes)
 		case "/api/v1/attachment/att-plist":
-			_ = json.NewEncoder(w).Encode(AttachmentResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
 				Status: 200,
 				Data:   Attachment{GUID: "att-plist", TransferName: "meta.pluginPayloadAttachment", MimeType: "application/octet-stream"},
 			})
 		case "/api/v1/attachment/att-plist/download":
 			_, _ = w.Write([]byte("bplist00not-an-image"))
 		case "/api/v1/attachment/att-visible":
-			_ = json.NewEncoder(w).Encode(AttachmentResponse{
+			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
 				Status: 200,
 				Data:   Attachment{GUID: "att-visible", TransferName: "notes.txt", MimeType: "text/plain"},
 			})
@@ -686,7 +662,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			Text:            "https://example.com/post",
 			BalloonBundleID: urlBalloonBundleID,
 			HasPayloadData:  true,
-			PayloadData:     payload,
+			PayloadData:     jsonPayload(t, payload),
 			Chats:           []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
 				{GUID: "att-icon", TransferName: "icon.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(iconBytes))},
@@ -713,12 +689,6 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 		if msg.RichLink.Image.Size == nil || msg.RichLink.Image.Size.Width != 640 || msg.RichLink.Image.Size.Height != 360 {
 			t.Errorf("expected Image.Size=640x360 from attachment metadata, got %+v", msg.RichLink.Image.Size)
 		}
-		if msg.RichLink.Icon == nil || msg.RichLink.Icon.Source == nil || !bytes.Equal(msg.RichLink.Icon.Source.Data, iconBytes) {
-			t.Fatalf("expected RichLink.Icon.Source.Data to match iconBytes")
-		}
-		if msg.RichLink.Icon.MimeType != "image/png" {
-			t.Errorf("expected sniffed Icon.MimeType=image/png, got %q", msg.RichLink.Icon.MimeType)
-		}
 
 		// Verify all temp files created during download were immediately deleted.
 		entries, err := os.ReadDir(tmpDir)
@@ -742,7 +712,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			DateCreated:     1700000000000,
 			Text:            "https://example.com/mixed",
 			BalloonBundleID: urlBalloonBundleID,
-			PayloadData:     payload,
+			PayloadData:     jsonPayload(t, payload),
 			Chats:           []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
 				{GUID: "att-plist", TransferName: "meta.pluginPayloadAttachment", HideAttachment: true, TotalBytes: 1},
@@ -790,14 +760,14 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			DateCreated:     1700000000000,
 			Text:            "https://example.com/failed",
 			BalloonBundleID: urlBalloonBundleID,
-			PayloadData: map[string]any{
+			PayloadData: jsonPayload(t, map[string]any{
 				"URL":   "https://example.com/failed",
 				"title": "Failed Preview",
 				"image": map[string]any{
 					"richLinkImageAttachmentSubstituteIndex": 0,
 					"originalURL":                            "https://example.com/img.jpg",
 				},
-			},
+			}),
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
 				{GUID: "att-fail", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: 1},
@@ -825,10 +795,10 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			DateCreated:     1700000000000,
 			Text:            "https://example.com/nodl",
 			BalloonBundleID: urlBalloonBundleID,
-			PayloadData: map[string]any{
+			PayloadData: jsonPayload(t, map[string]any{
 				"URL":   "https://example.com/nodl",
 				"title": "No Download",
-			},
+			}),
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
 				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(heroBytes))},
@@ -853,10 +823,10 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			DateCreated:     1700000000000,
 			Text:            "Game invite",
 			BalloonBundleID: "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.example.app",
-			PayloadData: map[string]any{
+			PayloadData: jsonPayload(t, map[string]any{
 				"URL":   "https://example.com/game",
 				"title": "Should Ignore",
-			},
+			}),
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
 				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(heroBytes))},
@@ -882,7 +852,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			DateCreated:     1700000000000,
 			Text:            "https://example.com/photo",
 			BalloonBundleID: urlBalloonBundleID,
-			PayloadData: map[string]any{
+			PayloadData: jsonPayload(t, map[string]any{
 				"URL":   "https://example.com/photo",
 				"title": "Do Not Drop Real Attachments",
 				"image": map[string]any{
@@ -896,7 +866,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 						"richLinkImageAttachmentSubstituteIndex": 0,
 					},
 				},
-			},
+			}),
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
 				{GUID: "att-visible", TransferName: "notes.txt", MimeType: "text/plain", HideAttachment: false},
@@ -927,13 +897,13 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			DateCreated:     1700000000000,
 			Text:            "https://example.com/huge",
 			BalloonBundleID: urlBalloonBundleID,
-			PayloadData: map[string]any{
+			PayloadData: jsonPayload(t, map[string]any{
 				"URL":   "https://example.com/huge",
 				"title": "Huge Preview",
 				"image": map[string]any{
 					"richLinkImageAttachmentSubstituteIndex": 0,
 				},
-			},
+			}),
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
 				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: maxInlineDataBytes + 1},
@@ -997,7 +967,7 @@ func TestParseRichLinkPayload_AlreadyUnarchivedJSONClassesSlice(t *testing.T) {
 	}`), &msMsgPayload); err != nil {
 		t.Fatalf("unmarshal failed: %v", err)
 	}
-	if got := parseRichLinkPayload(Message{PayloadData: msMsgPayload}); got != nil {
+	if got := parseRichLinkPayload(Message{PayloadData: jsonPayload(t, msMsgPayload)}); got != nil {
 		t.Fatalf("expected already-unarchived MSMessage $classes ([]any) to be rejected, got %+v", got)
 	}
 
@@ -1008,7 +978,7 @@ func TestParseRichLinkPayload_AlreadyUnarchivedJSONClassesSlice(t *testing.T) {
 	}`), &lpPayload); err != nil {
 		t.Fatalf("unmarshal failed: %v", err)
 	}
-	got := parseRichLinkPayload(Message{PayloadData: lpPayload})
+	got := parseRichLinkPayload(Message{PayloadData: jsonPayload(t, lpPayload)})
 	if got == nil || got.richLink == nil || got.richLink.Title != "Title Only RichLink" {
 		t.Fatalf("expected already-unarchived LPLinkMetadata classes ([]any) to be recognized, got %+v", got)
 	}

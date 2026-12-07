@@ -1,6 +1,8 @@
 package bluebubbles
 
 import (
+	"encoding/json"
+	"testing"
 	"sync"
 	"time"
 
@@ -83,4 +85,18 @@ func NewBlueBubblesConnector(b imessage.Bridge) (imessage.API, error) { return N
 
 func (bb *blueBubbles) SendMessageBridgeResult(_, messageID string, _ string, success bool) {
 	bb.completeInflightOp(messageID, 0, inflightOpMessage, 0, success)
+}
+
+// jsonPayload round-trips v through JSON, as BlueBubbles payloadData arrives.
+func jsonPayload(t *testing.T, v any) any {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out any
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
