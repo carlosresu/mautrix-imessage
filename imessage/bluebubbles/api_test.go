@@ -1608,7 +1608,7 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 	// Without Private API -> ErrUnsupported
 	bb.usingPrivateAPI.Store(false)
 	if bb.Capabilities().PrivateAPI {
-		t.Fatal("expected GroupAdmin capability to be false without Private API")
+		t.Fatal("expected PrivateAPI capability (required for group admin) to be false")
 	}
 	if err := bb.SetGroupName("iMessage;+;chat123", "New Name"); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported without Private API, got %v", err)
@@ -1616,7 +1616,7 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 
 	bb.usingPrivateAPI.Store(true)
 	if !bb.Capabilities().PrivateAPI {
-		t.Fatal("expected GroupAdmin capability to be true with Private API")
+		t.Fatal("expected PrivateAPI capability (required for group admin) to be true")
 	}
 
 	// Rejects DMs and SMS groups
@@ -3329,16 +3329,16 @@ func TestApplyServerInfoNotifiesCapabilitiesListener(t *testing.T) {
 	bb := api.(*blueBubbles)
 
 	if bb.Capabilities().Known {
-		t.Fatal("expected CapabilitiesKnown() to be false before first applyServerInfo")
+		t.Fatal("expected Capabilities().Known to be false before first applyServerInfo")
 	}
 
 	// First server info fetch marks capabilities known and notifies listener.
 	bb.applyServerInfo(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true})
 	if !bb.Capabilities().Known {
-		t.Fatal("expected CapabilitiesKnown() to be true after applyServerInfo")
+		t.Fatal("expected Capabilities().Known to be true after applyServerInfo")
 	}
 	if !bb.Capabilities().PrivateAPI {
-		t.Fatal("expected SendReplies to be true when PrivateAPI is enabled")
+		t.Fatal("expected PrivateAPI to be true when the server reports it enabled")
 	}
 	select {
 	case <-lb.changed:
@@ -3354,10 +3354,10 @@ func TestApplyServerInfoNotifiesCapabilitiesListener(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	// Flipping PrivateAPI off must trigger notification and disable SendReplies/SendTapbacks.
+	// Flipping PrivateAPI off must trigger notification and report PrivateAPI=false.
 	bb.applyServerInfo(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: false})
-	if bb.Capabilities().PrivateAPI || bb.Capabilities().PrivateAPI {
-		t.Fatalf("expected SendReplies/SendTapbacks false when PrivateAPI is false, got %+v", bb.Capabilities())
+	if bb.Capabilities().PrivateAPI {
+		t.Fatalf("expected PrivateAPI false after server reports it disabled, got %+v", bb.Capabilities())
 	}
 	select {
 	case <-lb.changed:

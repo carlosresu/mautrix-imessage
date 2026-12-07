@@ -1027,7 +1027,7 @@ func TestReIDIntoAliasingScopedToSequoiaAny(t *testing.T) {
 		return b
 	}
 
-	// 1. Non-Sequoia private-chat re-ID (e.g. legacy mac/iOS ReIDPortal or DisableSMSPortals toggle)
+	// 1. Non-Sequoia private-chat re-ID (e.g. a DisableSMSPortals toggle)
 	//    must NOT keep the old GUID aliased in portalsByGUID or merged_chat.
 	br1 := newBridge()
 	legacyRow := db.Portal.New()
@@ -1037,7 +1037,7 @@ func TestReIDIntoAliasingScopedToSequoiaAny(t *testing.T) {
 	legacyPortal := br1.GetPortalByGUID("iMessage;-;+15550001111")
 	defer legacyPortal.stopLoop()
 	if !reIDPortal(br1, "iMessage;-;+15550001111", "SMS;-;+15550001111") {
-		t.Fatal("expected legacy ReIDPortal to succeed")
+		t.Fatal("expected non-Sequoia reIDPortal to succeed")
 	}
 	if _, stillAliased := br1.portalsByGUID["iMessage;-;+15550001111"]; stillAliased {
 		t.Fatal("expected old GUID not to remain aliased in portalsByGUID for non-Sequoia re-ID")
@@ -1113,7 +1113,7 @@ func TestDeletedAndReplacedPortalsStopMessageLoop(t *testing.T) {
 		p1.ReceiveMatrixEvent(nil, &event.Event{ID: id.EventID("$evt")})
 	}
 
-	// 2. ReIDPortal replacing an empty target portal stops the replaced target's loop,
+	// 2. reIDPortal replacing an empty target portal stops the replaced target's loop,
 	//    while the surviving portal's loop continues running.
 	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"event_id":"$state-evt"}`))
@@ -1157,7 +1157,7 @@ func TestDeletedAndReplacedPortalsStopMessageLoop(t *testing.T) {
 	emptyTargetPortal := br.GetPortalByGUID("SMS;-;+15553000002")
 
 	if !reIDPortal(br, "iMessage;-;+15553000002", "SMS;-;+15553000002") {
-		t.Fatal("expected ReIDPortal replacing empty target portal to succeed")
+		t.Fatal("expected reIDPortal replacing empty target portal to succeed")
 	}
 	select {
 	case <-emptyTargetPortal.loopDone:
@@ -1170,14 +1170,14 @@ func TestDeletedAndReplacedPortalsStopMessageLoop(t *testing.T) {
 	default:
 	}
 
-	// 3. ReIDPortal where old portal has no room and target portal already exists:
+	// 3. reIDPortal where old portal has no room and target portal already exists:
 	//    old portal is deleted and its message loop MUST stop, while target stays alive.
 	oldNoRoom := br.GetPortalByGUID("iMessage;-;+15553000003")
 	existingTarget := br.GetPortalByGUID("SMS;-;+15553000003")
 	defer existingTarget.stopLoop()
 
 	if reIDPortal(br, "iMessage;-;+15553000003", "SMS;-;+15553000003") {
-		t.Fatal("expected ReIDPortal to return false when target already exists and old portal is nuked")
+		t.Fatal("expected reIDPortal to return false when target already exists and old portal is nuked")
 	}
 	select {
 	case <-oldNoRoom.loopDone:
@@ -1502,7 +1502,7 @@ func TestReIDIntoFailurePreservesSurvivingPortalLookup(t *testing.T) {
 	}
 
 	if reIDPortal(br, "iMessage;-;+15555000001", "SMS;-;+15555000001") {
-		t.Fatal("expected ReIDPortal to return false when DB update fails")
+		t.Fatal("expected reIDPortal to return false when DB update fails")
 	}
 
 	if portal.GUID != "iMessage;-;+15555000001" {
@@ -1531,7 +1531,7 @@ func TestReIDIntoFailurePreservesSurvivingPortalLookup(t *testing.T) {
 	defer emptyTarget.stopLoop()
 
 	if reIDPortal(br, "iMessage;-;+15555000002", "SMS;-;+15555000002") {
-		t.Fatal("expected ReIDPortal replacing empty target to return false when DB update fails")
+		t.Fatal("expected reIDPortal replacing empty target to return false when DB update fails")
 	}
 	if row := db.Portal.GetByGUID("SMS;-;+15555000002"); row == nil {
 		t.Fatal("expected empty target portal row to survive via rollback when DB ReID fails")
@@ -1798,13 +1798,13 @@ func TestReIDIntoNukedOldPortalForwardsQueuedMessages(t *testing.T) {
 	}
 
 	if reIDPortal(br, oldRow.GUID, newRow.GUID) {
-		t.Fatal("expected ReIDPortal to return false when nuking old portal in favor of existing target")
+		t.Fatal("expected reIDPortal to return false when nuking old portal in favor of existing target")
 	}
 	unpauseOld()
 	select {
 	case <-oldPortal.loopDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("oldPortal did not stop after being nuked in ReIDPortal")
+		t.Fatal("oldPortal did not stop after being nuked in reIDPortal")
 	}
 
 	select {

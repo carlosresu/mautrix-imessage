@@ -169,8 +169,8 @@ func (portal *Portal) reIDInto(newGUID string, newPortal *Portal, lock, mergeExi
 	portal.log = portal.bridge.Log.Sub(fmt.Sprintf("Portal/%s", portal.GUID))
 	br.portalsByGUID[portal.GUID] = portal
 	if portal.IsPrivateChat() {
-		// Scope old-GUID aliasing to Sequoia "any;-;" migrations so legacy mac/iOS
-		// ReIDPortal and DisableSMSPortals toggles don't leave stale aliases behind,
+		// Scope old-GUID aliasing to Sequoia "any;-;" migrations so other re-IDs
+		// (such as DisableSMSPortals toggles) don't leave stale aliases behind,
 		// while still maintaining the new GUID's self-mapping row in merged_chat.
 		keepOldAlias := portal.Identifier.Service == "any"
 		if br.DB != nil && br.DB.MergedChat != nil {
