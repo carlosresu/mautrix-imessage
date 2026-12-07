@@ -2475,6 +2475,15 @@ func (portal *Portal) convertIMText(msg *imessage.Message) *ConvertedMessage {
 	}
 }
 
+// parseEventContent parses evt's raw content unless it's already parsed (as
+// it is on events returned by Crypto.Decrypt).
+func parseEventContent(evt *event.Event) error {
+	if evt.Content.Parsed != nil {
+		return nil
+	}
+	return evt.Content.ParseRaw(evt.Type)
+}
+
 func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.Event) {
 	if len(msg.ReplyToGUID) == 0 {
 		return "", nil
@@ -2486,21 +2495,22 @@ func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.E
 			portal.log.Warnln("Failed to get reply target event:", err)
 			return message.MXID, nil
 		}
+		if err = parseEventContent(evt); err != nil {
+			portal.log.Warnln("Failed to parse reply target:", err)
+			return message.MXID, nil
+		}
 		if evt.Type == event.EventEncrypted {
-			if err = evt.Content.ParseRaw(evt.Type); err != nil {
-				portal.log.Warnln("Failed to parse encrypted reply target:", err)
-				return message.MXID, nil
-			}
 			decryptedEvt, err := portal.bridge.Crypto.Decrypt(evt)
 			if err != nil {
 				portal.log.Warnln("Failed to decrypt reply target:", err)
-			} else {
-				evt = decryptedEvt
+				return message.MXID, evt
 			}
-		}
-		if err = evt.Content.ParseRaw(evt.Type); err != nil {
-			portal.log.Warnln("Failed to parse reply target:", err)
-			return message.MXID, nil
+			// Decrypt returns the event with its content already parsed.
+			evt = decryptedEvt
+			if err = parseEventContent(evt); err != nil {
+				portal.log.Warnln("Failed to parse decrypted reply target:", err)
+				return message.MXID, nil
+			}
 		}
 		return message.MXID, evt
 	}
@@ -3077,11 +3087,9 @@ func (portal *Portal) handleMatrixMetaEvent(evt *event.Event) {
 	if !portal.canManageGroup() {
 		return
 	}
-	if evt.Content.Parsed == nil {
-		if err := evt.Content.ParseRaw(evt.Type); err != nil {
-			portal.log.Warnfln("Failed to parse %s %s: %v", evt.Type, evt.ID, err)
-			return
-		}
+	if err := parseEventContent(evt); err != nil {
+		portal.log.Warnfln("Failed to parse %s %s: %v", evt.Type, evt.ID, err)
+		return
 	}
 
 	switch evt.Type {
