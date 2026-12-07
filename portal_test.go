@@ -60,10 +60,7 @@ func TestConvertEditedMultipartCaptionTargetsStoredCaptionOnly(t *testing.T) {
 	}
 	br.Log = log.DefaultLogger
 	br.ZLog = &zlog
-	bbAPI, err := bluebubbles.New(br), error(nil)
-	if err != nil {
-		t.Fatalf("failed to create bluebubbles connector: %v", err)
-	}
+	bbAPI := bluebubbles.New(br)
 	br.IM = bbAPI
 
 	dbPortal := db.Portal.New()
@@ -380,7 +377,10 @@ func TestUpdateAvatarCleansUpTempFile(t *testing.T) {
 	// Set matching hash so UpdateAvatar returns early without calling UploadBytes,
 	// while still running the deferred temp-file cleanup.
 	tempAtt := &imessage.Attachment{PathOnDisk: tempAvatar, IsTemp: true}
-	data, _ := os.ReadFile(tempAvatar)
+	data, err := os.ReadFile(tempAvatar)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// First verify non-temp with matching hash is NOT deleted.
 	portal.UpdateAvatar(&imessage.Attachment{PathOnDisk: nonTempAvatar, IsTemp: false, DownloadError: "stop-before-upload"}, nil)
 	if _, err := os.Stat(nonTempAvatar); err != nil {
@@ -1417,10 +1417,7 @@ func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
 	br.ZLog = &zlog
 	br.AS = appservice.Create()
 
-	bbAPI, err := bluebubbles.New(br), error(nil)
-	if err != nil {
-		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
-	}
+	bbAPI := bluebubbles.New(br)
 	br.IM = bbAPI
 
 	if err := bbAPI.Start(); err != nil {
@@ -4144,7 +4141,10 @@ func newRedirectTestBridge(t *testing.T, dbName string, rooms ...id.RoomID) (*IM
 	rec := &redirectTestRecorder{}
 	roomFromPath := func(path string) string {
 		parts := strings.SplitN(strings.SplitN(path, "/rooms/", 2)[1], "/", 2)
-		room, _ := url.PathUnescape(parts[0])
+		room, err := url.PathUnescape(parts[0])
+		if err != nil {
+			t.Errorf("unescape room in %s: %v", path, err)
+		}
 		return room
 	}
 	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -4172,7 +4172,10 @@ func newRedirectTestBridge(t *testing.T, dbName string, rooms ...id.RoomID) (*IM
 					sender string
 				}{room, sender})
 			case strings.Contains(r.URL.Path, "/redact/"):
-				target, _ := url.PathUnescape(strings.SplitN(strings.SplitN(r.URL.Path, "/redact/", 2)[1], "/", 2)[0])
+				target, err := url.PathUnescape(strings.SplitN(strings.SplitN(r.URL.Path, "/redact/", 2)[1], "/", 2)[0])
+				if err != nil {
+					t.Errorf("unescape redaction target in %s: %v", r.URL.Path, err)
+				}
 				rec.redactions = append(rec.redactions, struct {
 					roomID  string
 					eventID string
@@ -4355,7 +4358,7 @@ func TestRedirectedOutboundMatrixMessageCrossRoom(t *testing.T) {
 	}
 
 	// Errors for foreign-room events must not reference the missing event in the survivor room.
-	survivor.sendErrorMessage(evt, errors.New("boom"), "boom", true, status.MsgStatusPermFailure, "")
+	survivor.sendErrorMessage(evt, errors.New("boom"), "boom", true, status.MsgStatusPermFailure)
 	if rooms := rec.statusesFor(string(evt.ID)); len(rooms) != 0 {
 		t.Fatalf("expected no error status referencing foreign event %s, got rooms %v", evt.ID, rooms)
 	}

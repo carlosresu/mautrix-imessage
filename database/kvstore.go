@@ -113,11 +113,11 @@ func (kvq *KeyValueQuery) CompareAndSwap(key, oldValue, newValue string) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("failed to compare-and-swap %s: %w", key, err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return true, nil
+	if n, err := res.RowsAffected(); err == nil {
+		return n > 0, nil
 	}
-	return n > 0, nil
+	// The statement ran; a driver that can't count rows still succeeded.
+	return true, nil
 }
 
 func escapeLikePrefix(prefix string) string {

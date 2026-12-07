@@ -18,6 +18,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 
 	log "maunium.net/go/maulogger/v2"
@@ -61,9 +62,8 @@ func (pq *PortalQuery) GetByGUID(guid string) *Portal {
 	parsed := imessage.ParseIdentifier(guid)
 	if parsed.IsGroup {
 		return pq.get(selectPortal+" WHERE guid=$1", guid)
-	} else {
-		return pq.get(selectMergedPortalByGUID, guid)
 	}
+	return pq.get(selectMergedPortalByGUID, guid)
 }
 
 func (pq *PortalQuery) FindByThreadID(threadID string) []*Portal {
@@ -130,13 +130,15 @@ func (portal *Portal) Scan(row dbutil.Scannable) *Portal {
 	var avatarHashSlice []byte
 	err := row.Scan(&portal.GUID, &mxid, &portal.Name, &avatarHashSlice, &avatarURL, &portal.Encrypted, &portal.BackfillStartTS, &portal.InSpace, &portal.ThreadID, &portal.LastSeenHandle, &portal.FirstEventID, &portal.NextBatchID)
 	if err != nil {
-		if err != sql.ErrNoRows {
+		if !errors.Is(err, sql.ErrNoRows) {
 			portal.log.Errorln("Database scan failed:", err)
 		}
 		return nil
 	}
 	portal.MXID = id.RoomID(mxid.String)
-	portal.AvatarURL, _ = id.ParseContentURI(avatarURL.String)
+	if portal.AvatarURL, err = id.ParseContentURI(avatarURL.String); err != nil {
+		portal.log.Warnfln("Ignoring invalid stored avatar URL %q: %v", avatarURL.String, err)
+	}
 	if avatarHashSlice != nil || len(avatarHashSlice) == 32 {
 		var avatarHash [32]byte
 		copy(avatarHash[:], avatarHashSlice)
@@ -198,7 +200,9 @@ func (portal *Portal) ReIDExec(txn dbutil.Execable, newGUID string) error {
 }
 
 func (portal *Portal) Delete() {
-	_ = portal.DeleteExec(nil)
+	if err := portal.DeleteExec(nil); err != nil {
+		portal.log.Warnfln("Failed to delete %s: %v", portal.GUID, err)
+	}
 }
 
 func (portal *Portal) DeleteExec(txn dbutil.Execable) error {
@@ -206,9 +210,5 @@ func (portal *Portal) DeleteExec(txn dbutil.Execable) error {
 		txn = portal.db
 	}
 	_, err := txn.Exec("DELETE FROM portal WHERE guid=$1", portal.GUID)
-	if err != nil {
-		portal.log.Warnfln("Failed to delete %s: %v", portal.GUID, err)
-		return err
-	}
-	return nil
+	return err
 }

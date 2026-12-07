@@ -82,7 +82,10 @@ func TestNewRoomFeatures(t *testing.T) {
 			if f.ReactionCount != 1 || f.CustomEmojiReactions {
 				t.Errorf("reaction_count/custom_emoji_reactions = %d/%v", f.ReactionCount, f.CustomEmojiReactions)
 			}
-			raw, _ := json.Marshal(f)
+			raw, err := json.Marshal(f)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if strings.Contains(string(raw), "allowed_reactions") == !tc.classicOnly {
 				t.Errorf("allowed_reactions omitempty mismatch: %s", raw)
 			}
@@ -260,7 +263,7 @@ func TestCacheInitialRoomFeaturesReconciles(t *testing.T) {
 
 func TestAddBackfillToDBRejectsShortBatchResponse(t *testing.T) {
 	h := newRoomFeaturesHarness(t, noPrivate)
-	h.br.DB.Database.RawDB.SetMaxOpenConns(1)
+	h.br.DB.RawDB.SetMaxOpenConns(1)
 	h.portal.addBackfillToDB(make([]messageWithIndex, 2), []id.EventID{"$only-one"})
 	// A leaked transaction would hold the only connection and block here.
 	if _, err := h.br.DB.Exec("SELECT 1"); err != nil {

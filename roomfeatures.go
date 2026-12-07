@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/event"
@@ -75,13 +76,12 @@ func newRoomFeatures(caps imessage.Capabilities, service string) *RoomFeatures {
 	for _, kind := range []string{"m.image", "m.audio", "m.video", "m.file", "org.matrix.msc3245.voice", "fi.mau.gif", "m.sticker"} {
 		f.File[kind] = fileFeatures{MimeTypes: map[string]supportLevel{"*/*": supported}, Caption: level(!isSMSLikeService(service))}
 	}
-	if !(caps.CustomEmojiTapbacks && iMessage) {
+	if !caps.CustomEmojiTapbacks || !iMessage {
 		for _, t := range imessage.ClassicTapbacks {
 			f.AllowedReactions = append(f.AllowedReactions, t.Emoji())
 		}
 	}
-	encoded, _ := json.Marshal(f)
-	digest := sha256.Sum256(encoded)
+	digest := sha256.Sum256(mustMarshalJSON(f))
 	f.ID = "fi.mau.imessage.bluebubbles.v4." + hex.EncodeToString(digest[:8])
 	return f
 }
@@ -203,4 +203,14 @@ func (br *IMBridge) OnCapabilitiesChanged() {
 			return
 		}
 	}
+}
+
+// mustMarshalJSON encodes values built only from strings, numbers, bools,
+// slices, maps with string keys and plain structs, which can't fail to encode.
+func mustMarshalJSON(v any) []byte {
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		panic(fmt.Sprintf("json.Marshal(%T): %v", v, err))
+	}
+	return encoded
 }

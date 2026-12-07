@@ -226,8 +226,8 @@ func (br *IMBridge) Init() {
 	}
 	logStartupConfigWarnings(br.ZLog, br.Config)
 	br.IM = bluebubbles.New(br)
-	br.Bridge.BeeperNetworkName = "imessage"
-	br.Bridge.BeeperServiceName = "imessage"
+	br.BeeperNetworkName = "imessage"
+	br.BeeperServiceName = "imessage"
 
 	br.IMHandler = NewiMessageHandler(br)
 	br.WebsocketHandler = NewWebsocketCommandHandler(br)
@@ -284,13 +284,28 @@ func (br *IMBridge) OnWebsocketConnect() {
 	}
 }
 
+// loadSendStatusStart returns the stored time message status events were
+// first enabled, or 0 if none (or an invalid one) is stored.
+func (br *IMBridge) loadSendStatusStart() int64 {
+	raw := br.DB.KV.Get(database.KVSendStatusStart)
+	if raw == "" {
+		return 0
+	}
+	ts, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		br.ZLog.Warn().Err(err).Str("value", raw).Msg("Ignoring invalid stored send status start timestamp")
+		return 0
+	}
+	return ts
+}
+
 func (br *IMBridge) Start() {
 	defer br.markReady()
 	user := br.ensureUser()
 	user.initDoublePuppet()
 
 	if br.Config.Bridge.MessageStatusEvents {
-		br.SendStatusStartTS, _ = strconv.ParseInt(br.DB.KV.Get(database.KVSendStatusStart), 10, 64)
+		br.SendStatusStartTS = br.loadSendStatusStart()
 		if br.SendStatusStartTS == 0 {
 			br.SendStatusStartTS = time.Now().UnixMilli()
 			br.DB.KV.Set(database.KVSendStatusStart, strconv.FormatInt(br.SendStatusStartTS, 10))

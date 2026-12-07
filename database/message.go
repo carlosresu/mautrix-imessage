@@ -134,11 +134,11 @@ func (mq *MessageQuery) GetEarliestTimestampInChat(chat string) (int64, error) {
 	var timestamp sql.NullInt64
 	if err := row.Scan(&timestamp); err != nil {
 		return -1, err
-	} else if !timestamp.Valid {
-		return -1, nil
-	} else {
-		return timestamp.Int64, nil
 	}
+	if !timestamp.Valid {
+		return -1, nil
+	}
+	return timestamp.Int64, nil
 }
 
 func (mq *MessageQuery) MergePortalGUID(txn dbutil.Execable, to string, from ...string) int64 {
@@ -155,13 +155,12 @@ func (mq *MessageQuery) MergePortalGUID(txn dbutil.Execable, to string, from ...
 	if err != nil {
 		mq.log.Errorfln("Failed to update portal GUID for messages (%v -> %s): %v", err, from, to)
 		return -1
-	} else {
-		affected, err := res.RowsAffected()
-		if err != nil {
-			mq.log.Warnfln("Failed to get number of rows affected by merge: %v", err)
-		}
-		return affected
 	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		mq.log.Warnfln("Failed to get number of rows affected by merge: %v", err)
+	}
+	return affected
 }
 
 func (mq *MessageQuery) SplitPortalGUID(txn dbutil.Execable, fromHandle, fromPortal, to string) int64 {
@@ -172,13 +171,12 @@ func (mq *MessageQuery) SplitPortalGUID(txn dbutil.Execable, fromHandle, fromPor
 	if err != nil {
 		mq.log.Errorfln("Failed to split portal GUID for messages (%s in %s -> %s): %v", fromHandle, fromPortal, to, err)
 		return -1
-	} else {
-		affected, err := res.RowsAffected()
-		if err != nil {
-			mq.log.Warnfln("Failed to get number of rows affected by split: %v", err)
-		}
-		return affected
 	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		mq.log.Warnfln("Failed to get number of rows affected by split: %v", err)
+	}
+	return affected
 }
 
 func (mq *MessageQuery) get(query string, args ...interface{}) *Message {
@@ -209,7 +207,7 @@ func (msg *Message) Time() time.Time {
 func (msg *Message) Scan(row dbutil.Scannable) *Message {
 	err := row.Scan(&msg.PortalGUID, &msg.GUID, &msg.Part, &msg.MXID, &msg.SenderGUID, &msg.HandleGUID, &msg.Timestamp)
 	if err != nil {
-		if err != sql.ErrNoRows {
+		if !errors.Is(err, sql.ErrNoRows) {
 			msg.log.Errorln("Database scan failed:", err)
 		}
 		return nil

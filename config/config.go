@@ -17,11 +17,13 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
 	"text/template"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
 	"maunium.net/go/mautrix/id"
 
@@ -131,10 +133,26 @@ func (bc *BridgeConfig) UnmarshalYAML(unmarshal func(any) error) (err error) {
 	return err
 }
 
-func (bc BridgeConfig) FormatDisplayname(name string) string {
+// executeTemplate renders tmpl. On an execution error it reports the error
+// and still returns what rendered before it, as text/template leaves it in the
+// buffer. Falling back to the raw input instead would move puppets out of the
+// appservice namespace, and while generating the registration it would make
+// the exclusive user regex match every local user.
+func executeTemplate(tmpl *template.Template, data string) string {
 	var buf strings.Builder
-	_ = bc.displaynameTemplate.Execute(&buf, name)
+	if err := tmpl.Execute(&buf, data); err != nil {
+		// mautrix sets the default context logger to the bridge logger.
+		zerolog.Ctx(context.Background()).Error().Err(err).
+			Str("template", tmpl.Name()).
+			Str("input", data).
+			Str("rendered", buf.String()).
+			Msg("Failed to execute template; using the partially rendered output")
+	}
 	return buf.String()
+}
+
+func (bc BridgeConfig) FormatDisplayname(name string) string {
+	return executeTemplate(bc.displaynameTemplate, name)
 }
 
 func (bc BridgeConfig) FormatUsername(username string) string {
@@ -143,7 +161,5 @@ func (bc BridgeConfig) FormatUsername(username string) string {
 	} else {
 		username = id.EncodeUserLocalpart(username)
 	}
-	var buf strings.Builder
-	_ = bc.usernameTemplate.Execute(&buf, username)
-	return buf.String()
+	return executeTemplate(bc.usernameTemplate, username)
 }

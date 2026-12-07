@@ -250,6 +250,18 @@ func (bb *blueBubbles) context() context.Context {
 	return context.Background()
 }
 
+// removeTempFile deletes a temp file the connector created, logging failures.
+func (bb *blueBubbles) removeTempFile(path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		bb.log.Warn().Err(err).Str("path", path).Msg("Failed to remove temp file")
+	}
+}
+
+// stopped reports whether the connector has been stopped.
+func (bb *blueBubbles) stopped() bool {
+	return bb.context().Err() != nil
+}
+
 type httpClientKind int
 
 const (
@@ -276,6 +288,8 @@ func (bb *blueBubbles) getHTTPClient(kind httpClientKind) *http.Client {
 			return bb.mediaHTTPClient
 		}
 		return &http.Client{Timeout: defaultMediaHTTPTimeout}
+	case clientDefault:
+		fallthrough
 	default:
 		if bb.httpClient != nil {
 			return bb.httpClient
@@ -662,7 +676,7 @@ func (bb *blueBubbles) applyHandshakePayload(payload []byte) {
 }
 
 func (bb *blueBubbles) connectToWebSocket() (*websocket.Conn, error) {
-	wsURL, err := bb.wsUrl()
+	wsURL, err := bb.wsURL()
 	if err != nil {
 		return nil, err
 	}
@@ -1204,7 +1218,9 @@ func (bb *blueBubbles) stopListening() {
 	if ws != nil {
 		bb.wsWriteLock.Lock()
 		_ = ws.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+		if err := ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")); err != nil {
+			bb.log.Debug().Err(err).Msg("Failed to send WebSocket close frame")
+		}
 		bb.wsWriteLock.Unlock()
 		_ = ws.Close()
 	}
@@ -1708,8 +1724,8 @@ func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) 
 		kind = inflightOpEdit
 		editTS = data.DateEdited
 	}
-	if ok, _ := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
-		bb.log.Warn().Msg("Incoming message buffer is full")
+	if ok, err := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
+		bb.log.Warn().Err(err).Msg("Incoming message buffer is full")
 	}
 
 	if message.IsEdited || message.IsRetracted {
@@ -1819,8 +1835,8 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 		} else {
 			editTS = data.DateEdited
 		}
-		if ok, _ := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
-			bb.log.Warn().Msg("Incoming message buffer is full")
+		if ok, err := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
+			bb.log.Warn().Err(err).Msg("Incoming message buffer is full")
 		}
 	}
 
@@ -2399,7 +2415,7 @@ func (bb *blueBubbles) SearchContactList(input string) ([]*imessage.Contact, err
 		matches := fuzzy.Find(query, contactFields)
 
 		if len(matches) > 0 {
-			imessageContact, _ := bb.convertBBContactToiMessageContact(&contact)
+			imessageContact := bb.convertBBContactToiMessageContact(&contact)
 			matchedContacts = append(matchedContacts, imessageContact)
 		}
 	}
@@ -2415,7 +2431,7 @@ func (bb *blueBubbles) GetContactInfo(identifier string) (resp *imessage.Contact
 	bb.log.Trace().Str("identifier", identifier).Bool("matched", contact != nil).Msg("GetContactInfo: lookup result")
 
 	if contact != nil {
-		resp, _ = bb.convertBBContactToiMessageContact(contact)
+		resp = bb.convertBBContactToiMessageContact(contact)
 		return resp, nil
 	}
 	err = errors.New("no contacts found for address")
@@ -2432,7 +2448,7 @@ func (bb *blueBubbles) GetContactList() (resp []*imessage.Contact, err error) {
 	resp = make([]*imessage.Contact, 0, len(bb.contacts))
 	for i := range bb.contacts {
 		contact := bb.contacts[i]
-		imessageContact, _ := bb.convertBBContactToiMessageContact(&contact)
+		imessageContact := bb.convertBBContactToiMessageContact(&contact)
 		resp = append(resp, imessageContact)
 	}
 
@@ -2517,8 +2533,7 @@ func (bb *blueBubbles) GetGroupAvatar(chatID string) (*imessage.Attachment, erro
 		return nil, err
 	}
 
-	if chatResponse.Data.Properties == nil ||
-		len(chatResponse.Data.Properties) < 1 {
+	if len(chatResponse.Data.Properties) < 1 {
 		return nil, nil
 	}
 
@@ -2714,7 +2729,7 @@ func (bb *blueBubbles) fetchServerInfo() (ServerInfo, error) {
 func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
 	bb.log.Trace().Str("chatID", chatID).Str("text", text).Str("filename", filename).Str("pathOnDisk", pathOnDisk).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Str("mimeType", mimeType).Bool("voiceMemo", voiceMemo).Interface("metadata", metadata).Msg("SendFile")
 
-	attachment, err := os.ReadFile(pathOnDisk)
+	attachment, err := os.ReadFile(pathOnDisk) //nolint:gosec // G304: pathOnDisk is the bridge's own temp file from SendFilePrepare
 	if err != nil {
 		return nil, err
 	}
@@ -2839,7 +2854,7 @@ func (bb *blueBubbles) SendReadReceipt(chatID, readUpTo string) error {
 		bb.log.Warn().Str("chatID", chatID).Msg("The private-api isn't enabled in BlueBubbles, can't send read receipt")
 		return errors.ErrUnsupported
 	}
-	if chatID == "" || bb.context().Err() != nil {
+	if chatID == "" || bb.stopped() {
 		return nil
 	}
 
@@ -2931,7 +2946,10 @@ func (bb *blueBubbles) readReceiptLoop() {
 		if ctx.Err() != nil {
 			return
 		}
-		_ = bb.sendReadReceiptNow(ctx, chatID, queueDeadline)
+		if err := bb.sendReadReceiptNow(ctx, chatID, queueDeadline); err != nil {
+			// sendReadReceiptNow already logged why; a later read supersedes it.
+			bb.log.Trace().Err(err).Str("chatID", chatID).Msg("Dropped read receipt")
+		}
 	}
 }
 
@@ -3398,7 +3416,7 @@ func (bb *blueBubbles) joinBasePath(basePath, relPath string) string {
 	return base + "/" + rel
 }
 
-func (bb *blueBubbles) wsUrl() (string, error) {
+func (bb *blueBubbles) wsURL() (string, error) {
 	rawURL := strings.TrimSpace(bb.bridge.GetConnectorConfig().BlueBubblesURL)
 	if rawURL == "" {
 		return "", errors.New("bluebubbles_url is not configured")
@@ -3804,7 +3822,7 @@ func (bb *blueBubbles) apiPostAsFormData(path string, formData map[string]interf
 	return nil
 }
 
-func (bb *blueBubbles) convertBBContactToiMessageContact(bbContact *Contact) (*imessage.Contact, error) {
+func (bb *blueBubbles) convertBBContactToiMessageContact(bbContact *Contact) *imessage.Contact {
 	var convertedID string
 	var imageData []byte
 	var err error
@@ -3838,7 +3856,7 @@ func (bb *blueBubbles) convertBBContactToiMessageContact(bbContact *Contact) (*i
 		Emails:    convertEmails(bbContact.Emails),
 		UserGUID:  convertedID,
 		Avatar:    imageData,
-	}, nil
+	}
 }
 
 func parseThreadOriginatorPart(part string) (int, error) {
@@ -4187,7 +4205,10 @@ func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Att
 	defer response.Body.Close()
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		bodySnippet, _ := io.ReadAll(io.LimitReader(response.Body, 256))
+		bodySnippet, readErr := io.ReadAll(io.LimitReader(response.Body, 256))
+		if readErr != nil {
+			bb.log.Debug().Err(readErr).Msg("Failed to read error body of attachment download")
+		}
 		err = checkHTTPStatus(http.MethodGet, downloadPath, response, bodySnippet)
 		failureMsg = "BlueBubbles attachment download failed"
 		return nil, err
@@ -4204,12 +4225,12 @@ func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Att
 	_, copyErr := io.Copy(tempFile, response.Body)
 	closeErr := tempFile.Close()
 	if copyErr != nil {
-		_ = os.Remove(tempPath)
+		bb.removeTempFile(tempPath)
 		failureMsg = "Error copying response body to temp file"
 		return nil, copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(tempPath)
+		bb.removeTempFile(tempPath)
 		localIOFailure = true
 		failureMsg = "Error closing temp file"
 		return nil, closeErr
@@ -4350,6 +4371,7 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbac
 	if success {
 		now := time.Now()
 		switch op.kind {
+		case inflightOpMessage:
 		case inflightOpRetraction:
 			delete(bb.lastEdited, messageID)
 			bb.recordRetractionTombstoneLocked(messageID, op.id, now)
@@ -4372,6 +4394,7 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbac
 		return
 	}
 	switch op.kind {
+	case inflightOpMessage:
 	case inflightOpRetraction:
 		bb.deletePersistedEditTS(messageID)
 	case inflightOpEdit:

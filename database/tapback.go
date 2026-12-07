@@ -18,6 +18,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 
 	log "maunium.net/go/maulogger/v2"
 
@@ -83,7 +84,7 @@ func (tapback *Tapback) Scan(row dbutil.Scannable) *Tapback {
 	var nullishGUID sql.NullString
 	err := row.Scan(&tapback.PortalGUID, &nullishGUID, &tapback.MessageGUID, &tapback.MessagePart, &tapback.SenderGUID, &tapback.HandleGUID, &tapback.Type, &tapback.Emoji, &tapback.MXID)
 	if err != nil {
-		if err != sql.ErrNoRows {
+		if !errors.Is(err, sql.ErrNoRows) {
 			tapback.log.Errorln("Database scan failed:", err)
 		}
 		return nil

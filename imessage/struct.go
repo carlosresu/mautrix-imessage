@@ -167,25 +167,24 @@ func (contact *Contact) HasName() bool {
 }
 
 func (contact *Contact) Name() string {
-	if contact == nil {
+	switch {
+	case contact == nil:
+		return ""
+	case len(contact.FirstName) > 0 && len(contact.LastName) > 0:
+		return fmt.Sprintf("%s %s", contact.FirstName, contact.LastName)
+	case len(contact.FirstName) > 0:
+		return contact.FirstName
+	case len(contact.LastName) > 0:
+		return contact.LastName
+	case len(contact.Nickname) > 0:
+		return contact.Nickname
+	case len(contact.Emails) > 0:
+		return contact.Emails[0]
+	case len(contact.Phones) > 0:
+		return contact.Phones[0]
+	default:
 		return ""
 	}
-	if len(contact.FirstName) > 0 {
-		if len(contact.LastName) > 0 {
-			return fmt.Sprintf("%s %s", contact.FirstName, contact.LastName)
-		} else {
-			return contact.FirstName
-		}
-	} else if len(contact.LastName) > 0 {
-		return contact.LastName
-	} else if len(contact.Nickname) > 0 {
-		return contact.Nickname
-	} else if len(contact.Emails) > 0 {
-		return contact.Emails[0]
-	} else if len(contact.Phones) > 0 {
-		return contact.Phones[0]
-	}
-	return ""
 }
 
 type Attachment struct {

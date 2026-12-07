@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
 	up "go.mau.fi/util/configupgrade"
 	"gopkg.in/yaml.v3"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
@@ -132,7 +133,11 @@ func TestUpgradeCopiesOnlyExistingKeys(t *testing.T) {
 			if !ok || lit.Kind != token.STRING {
 				return true // computed path; not checkable statically
 			}
-			key, _ := strconv.Unquote(lit.Value)
+			key, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Errorf("unquote %s: %v", lit.Value, err)
+				return true
+			}
 			path = append(path, key)
 		}
 		copies++
@@ -164,4 +169,49 @@ func yamlHasPath(node *yaml.Node, path []string) bool {
 		node = next
 	}
 	return true
+}
+
+// failingTemplateConfig loads a config whose templates render their input and
+// then fail, so tests can check what a template execution error produces.
+func failingTemplateConfig(t *testing.T) *Config {
+	t.Helper()
+	raw := []byte("homeserver:\n  domain: example.com\nbridge:\n" +
+		"  username_template: \"imessage_{{.}}{{index . 99}}\"\n" +
+		"  displayname_template: \"{{.}} (iMessage){{index . 99}}\"\n")
+	cfg := &Config{BaseConfig: &bridgeconfig.BaseConfig{}}
+	cfg.BaseConfig.Bridge = &cfg.Bridge
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
+		t.Fatalf("failed to unmarshal config: %v", err)
+	}
+	return cfg
+}
+
+func TestTemplateErrorKeepsRenderedOutput(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := zerolog.New(&logBuf)
+	prev := zerolog.DefaultContextLogger
+	zerolog.DefaultContextLogger = &logger
+	t.Cleanup(func() { zerolog.DefaultContextLogger = prev })
+
+	cfg := failingTemplateConfig(t)
+	if got := cfg.Bridge.FormatUsername("+12345"); got != "imessage_12345" {
+		t.Errorf("FormatUsername = %q, want the rendered localpart %q", got, "imessage_12345")
+	}
+	if got := cfg.Bridge.FormatDisplayname("Alice"); got != "Alice (iMessage)" {
+		t.Errorf("FormatDisplayname = %q, want the rendered name %q", got, "Alice (iMessage)")
+	}
+	if n := strings.Count(logBuf.String(), "Failed to execute template"); n != 2 {
+		t.Errorf("expected both template errors to be logged, got %d in %q", n, logBuf.String())
+	}
+}
+
+func TestTemplateErrorKeepsRegistrationNamespace(t *testing.T) {
+	cfg := failingTemplateConfig(t)
+	re := cfg.MakeUserIDRegex(".*")
+	if re.MatchString("@alice:example.com") {
+		t.Errorf("user ID regex %s matches a local user outside the bridge namespace", re)
+	}
+	if !re.MatchString("@imessage_12345:example.com") {
+		t.Errorf("user ID regex %s doesn't match a bridge puppet", re)
+	}
 }

@@ -212,7 +212,7 @@ func TestPuppetUpdatePortalMetaDeduplicatesAliasedPortals(t *testing.T) {
 
 	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, &fakeContactSyncIMAPI{})
 
-	avatarURI, _ := id.ParseContentURI("mxc://example.com/alice-avatar")
+	avatarURI := id.MustParseContentURI("mxc://example.com/alice-avatar")
 	insertDBPuppet(db, "+15551112222", "Alice", avatarURI)
 	puppet := br.GetPuppetByLocalID("+15551112222")
 	br.AS.StateStore.MarkRegistered(puppet.MXID)
@@ -301,7 +301,7 @@ func TestPuppetUpdatePortalMetaSkipsEmptyAndPreservesDBOnFailure(t *testing.T) {
 	puppet := br.GetPuppetByLocalID("+15553334444")
 	br.AS.StateStore.MarkRegistered(puppet.MXID)
 
-	oldAvatar, _ := id.ParseContentURI("mxc://example.com/old-avatar")
+	oldAvatar := id.MustParseContentURI("mxc://example.com/old-avatar")
 	insertDBPortal(db, "iMessage;-;+15553334444", "!dm-err:example.com", "Old Name", oldAvatar)
 	portal := br.GetPortalByGUIDIfExists("iMessage;-;+15553334444")
 	br.AS.StateStore.SetMembership(portal.MXID, puppet.MXID, event.MembershipJoin)
@@ -313,7 +313,7 @@ func TestPuppetUpdatePortalMetaSkipsEmptyAndPreservesDBOnFailure(t *testing.T) {
 	}
 
 	// Non-empty puppet metadata with failing SetRoomName / SetRoomAvatar must NOT overwrite DB state.
-	newAvatar, _ := id.ParseContentURI("mxc://example.com/new-avatar")
+	newAvatar := id.MustParseContentURI("mxc://example.com/new-avatar")
 	puppet.Displayname = "New Name"
 	puppet.AvatarURL = newAvatar
 
@@ -387,7 +387,7 @@ func TestCreateMatrixRoomDMNoRaceOrRedundantMetaUpdates(t *testing.T) {
 	}
 	br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, imAPI)
 
-	avatarURI, _ := id.ParseContentURI("mxc://example.com/alice")
+	avatarURI := id.MustParseContentURI("mxc://example.com/alice")
 	insertDBPuppet(db, "+15558881234", "Alice", avatarURI)
 	puppet := br.GetPuppetByLocalID("+15558881234")
 	br.AS.StateStore.MarkRegistered(puppet.MXID)
@@ -774,7 +774,7 @@ func TestSyncGroupMemberProfiles(t *testing.T) {
 			defer mxSrv.Close()
 			br, _ := newContactSyncTestBridge(t, db, mxSrv.URL, &fakeContactSyncIMAPI{})
 
-			avatar, _ := id.ParseContentURI(tc.avatar)
+			avatar := id.MustParseContentURI(tc.avatar)
 			insertDBPuppet(db, "+1", "New", avatar)
 			puppet := br.GetPuppetByLocalID("+1")
 			insertDBPortal(db, "iMessage;+;grp", room, "Group", id.ContentURI{})

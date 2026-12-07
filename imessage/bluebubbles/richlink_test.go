@@ -3,6 +3,7 @@ package bluebubbles
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -981,7 +982,7 @@ func TestReadFileCapped(t *testing.T) {
 		t.Fatalf("readFileCapped = %q, want %q", got, content)
 	}
 
-	if _, err := readFileCapped(p, int64(len(content)-1)); err != errPreviewAttachmentTooLarge {
+	if _, err := readFileCapped(p, int64(len(content)-1)); !errors.Is(err, errPreviewAttachmentTooLarge) {
 		t.Fatalf("expected errPreviewAttachmentTooLarge, got %v", err)
 	}
 }

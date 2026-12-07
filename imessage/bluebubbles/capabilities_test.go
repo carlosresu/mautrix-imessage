@@ -42,8 +42,8 @@ func TestBlueBubblesURLSchemeValidationAndPasswordRedaction(t *testing.T) {
 		if _, err := bb.apiURL("/api/v1/ping", nil); err == nil {
 			t.Fatalf("apiURL(%q) should fail without valid http(s) scheme and host", badURL)
 		}
-		if _, err := bb.wsUrl(); err == nil {
-			t.Fatalf("wsUrl(%q) should fail without valid scheme and host", badURL)
+		if _, err := bb.wsURL(); err == nil {
+			t.Fatalf("wsURL(%q) should fail without valid scheme and host", badURL)
 		}
 	}
 

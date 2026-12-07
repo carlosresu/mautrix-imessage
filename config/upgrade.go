@@ -60,6 +60,10 @@ func DoUpgrade(helper *up.Helper) {
 	helper.Copy(up.Bool, "bridge", "caption_in_message")
 	helper.Copy(up.Str, "bridge", "private_chat_portal_meta")
 
+	upgradeEncryption(helper)
+}
+
+func upgradeEncryption(helper *up.Helper) {
 	helper.Copy(up.Bool, "bridge", "encryption", "allow")
 	helper.Copy(up.Bool, "bridge", "encryption", "default")
 	helper.Copy(up.Bool, "bridge", "encryption", "appservice")

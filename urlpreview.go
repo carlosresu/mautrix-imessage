@@ -72,40 +72,45 @@ func (portal *Portal) convertRichLinkToBeeper(richLink *imessage.RichLink) (outp
 		output.ImageType = richLink.Image.MimeType
 
 		if richLink.Image.Source != nil && len(richLink.Image.Source.Data) > 0 {
-			thumbnailData := richLink.Image.Source.Data
-
-			if output.ImageHeight == 0 || output.ImageWidth == 0 {
-				cfg, _, err := image.DecodeConfig(bytes.NewReader(thumbnailData))
-				if err == nil {
-					output.ImageWidth, output.ImageHeight = cfg.Width, cfg.Height
-				}
-			}
-
-			output.ImageSize = len(thumbnailData)
-			if output.ImageType == "" {
-				output.ImageType = http.DetectContentType(thumbnailData)
-			}
-
-			uploadData, uploadMime := thumbnailData, output.ImageType
-			var encryptedFile *event.EncryptedFileInfo
-			if portal.Encrypted {
-				uploadData = append([]byte(nil), thumbnailData...)
-				crypto := attachment.NewEncryptedFile()
-				crypto.EncryptInPlace(uploadData)
-				uploadMime = "application/octet-stream"
-				encryptedFile = &event.EncryptedFileInfo{EncryptedFile: *crypto}
-			}
-			resp, err := portal.bridge.Bot.UploadBytes(uploadData, uploadMime)
-			if err != nil {
-				portal.log.Warnfln("Failed to reupload thumbnail for link preview: %v", err)
-			} else if encryptedFile != nil {
-				encryptedFile.URL = resp.ContentURI.CUString()
-				output.ImageEncryption = encryptedFile
-			} else {
-				output.ImageURL = resp.ContentURI.CUString()
-			}
+			portal.attachLinkPreviewThumbnail(output, richLink.Image.Source.Data)
 		}
 	}
 
 	return
+}
+
+// attachLinkPreviewThumbnail fills in the thumbnail's size and type and
+// uploads it (encrypted in encrypted rooms) to the preview.
+func (portal *Portal) attachLinkPreviewThumbnail(output *BeeperLinkPreview, thumbnailData []byte) {
+	if output.ImageHeight == 0 || output.ImageWidth == 0 {
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(thumbnailData))
+		if err == nil {
+			output.ImageWidth, output.ImageHeight = cfg.Width, cfg.Height
+		}
+	}
+
+	output.ImageSize = len(thumbnailData)
+	if output.ImageType == "" {
+		output.ImageType = http.DetectContentType(thumbnailData)
+	}
+
+	uploadData, uploadMime := thumbnailData, output.ImageType
+	var encryptedFile *event.EncryptedFileInfo
+	if portal.Encrypted {
+		uploadData = append([]byte(nil), thumbnailData...)
+		crypto := attachment.NewEncryptedFile()
+		crypto.EncryptInPlace(uploadData)
+		uploadMime = "application/octet-stream"
+		encryptedFile = &event.EncryptedFileInfo{EncryptedFile: *crypto}
+	}
+	resp, err := portal.bridge.Bot.UploadBytes(uploadData, uploadMime)
+	switch {
+	case err != nil:
+		portal.log.Warnfln("Failed to reupload thumbnail for link preview: %v", err)
+	case encryptedFile != nil:
+		encryptedFile.URL = resp.ContentURI.CUString()
+		output.ImageEncryption = encryptedFile
+	default:
+		output.ImageURL = resp.ContentURI.CUString()
+	}
 }
