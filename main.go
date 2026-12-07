@@ -17,8 +17,10 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"errors"
+	"regexp"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -77,6 +79,15 @@ type IMBridge struct {
 	puppets       map[string]*Puppet
 	puppetsLock   sync.Mutex
 	latestState   atomic.Pointer[imessage.BridgeStatus]
+	// background tracks puppet profile updates spreading to portals, so Stop
+	// can wait for them before the database closes. backgroundStopped, under
+	// backgroundMu, refuses new ones once Stop starts draining.
+	background        sync.WaitGroup
+	backgroundMu      sync.Mutex
+	backgroundStopped bool
+
+	userIDRegex     *regexp.Regexp
+	userIDRegexOnce sync.Once
 
 	SendStatusStartTS    int64
 	sendStatusUpdateInfo bool
@@ -446,9 +457,44 @@ func (br *IMBridge) UpdateBotProfile() {
 }
 
 func (br *IMBridge) Stop() {
-	br.stopOnce.Do(func() { close(br.stop) })
-	br.IM.Stop()
-	br.IMHandler.Stop()
+	br.stopOnce.Do(func() {
+		close(br.stop)
+		br.IM.Stop()
+		br.IMHandler.Stop()
+		br.stopBackground()
+	})
+}
+
+// stopContext returns a context that is cancelled once Stop starts, for
+// background work that would otherwise hold up the drain.
+func (br *IMBridge) stopContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-br.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// goBackground runs fn so that Stop waits for it, unless Stop has already
+// started, in which case fn is skipped: the database may be closing.
+func (br *IMBridge) goBackground(fn func()) {
+	br.backgroundMu.Lock()
+	defer br.backgroundMu.Unlock()
+	if !br.backgroundStopped {
+		br.background.Go(fn)
+	}
+}
+
+// stopBackground refuses new background jobs and waits for running ones.
+func (br *IMBridge) stopBackground() {
+	br.backgroundMu.Lock()
+	br.backgroundStopped = true
+	br.backgroundMu.Unlock()
+	br.background.Wait()
 }
 
 func main() {

@@ -8,11 +8,9 @@ import (
 	"image/color"
 	"image/png"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"go.mau.fi/mautrix-imessage/imessage"
@@ -78,75 +76,34 @@ func TestTextContainsURL(t *testing.T) {
 	}
 }
 
-func TestSendMessageDDScanAndCapabilities(t *testing.T) {
-	var mu sync.Mutex
-	var rawBodies []map[string]any
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/message/text" {
-			http.NotFound(w, r)
-			return
+func TestSendMessageDDScan(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.on("POST /api/v1/message/text", reply(Message{GUID: "msg-guid", DateCreated: 1700000000000, Chats: []Chat{{GUID: dm}}}))
+	bb, _ := f.connector()
+	cases := []struct {
+		text       string
+		privateAPI bool
+		ddScan     bool
+		method     string
+	}{
+		{"Check https://example.com/news", true, true, "private-api"},
+		{"Just a normal message", true, false, "private-api"},
+		// AppleScript can't scan for links.
+		{"Check https://example.com/news", false, false, "apple-script"},
+	}
+	for i, tc := range cases {
+		bb.usingPrivateAPI.Store(tc.privateAPI)
+		if _, err := bb.SendMessage(dm, tc.text, "", 0); err != nil {
+			t.Fatal(err)
 		}
 		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Errorf("failed to decode request JSON: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		f.log("POST", "/api/v1/message/text")[i].decode(t, &body)
+		// ddScan is omitted, not false, when off.
+		scan, present := body["ddScan"]
+		if present != tc.ddScan || (present && scan != true) || body["method"] != tc.method {
+			t.Errorf("%q with private API %v: ddScan %v, method %v", tc.text, tc.privateAPI, body["ddScan"], body["method"])
 		}
-		mu.Lock()
-		rawBodies = append(rawBodies, body)
-		mu.Unlock()
-
-		_ = json.NewEncoder(w).Encode(apiResponse[Message]{
-			Status: 200,
-			Data: Message{
-				GUID:        "msg-guid",
-				DateCreated: 1700000000000,
-				Chats:       []Chat{{GUID: "iMessage;-;+15551234567"}},
-			},
-		})
-	}))
-	defer srv.Close()
-
-	bb, _ := newTestConnector(t, srv.URL)
-	bb.usingPrivateAPI.Store(true)
-
-	// 1. Private API enabled + URL => ddScan: true
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0); err != nil {
-		t.Fatalf("SendMessage failed: %v", err)
-	}
-	// 2. Private API enabled + no URL => ddScan omitted
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Just a normal message", "", 0); err != nil {
-		t.Fatalf("SendMessage failed: %v", err)
-	}
-	// 3. Private API disabled + URL => ddScan omitted (apple-script method)
-	bb.usingPrivateAPI.Store(false)
-	if _, err := bb.SendMessage("iMessage;-;+15551234567", "Check https://example.com/news", "", 0); err != nil {
-		t.Fatalf("SendMessage failed: %v", err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(rawBodies) != 3 {
-		t.Fatalf("expected 3 requests, got %d", len(rawBodies))
-	}
-
-	if got, ok := rawBodies[0]["ddScan"].(bool); !ok || !got {
-		t.Fatalf("req 0: expected ddScan=true, got %#v", rawBodies[0]["ddScan"])
-	}
-	if rawBodies[0]["method"] != "private-api" {
-		t.Fatalf("req 0: expected method=private-api, got %#v", rawBodies[0]["method"])
-	}
-
-	if _, exists := rawBodies[1]["ddScan"]; exists {
-		t.Fatalf("req 1: expected ddScan to be omitted for non-URL message, got %#v", rawBodies[1]["ddScan"])
-	}
-
-	if _, exists := rawBodies[2]["ddScan"]; exists {
-		t.Fatalf("req 2: expected ddScan to be omitted when Private API is disabled, got %#v", rawBodies[2]["ddScan"])
-	}
-	if rawBodies[2]["method"] != "apple-script" {
-		t.Fatalf("req 2: expected method=apple-script, got %#v", rawBodies[2]["method"])
 	}
 }
 
@@ -584,52 +541,18 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 	heroBytes := makeTestPNG(t, 640, 360)
 	regularBytes := []byte("regular visible file")
 
-	var mu sync.Mutex
-	downloadedPaths := make(map[string]string)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/attachment/att-icon":
-			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
-				Status: 200,
-				Data:   Attachment{GUID: "att-icon", TransferName: "icon.pluginPayloadAttachment", MimeType: ""},
-			})
-		case "/api/v1/attachment/att-icon/download":
-			_, _ = w.Write(iconBytes)
-		case "/api/v1/attachment/att-hero":
-			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
-				Status: 200,
-				Data:   Attachment{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", MimeType: ""},
-			})
-		case "/api/v1/attachment/att-hero/download":
-			_, _ = w.Write(heroBytes)
-		case "/api/v1/attachment/att-plist":
-			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
-				Status: 200,
-				Data:   Attachment{GUID: "att-plist", TransferName: "meta.pluginPayloadAttachment", MimeType: "application/octet-stream"},
-			})
-		case "/api/v1/attachment/att-plist/download":
-			_, _ = w.Write([]byte("bplist00not-an-image"))
-		case "/api/v1/attachment/att-visible":
-			_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{
-				Status: 200,
-				Data:   Attachment{GUID: "att-visible", TransferName: "notes.txt", MimeType: "text/plain"},
-			})
-		case "/api/v1/attachment/att-visible/download":
-			_, _ = w.Write(regularBytes)
-		case "/api/v1/attachment/att-fail":
-			w.WriteHeader(http.StatusInternalServerError)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
+	f := newFakeBB(t)
+	f.addAttachment(Attachment{GUID: "att-icon", TransferName: "icon.pluginPayloadAttachment"}, iconBytes)
+	f.addAttachment(Attachment{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment"}, heroBytes)
+	f.addAttachment(Attachment{GUID: "att-plist", TransferName: "meta.pluginPayloadAttachment", MimeType: "application/octet-stream"}, []byte("bplist00not-an-image"))
+	f.addAttachment(Attachment{GUID: "att-visible", TransferName: "notes.txt", MimeType: "text/plain"}, regularBytes)
+	f.on("GET /api/v1/attachment/att-fail", fail(http.StatusInternalServerError, "failed"))
 
 	// Isolate os.TempDir() so we can assert zero leaked bb-attachment-* temp files.
 	tmpDir := t.TempDir()
 	t.Setenv("TMPDIR", tmpDir)
 
-	bb, _ := newTestConnector(t, srv.URL)
+	bb, _ := f.connector()
 
 	t.Run("explicit substitute indices map icon and hero, delete temp files, exclude from Attachments", func(t *testing.T) {
 		payload := []any{
@@ -729,9 +652,6 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 		if len(msg.Attachments) != 1 || msg.Attachments[0].Name() != "notes.txt" {
 			t.Fatalf("expected only att-visible to remain in message.Attachments, got %+v", msg.Attachments)
 		}
-		mu.Lock()
-		downloadedPaths["visible"] = localPath(t, msg.Attachments[0])
-		mu.Unlock()
 		if _, err := os.Stat(localPath(t, msg.Attachments[0])); err != nil {
 			t.Fatalf("expected regular visible attachment temp file to remain intact: %v", err)
 		}

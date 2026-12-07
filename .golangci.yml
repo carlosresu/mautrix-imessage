@@ -107,8 +107,7 @@ linters:
   exclusions:
     generated: lax
     rules:
-      # Tests: long table tests are intentional, and the legacy root suite is
-      # rewritten by stage 5.
+      # Tests: long table tests are intentional.
       - path: _test\.go
         linters:
           - funlen
@@ -118,12 +117,6 @@ linters:
       - path: _test\.go
         linters: [gosec]
         text: G304
-      # Fake servers in tests may discard their own I/O errors: a failed write
-      # or decode shows up as a failure on the client side. Stage 5's shared
-      # fake homeserver/iMessage replaces most of these handlers.
-      - path: _test\.go
-        linters: [errcheck]
-        text: "`(w\\.Write|ws\\.(Write|Read)Message|\\(\\*encoding/json\\.(Encoder\\)\\.Encode|Decoder\\)\\.Decode)|fmt\\.Fprint.*|io\\.Copy)` is not checked"
       # Test fakes implement interfaces and handlers whose arguments they ignore.
       - path: _test\.go
         linters: [revive]

@@ -17,12 +17,10 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -38,13 +36,9 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-var userIDRegex *regexp.Regexp
-
 func (br *IMBridge) ParsePuppetMXID(mxid id.UserID) (string, bool) {
-	if userIDRegex == nil {
-		userIDRegex = br.Config.MakeUserIDRegex("(.+)")
-	}
-	match := userIDRegex.FindStringSubmatch(string(mxid))
+	br.userIDRegexOnce.Do(func() { br.userIDRegex = br.Config.MakeUserIDRegex("(.+)") })
+	match := br.userIDRegex.FindStringSubmatch(string(mxid))
 	if match == nil || len(match) != 2 {
 		return "", false
 	}
@@ -192,7 +186,7 @@ func (puppet *Puppet) UpdateNameDirect(name string) bool {
 			return false
 		}
 		puppet.Displayname = newName
-		go puppet.updatePortalNameValue(newName)
+		puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(newName) })
 		return true
 	}
 	return false
@@ -232,7 +226,8 @@ func (puppet *Puppet) UpdateAvatarFromMXC(mxc id.ContentURI) bool {
 		return false
 	}
 	puppet.AvatarURL = mxc
-	go puppet.updatePortalAvatarValue(mxc, copyAvatarHash(puppet.AvatarHash))
+	avatarHash := copyAvatarHash(puppet.AvatarHash)
+	puppet.bridge.goBackground(func() { puppet.updatePortalAvatarValue(mxc, avatarHash) })
 	return true
 }
 
@@ -329,7 +324,9 @@ var avatarDownloadClient = http.Client{
 
 func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 	puppet.log.Debugfln("Updating avatar from remote URL in background")
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	ctx, cancel := puppet.bridge.stopContext()
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		puppet.log.Warnfln("Failed to prepare override avatar request for %s: %v", url, err)
 		return
@@ -351,7 +348,7 @@ func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
 	mxc, err := id.ParseContentURI(rawURL)
 	if err != nil {
-		go puppet.backgroundAvatarUpdate(rawURL)
+		puppet.bridge.goBackground(func() { puppet.backgroundAvatarUpdate(rawURL) })
 		return
 	}
 	puppet.UpdateAvatarFromMXC(mxc)
