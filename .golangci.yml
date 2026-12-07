@@ -1,0 +1,130 @@
+version: "2"
+
+run:
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - depguard
+    - errcheck
+    - errorlint
+    - exhaustive
+    - forbidigo
+    - forcetypeassert
+    - funlen
+    - gochecksumtype
+    - gocognit
+    - gosec
+    - govet
+    - ineffassign
+    - nestif
+    - nilerr
+    - nolintlint
+    - noctx
+    - predeclared
+    - revive
+    - staticcheck
+    - unused
+    - zerologlint
+
+  settings:
+    depguard:
+      rules:
+        deleted-packages:
+          deny:
+            - pkg: go.mau.fi/mautrix-imessage/ipc
+              desc: the IPC backend was deleted in stage 1; BlueBubbles is the only backend
+    exhaustive:
+      default-signifies-exhaustive: false
+      # Upstream enums grow without us; only our own enums must be exhaustive.
+      ignore-types:
+        - ^maunium\.net/go/mautrix/
+        - ^go\.mau\.fi/util/
+    errcheck:
+      # Closing a read-only resource can't lose data, so these closes may stay
+      # bare (typically `defer rows.Close()`). Writers still need checking.
+      exclude-functions:
+        - (*database/sql.Rows).Close
+        - (*database/sql.DB).Close
+        - (go.mau.fi/util/dbutil.Rows).Close
+        - (*go.mau.fi/util/dbutil.Database).Close
+        - (io.ReadCloser).Close
+        - (*github.com/gorilla/websocket.Conn).Close
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^zerolog\.Event\.Msgf$
+          pkg: ^github\.com/rs/zerolog$
+          msg: use structured fields with .Msg(...) instead
+    funlen:
+      lines: 80
+      statements: 50
+    gochecksumtype:
+      # A default branch must not stand in for handling a new variant.
+      default-signifies-exhaustive: false
+    gocognit:
+      min-complexity: 25
+    gosec:
+      includes:
+        - G101
+        - G104
+        - G304
+        - G402
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    nestif:
+      min-complexity: 4
+    predeclared:
+      # declare also catches package-level types and functions named after a
+      # builtin (such as `func clear()`), which shadow mode alone misses.
+      mode: [declare, shadow]
+    revive:
+      rules:
+        - name: early-return
+        - name: indent-error-flow
+        - name: unused-parameter
+        - name: var-naming
+
+  exclusions:
+    generated: lax
+    rules:
+      # Tests: long table tests are intentional, and the legacy root suite is
+      # rewritten by stage 5.
+      - path: _test\.go
+        linters:
+          - funlen
+          - gocognit
+          - nestif
+          - forcetypeassert
+      - path: _test\.go
+        linters: [gosec]
+        text: G304
+      # Test fakes implement interfaces and handlers whose arguments they ignore.
+      - path: _test\.go
+        linters: [revive]
+        text: unused-parameter
+      # Frozen schema migrations: never edited after release, so their size
+      # isn't worth reducing.
+      - path: ^database/upgrades/
+        linters: [gocognit]
+
+      # Size limits in code that later stages rewrite. Each stage deletes its
+      # own rules here; don't add new ones without naming the stage.
+      # Stage 3 splits and trims the BlueBubbles client.
+      - path: ^imessage/bluebubbles/(api|richlink)\.go$
+        linters: [funlen, gocognit, nestif]
+      # Stage 6 rewrites the portal, backfill and chat merging.
+      - path: ^(portal|historysync|chatmerging)\.go$
+        linters: [funlen, gocognit, nestif]
+
+      # Stage 6 replaces maulogger/v2 (`br.Log`, `ce.Log`) with zerolog.
+      - linters: [staticcheck]
+        text: "SA1019: .*\\.Log is deprecated"
