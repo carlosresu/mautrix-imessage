@@ -97,7 +97,7 @@ func call[T any](bb *blueBubbles, r apiRequest) (apiResponse[T], error) {
 	return res, err
 }
 
-// do sends r and decodes the response body into target (if non-nil).
+// do sends r and decodes the response body into target.
 func (bb *blueBubbles) do(r apiRequest, target any) error {
 	resp, err := bb.open(r)
 	if err != nil {
@@ -112,9 +112,6 @@ func (bb *blueBubbles) do(r apiRequest, target any) error {
 	body, err := io.ReadAll(reader)
 	if err != nil {
 		return bb.requestFailed(r, err)
-	}
-	if target == nil {
-		return nil
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		if r.allowEmpty {

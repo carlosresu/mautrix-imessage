@@ -80,12 +80,16 @@ func decodeWireEvent(name string, payload json.RawMessage) (wireEvent, error) {
 		return wireChatChanged{msg}, nil
 	case ChatReadStatusChanged:
 		var status MessageReadResponse
-		err := json.Unmarshal(payload, &status)
-		return wireReadStatus{status}, err
+		if err := json.Unmarshal(payload, &status); err != nil {
+			return nil, err
+		}
+		return wireReadStatus{status}, nil
 	case TypingIndicator:
 		var typing TypingNotification
-		err := json.Unmarshal(payload, &typing)
-		return wireTyping{typing}, err
+		if err := json.Unmarshal(payload, &typing); err != nil {
+			return nil, err
+		}
+		return wireTyping{typing}, nil
 	case GroupIconChanged, GroupIconRemoved, GroupNameChanged, IMessageAliasRemoved:
 		return wireIgnored{name}, nil
 	}

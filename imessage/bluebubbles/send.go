@@ -124,6 +124,9 @@ func (bb *blueBubbles) EditMessage(chatID string, targetGUID string, newText str
 	if err := bb.requirePrivateAPI("edit"); err != nil {
 		return nil, err
 	}
+	if targetGUID == "" {
+		return nil, errors.New("edit target GUID is empty")
+	}
 
 	// Expect the echo before the POST: BlueBubbles's updated-message event can
 	// arrive before the HTTP response, and the response may omit dateEdited.

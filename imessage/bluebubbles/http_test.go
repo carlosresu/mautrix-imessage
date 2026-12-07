@@ -98,3 +98,22 @@ func TestEnvelopeErrorsAreRedacted(t *testing.T) {
 		}
 	}
 }
+
+func TestEditMessageRejectsEmptyTargetGUID(t *testing.T) {
+	bb, _ := newTestConnector(t, "http://bb.local:1234")
+	bb.usingPrivateAPI.Store(true)
+	called := false
+	bb.sendHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		called = true
+		return nil, http.ErrHandlerTimeout
+	})}
+	if _, err := bb.EditMessage("iMessage;-;+15551234567", "", "text", 0); err == nil {
+		t.Fatal("expected an error for an empty target GUID")
+	}
+	if called {
+		t.Fatal("EditMessage sent a request for an empty target GUID")
+	}
+	if bb.echoes.consume("edit:", "text") {
+		t.Fatal("EditMessage registered an echo for an empty target GUID")
+	}
+}
