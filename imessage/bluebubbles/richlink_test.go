@@ -661,7 +661,6 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			DateCreated:     1700000000000,
 			Text:            "https://example.com/post",
 			BalloonBundleID: urlBalloonBundleID,
-			HasPayloadData:  true,
 			PayloadData:     jsonPayload(t, payload),
 			Chats:           []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{

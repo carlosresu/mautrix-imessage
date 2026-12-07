@@ -523,7 +523,7 @@ func TestSendFileCreateGroupAndTapbacksUpstreamContract(t *testing.T) {
 
 	// When server explicitly supports custom emoji reactions, gated outbound path works for add & remove
 	allowCustomEmoji.Store(true)
-	bb.supportsCustomEmojiTapbacks.Store(true)
+	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = true
 	if !bb.Capabilities().CustomEmojiTapbacks {
 		t.Fatal("expected SendCustomEmojiTapbacks capability to be true when enabled")
 	}
@@ -2187,7 +2187,7 @@ func TestAckingEditADoesNotPersistQueuedEditB(t *testing.T) {
 	}
 }
 
-func TestCustomEmojiTapbacksConfigAndServerVersionHelper(t *testing.T) {
+func TestCustomEmojiTapbacksConfig(t *testing.T) {
 	var gotReactions []SendReactionRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -2234,36 +2234,6 @@ func TestCustomEmojiTapbacksConfigAndServerVersionHelper(t *testing.T) {
 	}
 	if len(gotReactions) != 1 || gotReactions[0].Reaction != "🎉" {
 		t.Fatalf("unexpected custom emoji reaction request: %+v", gotReactions)
-	}
-
-	// Verify SemVer 2.0.0 comparison helper behavior (including prerelease precedence)
-	// for future server_version auto-detection.
-	if serverVersionAtLeast("1.9.7", "") {
-		t.Fatal("empty minVersion must always return false")
-	}
-	if serverVersionAtLeast("v1.10.0-beta.1", "1.10.0") {
-		t.Fatal("expected prerelease v1.10.0-beta.1 < stable 1.10.0")
-	}
-	if !serverVersionAtLeast("1.10.0", "1.10.0-beta.1") {
-		t.Fatal("expected stable 1.10.0 >= prerelease 1.10.0-beta.1")
-	}
-	if !serverVersionAtLeast("v1.10.0-beta.2", "1.10.0-beta.1") {
-		t.Fatal("expected v1.10.0-beta.2 >= 1.10.0-beta.1")
-	}
-	if !serverVersionAtLeast("v1.10.0-beta.10", "1.10.0-beta.2") {
-		t.Fatal("expected numeric prerelease identifier 10 > 2")
-	}
-	if !serverVersionAtLeast("v1.10.1-beta.1", "1.10.0") {
-		t.Fatal("expected v1.10.1-beta.1 >= 1.10.0")
-	}
-	if !serverVersionAtLeast("2.0", "1.10.5") {
-		t.Fatal("expected 2.0 >= 1.10.5")
-	}
-	if serverVersionAtLeast("1.9.9", "1.10.0") {
-		t.Fatal("expected 1.9.9 < 1.10.0")
-	}
-	if serverVersionAtLeast("invalid", "1.0.0") {
-		t.Fatal("expected invalid version to return false")
 	}
 }
 
@@ -3140,7 +3110,7 @@ func TestSendCustomEmojiTapbackValidation(t *testing.T) {
 
 	bb, _ := newTestConnector(t, srv.URL)
 	bb.usingPrivateAPI.Store(true)
-	bb.supportsCustomEmojiTapbacks.Store(true)
+	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = true
 
 	// Invalid custom emojis must fail before sending any HTTP request.
 	for _, bad := range []string{"", "love", "hello", "-🔥", "🔥 ", " 🔥", "🔥\n", "mxc://example.com/a", strings.Repeat("🔥", 65), string([]byte{0xff})} {

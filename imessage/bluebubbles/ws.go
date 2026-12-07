@@ -88,32 +88,66 @@ func (bb *blueBubbles) connectToWebSocket() (*websocket.Conn, error) {
 			return nil, fmt.Errorf("failed waiting for BlueBubbles Socket.IO namespace acknowledgment: %w", err)
 		}
 
-		switch {
-		case bytes.HasPrefix(payload, []byte("0{")):
-			bb.applyHandshakePayload(payload[1:])
-		case bytes.Equal(payload, []byte("2")):
+		connected, err := bb.handleControlFrame(payload, func(data []byte) error {
 			_ = ws.SetWriteDeadline(deadline)
-			if err := ws.WriteMessage(websocket.TextMessage, []byte("3")); err != nil {
-				_ = ws.Close()
-				return nil, fmt.Errorf("failed to write pong during handshake: %w", err)
-			}
-		case bytes.HasPrefix(payload, []byte("2")):
-			_ = ws.SetWriteDeadline(deadline)
-			if err := ws.WriteMessage(websocket.TextMessage, append([]byte("3"), payload[1:]...)); err != nil {
-				_ = ws.Close()
-				return nil, fmt.Errorf("failed to write probe pong during handshake: %w", err)
-			}
-		case bytes.HasPrefix(payload, []byte("40")):
-			bb.log.Debug().Msg("BlueBubbles Socket.IO namespace connected")
+			return ws.WriteMessage(websocket.TextMessage, data)
+		})
+		if err != nil {
+			_ = ws.Close()
+			return nil, fmt.Errorf("BlueBubbles Socket.IO handshake failed: %w", err)
+		}
+		if connected {
 			return ws, nil
-		case bytes.HasPrefix(payload, []byte("44")):
-			_ = ws.Close()
-			return nil, fmt.Errorf("BlueBubbles Socket.IO namespace rejected: %s", strings.TrimSpace(string(payload[2:])))
-		case bytes.HasPrefix(payload, []byte("41")):
-			_ = ws.Close()
-			return nil, errors.New("BlueBubbles websocket disconnected during handshake")
 		}
 	}
+}
+
+// handleControlFrame handles the Engine.IO and Socket.IO control frames, using
+// write to answer pings. It reports whether payload acknowledged the namespace
+// connection ("40").
+func (bb *blueBubbles) handleControlFrame(payload []byte, write func([]byte) error) (connected bool, err error) {
+	switch {
+	case bytes.HasPrefix(payload, []byte("0{")):
+		// Engine.IO open: 0{"sid":"...","pingInterval":25000,"pingTimeout":20000}
+		bb.applyHandshakePayload(payload[1:])
+	case bytes.HasPrefix(payload, []byte("2")):
+		// Engine.IO ping ("2" or "2probe") -> pong ("3" or "3probe")
+		if err := write(append([]byte("3"), payload[1:]...)); err != nil {
+			return false, fmt.Errorf("failed to write pong: %w", err)
+		}
+	case bytes.HasPrefix(payload, []byte("40")):
+		bb.log.Debug().Msg("BlueBubbles Socket.IO namespace connected")
+		return true, nil
+	case bytes.HasPrefix(payload, []byte("44")):
+		return false, fmt.Errorf("namespace rejected: %s", strings.TrimSpace(string(payload[2:])))
+	case bytes.HasPrefix(payload, []byte("41")):
+		return false, errors.New("BlueBubbles requested disconnect")
+	}
+	return false, nil
+}
+
+// markConnected records a new websocket connection and returns when the
+// previous one was lost (UnixNano, or 0).
+func (bb *blueBubbles) markConnected(ws *websocket.Conn) int64 {
+	bb.setWS(ws)
+	prevDisconnect := bb.disconnectedAt.Swap(0)
+	bb.wsConnected.Store(true)
+	bb.connectedSince.Store(time.Now().UnixNano())
+	bb.healthMu.Lock()
+	bb.lastDisconnectErr = ""
+	bb.healthMu.Unlock()
+	return prevDisconnect
+}
+
+// markDisconnected records losing (or failing to make) the websocket
+// connection and tells the bridge.
+func (bb *blueBubbles) markDisconnected(errCode string, err error) {
+	bb.wsConnected.Store(false)
+	bb.disconnectedAt.CompareAndSwap(0, time.Now().UnixNano())
+	bb.healthMu.Lock()
+	bb.lastDisconnectErr = err.Error()
+	bb.healthMu.Unlock()
+	bb.sendBridgeState("TRANSIENT_DISCONNECT", errCode, err.Error())
 }
 
 func (bb *blueBubbles) wsLoop() {
@@ -127,13 +161,8 @@ func (bb *blueBubbles) wsLoop() {
 			return
 		}
 		bb.log.Error().Err(err).Msg("Error reading from BlueBubbles WebSocket")
-		bb.wsConnected.Store(false)
-		bb.disconnectedAt.CompareAndSwap(0, time.Now().UnixNano())
-		bb.healthMu.Lock()
-		bb.lastDisconnectErr = err.Error()
-		bb.healthMu.Unlock()
+		bb.markDisconnected("bb-ws-disconnected", err)
 		bb.stopListening()
-		bb.sendBridgeState("TRANSIENT_DISCONNECT", "bb-ws-disconnected", err.Error())
 
 		if !bb.reconnect() {
 			return
@@ -154,46 +183,11 @@ func (bb *blueBubbles) readWSFrame() error {
 		return err
 	}
 
-	// Engine.IO v4 open handshake: 0{"sid":"...","pingInterval":25000,"pingTimeout":20000}
-	if bytes.HasPrefix(payload, []byte("0{")) {
-		bb.applyHandshakePayload(payload[1:])
-		return nil
-	}
-
-	// Engine.IO v4 ping ("2" or "2probe") -> pong ("3" or "3probe")
-	if bytes.Equal(payload, []byte("2")) {
-		bb.log.Debug().Msg("Received ping from BlueBubbles websocket")
-		if err := bb.writeWSMessage(websocket.TextMessage, []byte("3")); err != nil {
-			return fmt.Errorf("failed to write pong: %w", err)
-		}
-		return nil
-	}
-	if bytes.HasPrefix(payload, []byte("2")) {
-		pong := append([]byte("3"), payload[1:]...)
-		if err := bb.writeWSMessage(websocket.TextMessage, pong); err != nil {
-			return fmt.Errorf("failed to write probe pong: %w", err)
-		}
-		return nil
-	}
-
-	// Socket.IO v4 namespace connect ack ("40...")
-	if bytes.HasPrefix(payload, []byte("40")) {
-		bb.log.Debug().Msg("BlueBubbles Socket.IO namespace connected")
-		return nil
-	}
-
-	// Socket.IO v4 namespace connect error ("44...")
-	if bytes.HasPrefix(payload, []byte("44")) {
-		return fmt.Errorf("BlueBubbles Socket.IO namespace error: %s", strings.TrimSpace(string(payload[2:])))
-	}
-
-	// Socket.IO v4 namespace disconnect ("41...")
-	if bytes.HasPrefix(payload, []byte("41")) {
-		return errors.New("BlueBubbles websocket requested disconnect")
-	}
-
 	if !bytes.HasPrefix(payload, []byte("42")) {
-		return nil
+		_, err := bb.handleControlFrame(payload, func(data []byte) error {
+			return bb.writeWSMessage(websocket.TextMessage, data)
+		})
+		return err
 	}
 	var frame []json.RawMessage
 	if err := json.Unmarshal(payload[2:], &frame); err != nil || len(frame) < 2 {
@@ -238,16 +232,9 @@ func (bb *blueBubbles) reconnect() bool {
 			continue
 		}
 
-		bb.setWS(ws)
 		now := time.Now()
-		prevDisconnect := bb.disconnectedAt.Swap(0)
-		bb.wsConnected.Store(true)
-		bb.connectedSince.Store(now.UnixNano())
+		prevDisconnect := bb.markConnected(ws)
 		bb.reconnectCount.Add(1)
-		bb.healthMu.Lock()
-		bb.lastDisconnectErr = ""
-		bb.healthMu.Unlock()
-
 		bb.refreshPrivateAPI()
 		bb.sendBridgeState("CONNECTED", "", "")
 		bb.log.Info().Int("attempt", attempt).Msg("Successfully reconnected to BlueBubbles WebSocket")

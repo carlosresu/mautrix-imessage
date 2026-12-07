@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,11 +45,6 @@ const (
 	kvEditedPrefix                = "bb_edit:"
 	maxTrackedEditedMessages      = 10000
 	maxTrackedInflightOps         = 10000
-	// Set to the minimum upstream BlueBubbles Server version (e.g. "1.10.0") once
-	// BlueBubblesApp/bluebubbles-server updates its /api/v1/message/react validator
-	// to accept custom emoji reactions. Until then, outbound custom emoji reactions
-	// remain opt-in via imessage.bluebubbles_custom_emoji_reactions.
-	minCustomEmojiTapbacksServerVersion = ""
 )
 
 var _ imessage.API = (*blueBubbles)(nil)
@@ -128,11 +122,6 @@ type blueBubbles struct {
 	editKVCleanupInterval time.Duration
 
 	usingPrivateAPI atomic.Bool
-	// Outbound custom emoji tapbacks are gated off by default until upstream
-	// BlueBubbles Server's /api/v1/message/react validator accepts custom emoji
-	// (or explicitly enabled via imessage.bluebubbles_custom_emoji_reactions).
-	// Inbound 2006/3006 custom emoji reactions remain active regardless of this flag.
-	supportsCustomEmojiTapbacks atomic.Bool
 }
 
 func New(bridge imessage.Bridge) imessage.API {
@@ -169,7 +158,6 @@ func New(bridge imessage.Bridge) imessage.API {
 		cancel: cancel,
 	}
 	bb.wsReadTimeout.Store(int64(defaultWSReadTimeout))
-	bb.supportsCustomEmojiTapbacks.Store(bb.customEmojiTapbacksConfigured())
 	return bb
 }
 
@@ -216,119 +204,12 @@ func (bb *blueBubbles) refreshPrivateAPI() {
 	bb.applyServerInfo(info)
 }
 
+// customEmojiTapbacksConfigured reports whether outbound custom emoji tapbacks
+// are on. They stay opt-in (imessage.bluebubbles_custom_emoji_reactions) until
+// upstream BlueBubbles Server's /api/v1/message/react validator accepts custom
+// emoji. Inbound custom emoji tapbacks are always bridged.
 func (bb *blueBubbles) customEmojiTapbacksConfigured() bool {
-	return bb.bridge != nil && bb.bridge.GetConnectorConfig() != nil && bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions
-}
-
-type semverVersion struct {
-	core       [3]int
-	prerelease []string
-}
-
-func parseSemver(version string) (semverVersion, bool) {
-	v := strings.TrimSpace(version)
-	v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
-	if idx := strings.IndexByte(v, '+'); idx >= 0 {
-		v = v[:idx]
-	}
-	var prerelease []string
-	if idx := strings.IndexByte(v, '-'); idx >= 0 {
-		preStr := v[idx+1:]
-		if preStr == "" {
-			return semverVersion{}, false
-		}
-		prerelease = strings.Split(preStr, ".")
-		for _, id := range prerelease {
-			if id == "" {
-				return semverVersion{}, false
-			}
-		}
-		v = v[:idx]
-	}
-	if v == "" {
-		return semverVersion{}, false
-	}
-	rawParts := strings.Split(v, ".")
-	if len(rawParts) == 0 || len(rawParts) > 3 {
-		return semverVersion{}, false
-	}
-	var out semverVersion
-	out.prerelease = prerelease
-	for i, part := range rawParts {
-		n, err := strconv.Atoi(part)
-		if err != nil || n < 0 {
-			return semverVersion{}, false
-		}
-		out.core[i] = n
-	}
-	return out, true
-}
-
-func compareSemverPrerelease(a, b []string) int {
-	if len(a) == 0 && len(b) == 0 {
-		return 0
-	}
-	// Under SemVer 2.0.0, a normal release has higher precedence than a prerelease.
-	if len(a) == 0 {
-		return 1
-	}
-	if len(b) == 0 {
-		return -1
-	}
-	limit := len(a)
-	if len(b) < limit {
-		limit = len(b)
-	}
-	for i := 0; i < limit; i++ {
-		if a[i] == b[i] {
-			continue
-		}
-		an, aErr := strconv.Atoi(a[i])
-		bn, bErr := strconv.Atoi(b[i])
-		switch {
-		case aErr == nil && bErr == nil:
-			if an > bn {
-				return 1
-			}
-			return -1
-		case aErr == nil:
-			// Numeric identifiers always have lower precedence than non-numeric identifiers.
-			return -1
-		case bErr == nil:
-			return 1
-		case a[i] > b[i]:
-			return 1
-		default:
-			return -1
-		}
-	}
-	if len(a) > len(b) {
-		return 1
-	}
-	if len(a) < len(b) {
-		return -1
-	}
-	return 0
-}
-
-func serverVersionAtLeast(serverVersion, minVersion string) bool {
-	if minVersion == "" {
-		return false
-	}
-	got, ok := parseSemver(serverVersion)
-	if !ok {
-		return false
-	}
-	want, ok := parseSemver(minVersion)
-	if !ok {
-		return false
-	}
-	for i := 0; i < 3; i++ {
-		if got.core[i] != want.core[i] {
-			return got.core[i] > want.core[i]
-		}
-	}
-	return compareSemverPrerelease(got.prerelease, want.prerelease) >= 0
+	return bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions
 }
 
 func (bb *blueBubbles) applyServerInfo(info ServerInfo) {
@@ -336,9 +217,6 @@ func (bb *blueBubbles) applyServerInfo(info ServerInfo) {
 	hadServerInfo := bb.hasServerInfo
 	prevCaps := bb.capabilities(hadServerInfo)
 	bb.usingPrivateAPI.Store(info.PrivateAPI)
-	bb.supportsCustomEmojiTapbacks.Store(
-		bb.customEmojiTapbacksConfigured() || serverVersionAtLeast(info.ServerVersion, minCustomEmojiTapbacksServerVersion),
-	)
 	bb.serverInfo = info
 	bb.hasServerInfo = true
 	newCaps := bb.capabilities(true)
@@ -417,21 +295,10 @@ func (bb *blueBubbles) Start() error {
 
 	ws, err := bb.connectToWebSocket()
 	if err != nil {
-		bb.wsConnected.Store(false)
-		bb.disconnectedAt.Store(time.Now().UnixNano())
-		bb.healthMu.Lock()
-		bb.lastDisconnectErr = err.Error()
-		bb.healthMu.Unlock()
-		bb.sendBridgeState("TRANSIENT_DISCONNECT", "bb-connect-failed", err.Error())
+		bb.markDisconnected("bb-connect-failed", err)
 		return err
 	}
-	bb.setWS(ws)
-	bb.wsConnected.Store(true)
-	bb.connectedSince.Store(time.Now().UnixNano())
-	bb.disconnectedAt.Store(0)
-	bb.healthMu.Lock()
-	bb.lastDisconnectErr = ""
-	bb.healthMu.Unlock()
+	bb.markConnected(ws)
 	bb.sendBridgeState("CONNECTED", "", "")
 
 	go bb.wsLoop()
@@ -490,6 +357,6 @@ func (bb *blueBubbles) capabilities(known bool) imessage.Capabilities {
 	return imessage.Capabilities{
 		Known:               known,
 		PrivateAPI:          privateAPI,
-		CustomEmojiTapbacks: privateAPI && bb.supportsCustomEmojiTapbacks.Load(),
+		CustomEmojiTapbacks: privateAPI && bb.customEmojiTapbacksConfigured(),
 	}
 }

@@ -12,17 +12,17 @@ func TestBlueBubblesCapabilitiesMatrix(t *testing.T) {
 	bb := api.(*blueBubbles)
 
 	bb.usingPrivateAPI.Store(false)
-	bb.supportsCustomEmojiTapbacks.Store(true)
+	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = true
 	if caps := bb.Capabilities(); caps.PrivateAPI || caps.CustomEmojiTapbacks {
 		t.Fatalf("expected no Private API features without Private API, got %+v", caps)
 	}
 	bb.usingPrivateAPI.Store(true)
-	bb.supportsCustomEmojiTapbacks.Store(false)
+	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = false
 	if caps := bb.Capabilities(); !caps.PrivateAPI || caps.CustomEmojiTapbacks {
 		t.Fatalf("expected Private API without custom emoji, got %+v", caps)
 	}
 	// With custom emoji support enabled + Private API: enabled.
-	bb.supportsCustomEmojiTapbacks.Store(true)
+	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = true
 	if !bb.Capabilities().CustomEmojiTapbacks {
 		t.Fatalf("expected SendCustomEmojiTapbacks enabled when PrivateAPI and custom emoji support are true")
 	}
