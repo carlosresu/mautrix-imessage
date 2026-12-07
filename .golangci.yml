@@ -123,7 +123,7 @@ linters:
       # fake homeserver/iMessage replaces most of these handlers.
       - path: _test\.go
         linters: [errcheck]
-        text: "`(w\\.Write|ws\\.(Write|Read)Message|ws\\.Set(Read|Write)Deadline|\\(\\*encoding/json\\.(Encoder\\)\\.Encode|Decoder\\)\\.Decode)|fmt\\.Fprint.*|io\\.Copy)` is not checked"
+        text: "`(w\\.Write|ws\\.(Write|Read)Message|\\(\\*encoding/json\\.(Encoder\\)\\.Encode|Decoder\\)\\.Decode)|fmt\\.Fprint.*|io\\.Copy)` is not checked"
       # Test fakes implement interfaces and handlers whose arguments they ignore.
       - path: _test\.go
         linters: [revive]

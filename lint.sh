@@ -15,19 +15,39 @@ fi
 
 install_hint="go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v$GOLANGCI_LINT_VERSION"
 
-lint=golangci-lint
-if ! command -v "$lint" >/dev/null; then
-	lint="$(go env GOPATH 2>/dev/null || true)/bin/golangci-lint"
-	if [[ ! -x $lint ]]; then
-		echo "golangci-lint v$GOLANGCI_LINT_VERSION is not installed. Install it with:" >&2
-		echo "  $install_hint" >&2
-		exit 1
-	fi
+# Use the first golangci-lint of the pinned version: the one on PATH, then
+# where `go install` puts it (GOBIN, else GOPATH/bin). Checking the go install
+# locations too means installing the pinned version works even when PATH has
+# another one, such as from Homebrew.
+candidates=()
+if on_path=$(command -v golangci-lint); then
+	candidates+=("$on_path")
+fi
+if command -v go >/dev/null; then
+	gobin=$(go env GOBIN)
+	candidates+=("${gobin:-$(go env GOPATH)/bin}/golangci-lint")
 fi
 
-found=$("$lint" version --short 2>/dev/null || true)
-if [[ $found != "$GOLANGCI_LINT_VERSION" ]]; then
-	echo "$lint is version ${found:-unknown}, but this repository uses v$GOLANGCI_LINT_VERSION (as CI does). Install it with:" >&2
+lint=
+found=()
+for candidate in ${candidates[@]+"${candidates[@]}"}; do
+	[[ -x $candidate ]] || continue
+	version=$("$candidate" version --short 2>/dev/null || true)
+	if [[ $version == "$GOLANGCI_LINT_VERSION" ]]; then
+		lint=$candidate
+		break
+	fi
+	found+=("$candidate (${version:-unknown version})")
+done
+
+if [[ -z $lint ]]; then
+	if ((${#found[@]} == 0)); then
+		echo "golangci-lint v$GOLANGCI_LINT_VERSION is not installed." >&2
+	else
+		echo "This repository uses golangci-lint v$GOLANGCI_LINT_VERSION (as CI does), but found only:" >&2
+		printf '  %s\n' "${found[@]}" >&2
+	fi
+	echo "Install it with:" >&2
 	echo "  $install_hint" >&2
 	exit 1
 fi
