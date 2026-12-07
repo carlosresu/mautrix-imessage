@@ -97,9 +97,11 @@ func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN_TOKEN","error":"Invalid access token passed"}`))
 	case strings.HasSuffix(r.URL.Path, "/account_data/m.direct") && r.Method == http.MethodPut:
-		body, _ := io.ReadAll(r.Body)
 		var chats map[id.UserID][]id.RoomID
-		_ = json.Unmarshal(body, &chats)
+		if err := json.NewDecoder(r.Body).Decode(&chats); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		f.direct = chats
 		f.puts = append(f.puts, chats)
 		f.putTokens = append(f.putTokens, token)
@@ -112,7 +114,11 @@ func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request
 				_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"boom"}`))
 				return
 			}
-			body, _ := io.ReadAll(r.Body)
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			if f.stateBodies == nil {
 				f.stateBodies = make(map[string]json.RawMessage)
 			}

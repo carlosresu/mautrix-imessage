@@ -1037,7 +1037,7 @@ func readFileCapped(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
+	defer f.Close() //nolint:errcheck // closing a read-only file can't lose data
 
 	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
 		return nil, errPreviewAttachmentTooLarge

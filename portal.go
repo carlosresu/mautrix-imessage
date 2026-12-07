@@ -126,7 +126,9 @@ func (portal *Portal) reIDInto(newGUID string, newPortal *Portal, lock, mergeExi
 			portal.stopLoopInto(newPortal)
 			portal.unlockedDelete()
 			if dpIntent := portal.bridge.user.getDoublePuppetIntent(); len(portal.MXID) > 0 && dpIntent != nil {
-				_, _ = dpIntent.LeaveRoom(portal.MXID)
+				if _, err := dpIntent.LeaveRoom(portal.MXID); err != nil {
+					portal.log.Warnfln("Failed to leave %s with double puppet: %v", portal.MXID, err)
+				}
 			}
 			portal.Cleanup(false)
 			return false
@@ -1447,7 +1449,9 @@ func (portal *Portal) sendMessage(intent *appservice.IntentAPI, eventType event.
 		return nil, err
 	}
 
-	_, _ = intent.UserTyping(portal.MXID, false, 0)
+	if _, err = intent.UserTyping(portal.MXID, false, 0); err != nil {
+		portal.log.Debugfln("Failed to clear typing status of %s: %v", intent.UserID, err)
+	}
 	var resp *mautrix.RespSendEvent
 	err = portal.bridge.user.retryAsDoublePuppet(intent, "sending message", func(intent *appservice.IntentAPI) (err error) {
 		if timestamp == 0 {
@@ -1903,7 +1907,11 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		portal.log.Errorfln("failed to prepare to send file: %v", err)
 		return
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			portal.log.Warnfln("Failed to remove temp dir %s: %v", dir, err)
+		}
+	}()
 	isVoiceMemo := false
 	_, isMSC3245Voice := evt.Content.Raw["org.matrix.msc3245.voice"]
 
@@ -2263,11 +2271,15 @@ func (portal *Portal) setMembership(inviter *appservice.IntentAPI, puppet *Puppe
 	}, ts)
 	if err != nil {
 		puppet.log.Warnfln("Failed to set membership to %s in %s: %v", membership, portal.MXID, err)
+		var fallbackErr error
 		switch membership {
 		case event.MembershipJoin:
-			_ = puppet.Intent.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true})
+			fallbackErr = puppet.Intent.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true})
 		case event.MembershipLeave:
-			_, _ = portal.MainIntent().KickUser(portal.MXID, &mautrix.ReqKickUser{UserID: puppet.MXID})
+			_, fallbackErr = portal.MainIntent().KickUser(portal.MXID, &mautrix.ReqKickUser{UserID: puppet.MXID})
+		}
+		if fallbackErr != nil {
+			puppet.log.Warnfln("Fallback for membership %s in %s also failed: %v", membership, portal.MXID, fallbackErr)
 		}
 		return nil
 	}
@@ -2475,7 +2487,10 @@ func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.E
 			return message.MXID, nil
 		}
 		if evt.Type == event.EventEncrypted {
-			_ = evt.Content.ParseRaw(evt.Type)
+			if err = evt.Content.ParseRaw(evt.Type); err != nil {
+				portal.log.Warnln("Failed to parse encrypted reply target:", err)
+				return message.MXID, nil
+			}
 			decryptedEvt, err := portal.bridge.Crypto.Decrypt(evt)
 			if err != nil {
 				portal.log.Warnln("Failed to decrypt reply target:", err)
@@ -2483,7 +2498,10 @@ func (portal *Portal) GetReplyEvent(msg *imessage.Message) (id.EventID, *event.E
 				evt = decryptedEvt
 			}
 		}
-		_ = evt.Content.ParseRaw(evt.Type)
+		if err = evt.Content.ParseRaw(evt.Type); err != nil {
+			portal.log.Warnln("Failed to parse reply target:", err)
+			return message.MXID, nil
+		}
 		return message.MXID, evt
 	}
 	if portal.bridge.Config.Homeserver.Software == bridgeconfig.SoftwareHungry {
@@ -2996,7 +3014,9 @@ func (portal *Portal) Cleanup(puppetsOnly bool) {
 	}
 	if _, isJoined := members.Joined[portal.bridge.user.MXID]; !puppetsOnly && !isJoined {
 		// Kick the user even if they're not joined in case they're invited.
-		_, _ = intent.KickUser(portal.MXID, &mautrix.ReqKickUser{UserID: portal.bridge.user.MXID, Reason: "Deleting portal"})
+		if _, err = intent.KickUser(portal.MXID, &mautrix.ReqKickUser{UserID: portal.bridge.user.MXID, Reason: "Deleting portal"}); err != nil {
+			portal.log.Warnfln("Failed to kick %s while deleting portal: %v", portal.bridge.user.MXID, err)
+		}
 	}
 	for member := range members.Joined {
 		if member == intent.UserID {
@@ -3058,7 +3078,10 @@ func (portal *Portal) handleMatrixMetaEvent(evt *event.Event) {
 		return
 	}
 	if evt.Content.Parsed == nil {
-		_ = evt.Content.ParseRaw(evt.Type)
+		if err := evt.Content.ParseRaw(evt.Type); err != nil {
+			portal.log.Warnfln("Failed to parse %s %s: %v", evt.Type, evt.ID, err)
+			return
+		}
 	}
 
 	switch evt.Type {
@@ -3074,7 +3097,9 @@ func (portal *Portal) handleMatrixMetaEvent(evt *event.Event) {
 			portal.log.Warnfln("Failed to rename iMessage group %s to %q: %v", portal.GUID, content.Name, err)
 			portal.sendGroupAdminNotice(fmt.Sprintf("Failed to rename iMessage group: %v", err))
 			if portal.Name != "" {
-				_, _ = portal.MainIntent().SetRoomName(portal.MXID, portal.Name)
+				if _, err := portal.MainIntent().SetRoomName(portal.MXID, portal.Name); err != nil {
+					portal.log.Warnfln("Failed to restore room name in %s: %v", portal.MXID, err)
+				}
 			}
 			return
 		}
@@ -3144,10 +3169,12 @@ func (portal *Portal) HandleMatrixInvite(sender bridge.User, ghost bridge.Ghost)
 	if err := portal.bridge.IM.AddGroupParticipant(portal.GUID, puppet.ID); err != nil {
 		portal.log.Warnfln("Failed to add %s to iMessage group %s: %v", puppet.ID, portal.GUID, err)
 		portal.sendGroupAdminNotice(fmt.Sprintf("Failed to add %s to iMessage group: %v", puppet.ID, err))
-		_, _ = portal.MainIntent().KickUser(portal.MXID, &mautrix.ReqKickUser{
+		if _, err := portal.MainIntent().KickUser(portal.MXID, &mautrix.ReqKickUser{
 			UserID: puppet.MXID,
 			Reason: "Failed to add participant to iMessage group",
-		})
+		}); err != nil {
+			portal.log.Warnfln("Failed to kick %s after failed add: %v", puppet.MXID, err)
+		}
 		return
 	}
 	puppet.Sync()

@@ -132,7 +132,11 @@ func TestUpgradeCopiesOnlyExistingKeys(t *testing.T) {
 			if !ok || lit.Kind != token.STRING {
 				return true // computed path; not checkable statically
 			}
-			key, _ := strconv.Unquote(lit.Value)
+			key, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Errorf("unquote %s: %v", lit.Value, err)
+				return true
+			}
 			path = append(path, key)
 		}
 		copies++

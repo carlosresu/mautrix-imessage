@@ -349,10 +349,13 @@ func TestAttachmentDownloadFailureWarnings(t *testing.T) {
 				}
 				body := io.NopCloser(strings.NewReader("real file"))
 				if !isDownload {
-					data, _ := json.Marshal(AttachmentResponse{
+					data, err := json.Marshal(AttachmentResponse{
 						Status: 200,
 						Data:   Attachment{TransferName: "photo.heic", TransferState: tc.infoState},
 					})
+					if err != nil {
+						return nil, err
+					}
 					body = io.NopCloser(bytes.NewReader(data))
 				} else if failed && tc.phase == "body" {
 					body = attachmentTimeoutBody{}

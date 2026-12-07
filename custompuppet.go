@@ -187,9 +187,13 @@ func (user *User) newDoublePuppetIntent(accessToken string) (*appservice.IntentA
 		return nil, err
 	}
 
+	localpart, _, err := user.MXID.Parse()
+	if err != nil {
+		return nil, fmt.Errorf("invalid user ID %s: %w", user.MXID, err)
+	}
 	ia := user.bridge.AS.NewIntentAPI("custom")
 	ia.Client = client
-	ia.Localpart, _, _ = user.MXID.Parse()
+	ia.Localpart = localpart
 	ia.UserID = user.MXID
 	ia.IsCustomPuppet = true
 	return ia, nil

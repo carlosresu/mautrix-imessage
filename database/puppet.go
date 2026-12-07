@@ -90,7 +90,9 @@ func (puppet *Puppet) Scan(row dbutil.Scannable) *Puppet {
 		}
 		return nil
 	}
-	puppet.AvatarURL, _ = id.ParseContentURI(avatarURL.String)
+	if puppet.AvatarURL, err = id.ParseContentURI(avatarURL.String); err != nil {
+		puppet.log.Warnfln("Ignoring invalid stored avatar URL %q: %v", avatarURL.String, err)
+	}
 	if avatarHashSlice != nil || len(avatarHashSlice) == 32 {
 		var avatarHash [32]byte
 		copy(avatarHash[:], avatarHashSlice)

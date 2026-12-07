@@ -133,7 +133,9 @@ func (bc *BridgeConfig) UnmarshalYAML(unmarshal func(any) error) (err error) {
 
 func (bc BridgeConfig) FormatDisplayname(name string) string {
 	var buf strings.Builder
-	_ = bc.displaynameTemplate.Execute(&buf, name)
+	if err := bc.displaynameTemplate.Execute(&buf, name); err != nil {
+		return name
+	}
 	return buf.String()
 }
 
@@ -144,6 +146,8 @@ func (bc BridgeConfig) FormatUsername(username string) string {
 		username = id.EncodeUserLocalpart(username)
 	}
 	var buf strings.Builder
-	_ = bc.usernameTemplate.Execute(&buf, username)
+	if err := bc.usernameTemplate.Execute(&buf, username); err != nil {
+		return username
+	}
 	return buf.String()
 }

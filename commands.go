@@ -372,10 +372,14 @@ func fnGroupRemove(ce *WrappedCommandEvent) {
 		ce.Reply("Failed to remove `%s` from group: %s", localID, err)
 		return
 	}
-	_, _ = ce.Portal.MainIntent().KickUser(ce.Portal.MXID, &mautrix.ReqKickUser{
+	_, err := ce.Portal.MainIntent().KickUser(ce.Portal.MXID, &mautrix.ReqKickUser{
 		UserID: ce.Bridge.GetPuppetByLocalID(localID).MXID,
 		Reason: "Removed from iMessage group",
 	})
+	if err != nil {
+		ce.Reply("Removed `%s` from the iMessage group, but failed to kick them from this room: %s", localID, err)
+		return
+	}
 	ce.Reply("Removed `%s` from the group.", localID)
 }
 

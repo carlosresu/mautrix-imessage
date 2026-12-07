@@ -154,16 +154,13 @@ func TestContactConversionAndMatching(t *testing.T) {
 	bb, _ := newTestConnector(t, "http://localhost:1234")
 
 	// Nil avatar should NOT panic
-	c, err := bb.convertBBContactToiMessageContact(&Contact{
+	c := bb.convertBBContactToiMessageContact(&Contact{
 		FirstName:   "Alice",
 		LastName:    "Smith",
 		DisplayName: "Alice Smith",
 		Avatar:      nil,
 		ID:          float64(42),
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
 	if c.UserGUID != "42" || len(c.Avatar) != 0 {
 		t.Fatalf("unexpected contact: %+v", c)
 	}
@@ -171,14 +168,11 @@ func TestContactConversionAndMatching(t *testing.T) {
 	// Valid base64 avatar
 	rawImg := []byte("fake-png-bytes")
 	encoded := base64.StdEncoding.EncodeToString(rawImg)
-	c2, err := bb.convertBBContactToiMessageContact(&Contact{
+	c2 := bb.convertBBContactToiMessageContact(&Contact{
 		FirstName: "Bob",
 		Avatar:    &encoded,
 		ID:        "bob-1",
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
 	if string(c2.Avatar) != string(rawImg) {
 		t.Fatalf("expected decoded avatar, got %q", string(c2.Avatar))
 	}
@@ -300,7 +294,7 @@ func TestConvertBBMessageEdgeCases(t *testing.T) {
 	if msg.Attachments[1] == nil || msg.Attachments[1].FileName != "photo.jpg" {
 		t.Fatalf("expected surviving attachment preserved at index 1, got %+v", msg.Attachments[1])
 	}
-	t.Cleanup(func() { _ = os.Remove(msg.Attachments[1].PathOnDisk) })
+	t.Cleanup(func() { removeTestFile(t, msg.Attachments[1].PathOnDisk) })
 
 	if msg.ReplyToGUID != "reply-target-guid" || msg.ReplyToPart != 2 {
 		t.Fatalf("expected reply part 2, got guid=%q part=%d", msg.ReplyToGUID, msg.ReplyToPart)
@@ -860,7 +854,11 @@ func TestReconnectPrivateAPIRaceAndTransientError(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 10; i++ {
-			_, _ = bb.SendMessage("iMessage;-;+15551234567", "ping", "", 0, nil)
+			// Sends may fail while the connection is being replaced; this
+			// loop exists to race with reconnect, not to check delivery.
+			if _, err := bb.SendMessage("iMessage;-;+15551234567", "ping", "", 0, nil); err != nil {
+				t.Logf("send during reconnect: %v", err)
+			}
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
@@ -1412,7 +1410,7 @@ func TestReconnectCatchUpSync(t *testing.T) {
 			order = append(order, msg.GUID)
 			for _, att := range msg.Attachments {
 				if att != nil && att.PathOnDisk != "" {
-					defer func() { _ = os.Remove(att.PathOnDisk) }()
+					defer removeTestFile(t, att.PathOnDisk)
 				}
 			}
 		case <-deadline:
@@ -1577,7 +1575,6 @@ func TestGroupAdminAPIAndRenameEchoSuppression(t *testing.T) {
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(GenericResponse{Status: 200, Message: "ok"})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/chat/iMessage;+;chat123/icon":
-			_ = r.ParseMultipartForm(10 << 20)
 			_, fh, err := r.FormFile("icon")
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -4576,5 +4573,13 @@ func TestEvictedEditAckAfterRetractionDoesNotRepersistEdit(t *testing.T) {
 	}
 	if tombLen > 2 || !hasNewest {
 		t.Fatalf("expected tombstones bounded at cap 2 keeping newest, got len=%d hasNewest=%v", tombLen, hasNewest)
+	}
+}
+
+// removeTestFile deletes a file a test created, failing the test if it can't.
+func removeTestFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("remove %s: %v", path, err)
 	}
 }

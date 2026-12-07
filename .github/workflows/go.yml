@@ -53,10 +53,14 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Read golangci-lint version
+        id: lint-version
+        run: echo "version=$(./lint.sh --print-version)" >> "$GITHUB_OUTPUT"
+
       - name: Lint
         uses: golangci/golangci-lint-action@v8
         with:
-          version: v2.15.0
+          version: ${{ steps.lint-version.outputs.version }}
 
       - name: Build
         run: go build

@@ -76,7 +76,9 @@ func TestGetBridgeInfoMarksOnlyDMs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var parsed map[string]any
-	_ = json.Unmarshal(raw, &parsed)
+	if err = json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
 	if parsed["com.beeper.room_type"] != "dm" || parsed["com.beeper.room_type.v2"] != "dm" {
 		t.Fatalf("expected room types in serialized bridge info, got %s", raw)
 	}
@@ -86,9 +88,13 @@ func TestGetBridgeInfoMarksOnlyDMs(t *testing.T) {
 	if info.BeeperRoomType != "" || info.BeeperRoomTypeV2 != "" {
 		t.Fatalf("expected group bridge info to have no room type, got %q / %q", info.BeeperRoomType, info.BeeperRoomTypeV2)
 	}
-	raw, _ = json.Marshal(info)
+	if raw, err = json.Marshal(info); err != nil {
+		t.Fatal(err)
+	}
 	parsed = nil
-	_ = json.Unmarshal(raw, &parsed)
+	if err = json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := parsed["com.beeper.room_type"]; ok {
 		t.Fatalf("expected no room type in serialized group bridge info, got %s", raw)
 	}
@@ -196,7 +202,9 @@ func TestUpdateBridgeInfoSendsFunctionalMembers(t *testing.T) {
 				t.Fatalf("expected only the bridge bot as service member, got %s", functionalMembers)
 			}
 			var parsed map[string]any
-			_ = json.Unmarshal(bridgeInfo, &parsed)
+			if err := json.Unmarshal(bridgeInfo, &parsed); err != nil {
+				t.Fatal(err)
+			}
 			if parsed["com.beeper.room_type"] != "dm" || parsed["com.beeper.room_type.v2"] != "dm" {
 				t.Fatalf("expected m.bridge to mark the DM, got %s", bridgeInfo)
 			}
@@ -260,7 +268,9 @@ func TestConvertIMAttachmentDeletesTemp(t *testing.T) {
 		IsTemp:        true,
 		DownloadError: "stop-before-upload",
 	}
-	_, _, _ = portal.convertIMAttachment(&imessage.Message{GUID: "m1"}, att, portal.MainIntent())
+	if _, _, err := portal.convertIMAttachment(&imessage.Message{GUID: "m1"}, att, portal.MainIntent()); err == nil {
+		t.Fatal("expected converting a failed download to return an error")
+	}
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Fatalf("expected temp attachment to be deleted even when delete_media_after_upload=false, stat err=%v", err)
 	}

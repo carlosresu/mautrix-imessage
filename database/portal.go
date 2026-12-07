@@ -136,7 +136,9 @@ func (portal *Portal) Scan(row dbutil.Scannable) *Portal {
 		return nil
 	}
 	portal.MXID = id.RoomID(mxid.String)
-	portal.AvatarURL, _ = id.ParseContentURI(avatarURL.String)
+	if portal.AvatarURL, err = id.ParseContentURI(avatarURL.String); err != nil {
+		portal.log.Warnfln("Ignoring invalid stored avatar URL %q: %v", avatarURL.String, err)
+	}
 	if avatarHashSlice != nil || len(avatarHashSlice) == 32 {
 		var avatarHash [32]byte
 		copy(avatarHash[:], avatarHashSlice)
@@ -198,7 +200,9 @@ func (portal *Portal) ReIDExec(txn dbutil.Execable, newGUID string) error {
 }
 
 func (portal *Portal) Delete() {
-	_ = portal.DeleteExec(nil)
+	if err := portal.DeleteExec(nil); err != nil {
+		portal.log.Warnfln("Failed to delete %s: %v", portal.GUID, err)
+	}
 }
 
 func (portal *Portal) DeleteExec(txn dbutil.Execable) error {
@@ -206,9 +210,5 @@ func (portal *Portal) DeleteExec(txn dbutil.Execable) error {
 		txn = portal.db
 	}
 	_, err := txn.Exec("DELETE FROM portal WHERE guid=$1", portal.GUID)
-	if err != nil {
-		portal.log.Warnfln("Failed to delete %s: %v", portal.GUID, err)
-		return err
-	}
-	return nil
+	return err
 }

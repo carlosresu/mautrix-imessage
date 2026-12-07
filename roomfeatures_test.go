@@ -82,7 +82,10 @@ func TestNewRoomFeatures(t *testing.T) {
 			if f.ReactionCount != 1 || f.CustomEmojiReactions {
 				t.Errorf("reaction_count/custom_emoji_reactions = %d/%v", f.ReactionCount, f.CustomEmojiReactions)
 			}
-			raw, _ := json.Marshal(f)
+			raw, err := json.Marshal(f)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if strings.Contains(string(raw), "allowed_reactions") == !tc.classicOnly {
 				t.Errorf("allowed_reactions omitempty mismatch: %s", raw)
 			}

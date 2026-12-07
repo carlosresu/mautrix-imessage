@@ -43,9 +43,20 @@ linters:
         - ^maunium\.net/go/mautrix/
         - ^go\.mau\.fi/util/
     errcheck:
-      # Closing a read-only resource can't lose data, so these closes may stay
-      # bare (typically `defer rows.Close()`). Writers still need checking.
+      # `_ = f()` doesn't count as handling an error. Handle or log it, or add
+      # a narrow exception below with a reason.
+      check-blank: true
       exclude-functions:
+        # Rolling back after a failed statement: the original error is what
+        # gets reported, and a failed rollback leaves nothing to recover.
+        - (*database/sql.Tx).Rollback
+        - (*go.mau.fi/util/dbutil.LoggingTxn).Rollback
+        # A deadline that fails to apply surfaces as an error on the next
+        # read or write on the connection, which is checked.
+        - (*github.com/gorilla/websocket.Conn).SetReadDeadline
+        - (*github.com/gorilla/websocket.Conn).SetWriteDeadline
+        # Closing a read-only resource can't lose data, so these closes may
+        # stay bare (typically `defer rows.Close()`). Writers still need checks.
         - (*database/sql.Rows).Close
         - (*database/sql.DB).Close
         - (go.mau.fi/util/dbutil.Rows).Close
@@ -107,6 +118,12 @@ linters:
       - path: _test\.go
         linters: [gosec]
         text: G304
+      # Fake servers in tests may discard their own I/O errors: a failed write
+      # or decode shows up as a failure on the client side. Stage 5's shared
+      # fake homeserver/iMessage replaces most of these handlers.
+      - path: _test\.go
+        linters: [errcheck]
+        text: "`(w\\.Write|ws\\.(Write|Read)Message|ws\\.Set(Read|Write)Deadline|\\(\\*encoding/json\\.(Encoder\\)\\.Encode|Decoder\\)\\.Decode)|fmt\\.Fprint.*|io\\.Copy)` is not checked"
       # Test fakes implement interfaces and handlers whose arguments they ignore.
       - path: _test\.go
         linters: [revive]

@@ -11,9 +11,14 @@ BlueBubbles support and portable macOS builds.
 
 ## Linting
 
-`./lint.sh` runs [golangci-lint](https://golangci-lint.run/) v2.15.0 with the
-rules in `.golangci.yml`; CI runs the same version. Extra arguments go to
-`golangci-lint run` (default `./...`).
+`./lint.sh` runs [golangci-lint](https://golangci-lint.run/) with the rules in
+`.golangci.yml`. Extra arguments go to `golangci-lint run` (default `./...`).
+The script pins the linter version, CI reads it from there, and the script
+refuses to run a different version and prints the install command instead.
+
+Errors discarded with `_ =` count as unchecked. Handle or log them; the few
+deliberate exceptions are listed, with reasons, under `errcheck` in
+`.golangci.yml`.
 
 The config enforces exhaustive switches over sealed `//sumtype:decl` unions and
 local enums, checked errors, and size limits. Fix findings rather than

@@ -234,8 +234,7 @@ type pendingTapbackRedaction struct {
 }
 
 func (portal *Portal) pendingTapbackRedactionKVKey(key tapbackBatchKey) string {
-	encoded, _ := json.Marshal([]any{portal.GUID, key.targetGUID, key.targetPart, key.senderGUID})
-	return database.KVPendingTapbackRedactionPrefix + string(encoded)
+	return database.KVPendingTapbackRedactionPrefix + string(mustMarshalJSON([]any{portal.GUID, key.targetGUID, key.targetPart, key.senderGUID}))
 }
 
 func (portal *Portal) getPendingTapbackRedactions(key tapbackBatchKey) []pendingTapbackRedaction {
