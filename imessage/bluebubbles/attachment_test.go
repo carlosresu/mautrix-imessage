@@ -520,10 +520,7 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 				fakeBridge:       newFakeBridge(srv.URL, "secret-pw"),
 				captionInMessage: captionInMessage,
 			}
-			api, err := NewBlueBubblesConnector(fb)
-			if err != nil {
-				t.Fatalf("NewBlueBubblesConnector failed: %v", err)
-			}
+			api := New(fb)
 			bb := api.(*blueBubbles)
 
 			baseMs := time.Now().Add(-time.Minute).UnixMilli()
@@ -559,9 +556,9 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 			}
 
 			var forwarded *imessage.Message
-			select {
-			case forwarded = <-bb.MessageChan():
-			default:
+			if got, ok := recvEvent[*imessage.Message](bb, nil); ok {
+				forwarded = got
+			} else {
 				t.Fatal("expected edited message to be enqueued")
 			}
 			defer forwarded.CleanupTempAttachments()
