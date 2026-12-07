@@ -387,7 +387,15 @@ func (f *fakeBB) serveWS(w http.ResponseWriter, r *http.Request) {
 	c := &wsConn{t: f.t, ws: ws, received: make(chan string, 64), closed: make(chan struct{})}
 	defer close(c.closed)
 	defer func() { _ = ws.Close() }()
-	if _, _, err = ws.ReadMessage(); err != nil {
+	// The client must open the Socket.IO namespace before anything else, or
+	// a real server never sends it events (master's
+	// TestWebSocketHandshakeEventsAndReconnect checked this).
+	_, first, err := ws.ReadMessage()
+	if err != nil {
+		return
+	}
+	if string(first) != "40" {
+		f.t.Errorf("fake BlueBubbles: expected the namespace connect %q first, got %q", "40", first)
 		return
 	}
 	f.mu.Lock()

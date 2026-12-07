@@ -314,7 +314,17 @@ func TestContactCommandsReconcileProfiles(t *testing.T) {
 	}
 
 	im.setContact("+15557777777", &imessage.Contact{FirstName: "Franklin"})
+	// A second sync while one is running is refused rather than run twice
+	// concurrently (e5f2e9a, PR #1 review).
+	entered, release := hs.gate(func(r hsRequest) bool { return on("state", "m.room.member")(r) && isPut(r) })
 	fnSync(ce)
+	waitClosed(t, entered, "the sync's member write")
+	fnSync(ce)
+	refused := strings.Contains(replies(), "A sync is already in progress.")
+	release()
+	if !refused {
+		t.Fatalf("expected an overlapping sync to be refused, got %q", replies())
+	}
 	waitUntil(t, func() bool { return strings.Contains(replies(), "Attempted sync for 1 portal rooms.") }, "the sync command")
 	if writes := memberWrites(); len(writes) != 2 || writes[1].JSON()["displayname"] != "Franklin" {
 		t.Fatalf("expected the group member renamed to Franklin, got %d writes", len(writes))

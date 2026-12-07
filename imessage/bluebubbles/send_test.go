@@ -17,17 +17,21 @@ func TestSendFile(t *testing.T) {
 	bb, _ := f.connector()
 	path := writeTestFile(t, "upload.tmp", []byte("png-bytes"))
 
-	// Without the Private API, a caption would go as a separate message.
-	for _, caption := range []string{"", "look at this"} {
-		bb.usingPrivateAPI.Store(caption != "")
-		resp, err := bb.SendFile(dm, caption, "vacation.png", path, "", 0, "image/png", false)
+	f.on("POST /api/v1/message/text", reply(Message{GUID: "caption-msg-1", DateCreated: 1700000000000}))
+	cases := []struct {
+		privateAPI bool
+		caption    string
+	}{{false, ""}, {true, "look at this"}, {false, "plain caption"}}
+	for _, tc := range cases {
+		bb.usingPrivateAPI.Store(tc.privateAPI)
+		resp, err := bb.SendFile(dm, tc.caption, "vacation.png", path, "", 0, "image/png", false)
 		if err != nil || resp.ChatGUID != dm || resp.Service != "iMessage" {
-			t.Fatalf("caption %q: %+v, %v", caption, resp, err)
+			t.Fatalf("%+v: %+v, %v", tc, resp, err)
 		}
 	}
 	sent := f.log("POST", "/api/v1/message/attachment")
-	if len(sent) != 2 {
-		t.Fatalf("expected 2 uploads, got %d", len(sent))
+	if len(sent) != len(cases) {
+		t.Fatalf("expected %d uploads, got %d", len(cases), len(sent))
 	}
 	for i, req := range sent {
 		if files := req.Form.File["attachment"]; len(files) != 1 || files[0].Filename != "vacation.png" {
@@ -35,14 +39,22 @@ func TestSendFile(t *testing.T) {
 		}
 	}
 	// The caption goes in the subject, which needs the Private API.
-	if subject, ok := sent[0].Form.Value["subject"]; ok {
-		t.Errorf("unexpected subject %q without the Private API", subject)
-	}
 	if subject := sent[1].Form.Value["subject"]; len(subject) != 1 || subject[0] != "look at this" {
 		t.Errorf("expected the caption as subject, got %q", subject)
 	}
-	if n := f.count("POST", "/api/v1/message/text"); n != 0 {
-		t.Errorf("expected no separate text message, got %d", n)
+	// AppleScript can't send a subject, so the caption follows as a separate
+	// message (302589d, PR #1 review).
+	if subject, ok := sent[2].Form.Value["subject"]; ok {
+		t.Errorf("unexpected subject %q without the Private API", subject)
+	}
+	texts := f.log("POST", "/api/v1/message/text")
+	if len(texts) != 1 {
+		t.Fatalf("expected only the AppleScript caption as a text message, got %d", len(texts))
+	}
+	var caption SendTextRequest
+	texts[0].decode(t, &caption)
+	if caption.Message != "plain caption" || caption.ChatGUID != dm || caption.Method != "apple-script" {
+		t.Errorf("unexpected caption message %+v", caption)
 	}
 }
 

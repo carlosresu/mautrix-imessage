@@ -70,6 +70,9 @@ func TestStalledReadReceiptDoesNotBlock(t *testing.T) {
 	f.on("GET /api/v1/chat/"+dm, reply(&Chat{GUID: dm, DisplayName: "Alice"}))
 	bb, _ := f.connector()
 	bb.usingPrivateAPI.Store(true)
+	// Long enough that a send queued behind the receipt on bbRequestLock
+	// can only finish once the receipt times out.
+	bb.readReceiptTimeout = time.Minute
 	go bb.readReceiptLoop()
 	t.Cleanup(bb.Stop)
 	defer close(release)
@@ -78,11 +81,34 @@ func TestStalledReadReceiptDoesNotBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, started, "the read receipt request")
-	if resp, err := bb.SendMessage(dm, "hello", "", 0); err != nil || resp.GUID != "sent-during-stall" {
-		t.Fatalf("send while a receipt is stalled: %+v, %v", resp, err)
-	}
-	if info, err := bb.GetChatInfo(dm); err != nil || info.DisplayName != "Alice" {
-		t.Fatalf("lookup while a receipt is stalled: %+v, %v", info, err)
+	// Receipts skip bbRequestLock (8d6bda9: a stalled receipt held up every
+	// send), so both finish while the receipt is still in flight.
+	// Results go through a channel, not t.Errorf: a regressed call returns
+	// only after the test has failed and finished.
+	done := make(chan error, 2)
+	go func() {
+		resp, err := bb.SendMessage(dm, "hello", "", 0)
+		if err == nil && resp.GUID != "sent-during-stall" {
+			err = fmt.Errorf("unexpected response %+v", resp)
+		}
+		done <- err
+	}()
+	go func() {
+		info, err := bb.GetChatInfo(dm)
+		if err == nil && info.DisplayName != "Alice" {
+			err = fmt.Errorf("unexpected chat info %+v", info)
+		}
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("send or lookup while a receipt is stalled: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a send or lookup waited behind the stalled receipt")
+		}
 	}
 }
 

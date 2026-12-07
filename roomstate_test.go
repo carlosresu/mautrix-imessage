@@ -10,6 +10,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
+	"go.mau.fi/mautrix-imessage/database"
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
@@ -86,7 +87,8 @@ func TestFunctionalMembers(t *testing.T) {
 		}
 	}
 	for _, encrypted := range []bool{false, true} {
-		br, _, hs := newTestBridge(t)
+		br, im, hs := newTestBridge(t)
+		im.setCaps(customEmoji)
 		portal := seedPortal(t, br, "iMessage;-;+15550001", room)
 		portal.Encrypted = encrypted
 		if !portal.updateBridgeInfo() {
@@ -103,6 +105,18 @@ func TestFunctionalMembers(t *testing.T) {
 		if members := hs.state(room, "io.element.functional_members", "")["service_members"]; len(members.([]any)) != 1 || members.([]any)[0] != string(hsBot) {
 			t.Fatalf("unexpected functional members %v", members)
 		}
+		// Room features in an unencrypted DM come from the DM puppet too, so
+		// the bot isn't forced into the room (0bb65a1).
+		portal.UpdateRoomFeatures()
+		features := hs.log(on("state", "com.beeper.room_features"), succeeded)
+		if len(features) == 0 {
+			t.Fatalf("encrypted=%v: expected room features to be written", encrypted)
+		}
+		for _, req := range features {
+			if req.Actor != want {
+				t.Fatalf("encrypted=%v: expected room features sent by %s, got %s", encrypted, want, req.Actor)
+			}
+		}
 	}
 }
 
@@ -112,9 +126,23 @@ func TestUpdateBridgeInfoReportsFailedStateWrites(t *testing.T) {
 	t.Parallel()
 	for _, typ := range []string{"m.bridge", "uk.half-shot.bridge", "io.element.functional_members"} {
 		br, _, hs := newTestBridge(t)
-		hs.fail(on("state", typ), http.StatusInternalServerError, "M_UNKNOWN")
-		if seedPortal(t, br, "iMessage;-;+15550001", room).updateBridgeInfo() {
+		unfail := hs.fail(on("state", typ), http.StatusInternalServerError, "M_UNKNOWN")
+		// A group, so Sync doesn't rename the room from a DM puppet in the
+		// background while StartupSync reads it.
+		if seedPortal(t, br, "iMessage;+;chat1", room).updateBridgeInfo() {
 			t.Fatalf("expected a failed %s write to be reported", typ)
+		}
+		// The version is only recorded once every room succeeded (0fd3aed,
+		// PR #30 review).
+		setJoined(hs, room, testUser, map[string]any{"membership": "join"})
+		br.StartupSync()
+		if v := br.DB.KV.Get(database.KVBridgeInfoVersion); v == database.ExpectedBridgeInfoVersion {
+			t.Fatalf("%s: expected the bridge info version left for a retry, got %q", typ, v)
+		}
+		unfail()
+		br.StartupSync()
+		if v := br.DB.KV.Get(database.KVBridgeInfoVersion); v != database.ExpectedBridgeInfoVersion {
+			t.Fatalf("%s: expected the bridge info version recorded after a clean retry, got %q", typ, v)
 		}
 	}
 }
@@ -331,6 +359,18 @@ func TestCacheInitialRoomFeatures(t *testing.T) {
 	portal.cacheInitialRoomFeatures(portal.getBridgeInfoStateKey(), nil)
 	if keys, _ := writes.take(); len(keys) != 2 {
 		t.Fatalf("expected features to be written after createRoom without them, got %q", keys)
+	}
+	// A real createRoom caches what it sent, so the features aren't written
+	// again straight after (15c5f07, PR #36 review).
+	br, im, hs := newTestBridge(t)
+	im.setCaps(customEmoji)
+	created := br.GetPortalByGUID("iMessage;-;+15558889999")
+	if err := created.CreateMatrixRoom(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	br.background.Wait()
+	if n := hs.count(on("state", "com.beeper.room_features")); n != 0 {
+		t.Fatalf("expected the features sent with createRoom to be cached, got %d writes", n)
 	}
 }
 

@@ -105,10 +105,16 @@ func TestResolveIdentifier(t *testing.T) {
 	f.on("GET /api/v1/handle/+15554445555", reply(Handle{Address: "+15554445555", Service: "iMessage"}))
 	f.on("GET /api/v1/chat/any;-;+15554445555", reply(&Chat{GUID: "any;-;+15554445555"}))
 	f.on("GET /api/v1/handle/+15553334444", reply(Handle{Address: "+15553334444", Service: "RCS"}))
+	f.on("GET /api/v1/handle/+15557776666", fail(http.StatusNotFound, "Handle does not exist!"))
 	bb, _ := f.connector()
+	// A first contact whose service the connector has already seen (e.g. in
+	// a chat listing) keeps it instead of defaulting to iMessage (00243a2,
+	// PR #2 review).
+	bb.services.set("+15557776666", "SMS")
 	cases := map[string]string{
 		"+1 (555) 111-2222": "SMS;-;+15551112222",
 		"+15559998888":      "iMessage;-;+15559998888", // first contact
+		"+15557776666":      "SMS;-;+15557776666",      // first contact, known service
 		"+15554445555":      "any;-;+15554445555",
 		"+15553334444":      "RCS;-;+15553334444",
 	}
