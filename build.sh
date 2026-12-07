@@ -11,13 +11,11 @@
 #   OLM_PREFIX                 Directory containing include/ and lib/libolm.a for the
 #                              target, as produced by build-olm.sh. libolm is then
 #                              linked statically instead of from Homebrew.
-#   NO_HEIF=1                  Build without libheif even if it is installed.
 #
 # Setting GOARCH to another architecture, OLM_PREFIX or MACOSX_DEPLOYMENT_TARGET
-# makes a portable build, which never links Homebrew's libheif automatically.
+# makes a portable build, which must not link Homebrew dylibs.
 set -euo pipefail
 
-build_tags=""
 host_os=$(uname -s)
 cross=false
 
@@ -83,18 +81,9 @@ if ! $cross && [[ -z ${OLM_PREFIX:-} && $host_os == Darwin && $(uname -m) == arm
 	echo "Using /opt/homebrew for LIBRARY_PATH and CPATH"
 	export LIBRARY_PATH=/opt/homebrew/lib
 	export CPATH=/opt/homebrew/include
-	HEIF_PATH="$LIBRARY_PATH"
-else
-	HEIF_PATH="/usr/local/lib"
 fi
 
-# libheif is linked dynamically, so only enable it automatically for
-# non-portable builds, where the library will be present at runtime.
-if ! $portable && [[ -z ${NO_HEIF:-} && -f "$HEIF_PATH/libheif.1.dylib" ]]; then
-	build_tags="libheif"
-fi
-
-go build -tags "$build_tags" -ldflags "-X main.Tag=$(git describe --exact-match --tags 2>/dev/null) -X main.Commit=$(git rev-parse HEAD) -X 'main.BuildTime=$(date '+%b %_d %Y, %H:%M:%S')'" "$@"
+go build -ldflags "-X main.Tag=$(git describe --exact-match --tags 2>/dev/null) -X main.Commit=$(git rev-parse HEAD) -X 'main.BuildTime=$(date '+%b %_d %Y, %H:%M:%S')'" "$@"
 
 if $portable && [[ $host_os == Darwin ]]; then
 	out_bin="./mautrix-imessage"
