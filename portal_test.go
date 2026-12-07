@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
+	"maunium.net/go/mautrix/bridge/commands"
 	"maunium.net/go/mautrix/bridge/status"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -211,6 +213,34 @@ func TestFormatHealthReport(t *testing.T) {
 	if !strings.Contains(disconnected, "Disconnected") || !strings.Contains(disconnected, "unexpected EOF") || !strings.Contains(disconnected, "connection refused") {
 		t.Fatalf("expected disconnected report details, got:\n%s", disconnected)
 	}
+
+	// Never connected and server unreachable: no overflowing durations, no
+	// empty server line, and no trailing whitespace.
+	neverConnected := formatHealthReport(imessage.ConnectorHealth{ServerInfoErr: "connection refused"}, now)
+	for _, bad := range []string{"2562047h", "**Server:**", " \n"} {
+		if strings.Contains(neverConnected+"\n", bad) {
+			t.Fatalf("never-connected report contains %q:\n%s", bad, neverConnected)
+		}
+	}
+	if !strings.Contains(neverConnected, "- **WebSocket:** disconnected, reconnects: 0") || !strings.Contains(neverConnected, "none yet") {
+		t.Fatalf("unexpected never-connected report:\n%s", neverConnected)
+	}
+	withCatchUpErr := formatHealthReport(imessage.ConnectorHealth{WSConnected: true, LastCatchUpAt: now.Add(-time.Minute), LastCatchUpErr: "timeout"}, now)
+	if !strings.Contains(withCatchUpErr, "(0 chats, 0 messages) — error: `timeout`") {
+		t.Fatalf("expected catch-up error suffix, got:\n%s", withCatchUpErr)
+	}
+}
+
+func TestHealthCommandKeepsStatusAlias(t *testing.T) {
+	for _, h := range bridgeCommands() {
+		if h.GetName() == "health" {
+			if aliased, ok := h.(commands.AliasedHandler); !ok || !slices.Contains(aliased.GetAliases(), "status") {
+				t.Fatal("expected health command to keep its status alias")
+			}
+			return
+		}
+	}
+	t.Fatal("health command not registered")
 }
 
 func TestBackfillMetaIndexesZeroBased(t *testing.T) {

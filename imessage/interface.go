@@ -52,8 +52,6 @@ type API interface {
 	Health() ConnectorHealth
 
 	GetMessagesSinceDate(chatID string, minDate time.Time) ([]*Message, error)
-	GetMessagesBetween(chatID string, minDate, maxDate time.Time) ([]*Message, error)
-	GetMessagesBeforeWithLimit(chatID string, before time.Time, limit int) ([]*Message, error)
 	GetMessagesWithLimit(chatID string, limit int) ([]*Message, error)
 	GetChatsWithMessagesAfter(minDate time.Time) ([]ChatIdentifier, error)
 	GetMessage(guid string) (*Message, error)

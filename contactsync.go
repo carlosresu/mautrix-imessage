@@ -116,9 +116,12 @@ func (br *IMBridge) syncGroupMemberProfile(roomID id.RoomID, puppet *Puppet, cur
 		log.Warn().Err(err).Msg("Failed to update member profile in group room")
 		return
 	}
+	// Cache the merged profile: a field we didn't change keeps its room value.
+	name, _ := state["displayname"].(string)
+	avatar, _ := state["avatar_url"].(string)
 	br.AS.StateStore.SetMember(roomID, puppet.MXID, &event.MemberEventContent{
 		Membership:  event.MembershipJoin,
-		Displayname: wantName,
-		AvatarURL:   id.ContentURIString(wantAvatar),
+		Displayname: name,
+		AvatarURL:   id.ContentURIString(avatar),
 	})
 }

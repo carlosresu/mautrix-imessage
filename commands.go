@@ -52,12 +52,16 @@ func command(name, args, description string, inPortal bool, fn func(*WrappedComm
 }
 
 func (br *IMBridge) RegisterCommands() {
-	br.CommandProcessor.(*commands.Processor).AddHandlers(
+	br.CommandProcessor.(*commands.Processor).AddHandlers(bridgeCommands()...)
+}
+
+func bridgeCommands() []commands.Handler {
+	return []commands.Handler{
 		commands.CommandLoginMatrix,
 		commands.CommandLogoutMatrix,
 		commands.CommandDiscardMegolmSession,
 		commands.CommandSetPowerLevel,
-		command("health", "", "Shows BlueBubbles server, Private API and websocket status.", false, fnHealth),
+		withAliases(command("health", "", "Shows BlueBubbles server, Private API and websocket status.", false, fnHealth), "status"),
 		command("pm", "<_phone or email_>", "Creates a new PM with the specified number or address.", false, fnPM),
 		command("create-group", "<_address1_> <_address2_> [...] -- <_initial message_>", "Creates a new group chat.", false, fnCreateGroup),
 		command("group-rename", "<_new name_>", "Renames the current group chat.", true, fnGroupRename),
@@ -67,7 +71,12 @@ func (br *IMBridge) RegisterCommands() {
 		command("sync", "", "Refreshes contacts and resyncs existing portal rooms.", false, fnSync),
 		command("search-contacts", "<_search terms_>", "Searches contacts by name, phone and email.", false, fnSearchContacts),
 		command("refresh-contacts", "", "Reloads cached contacts.", false, fnRefreshContacts),
-	)
+	}
+}
+
+func withAliases(h *commands.FullHandler, aliases ...string) *commands.FullHandler {
+	h.Aliases = aliases
+	return h
 }
 
 func roomLink(ce *WrappedCommandEvent, roomID id.RoomID) string {
@@ -195,7 +204,11 @@ func fnSync(ce *WrappedCommandEvent) {
 	}()
 }
 
-func ago(now, t time.Time) string {
+// since describes how long ago t was, or "" if t is unset.
+func since(now, t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
 	return now.Sub(t).Round(time.Second).String()
 }
 
@@ -209,29 +222,38 @@ func formatHealthReport(h imessage.ConnectorHealth, now time.Time) string {
 	case h.PrivateAPI && h.HelperConnected != nil && !*h.HelperConnected:
 		overall = "Degraded (Private API helper disconnected from Messages.app)"
 	}
+	lines := []string{fmt.Sprintf("**Bridge Health:** %s", overall)}
+	if h.ServerVersion != "" {
+		lines = append(lines, fmt.Sprintf("- **Server:** %s (macOS %s)", h.ServerVersion, h.OSVersion))
+	}
 	helper := "not reported"
 	if h.HelperConnected != nil {
 		helper = map[bool]string{true: "connected", false: "DISCONNECTED"}[*h.HelperConnected]
 	}
-	lines := []string{
-		fmt.Sprintf("**Bridge Health:** %s", overall),
-		fmt.Sprintf("- **Server:** %s (macOS %s)", h.ServerVersion, h.OSVersion),
-		fmt.Sprintf("- **Private API:** %t (helper: %s)", h.PrivateAPI, helper),
+	lines = append(lines, fmt.Sprintf("- **Private API:** %t (helper: %s)", h.PrivateAPI, helper))
+
+	state, at := "connected", h.ConnectedSince
+	if !h.WSConnected {
+		state, at = "disconnected", h.DisconnectedSince
 	}
-	if h.WSConnected {
-		lines = append(lines, fmt.Sprintf("- **WebSocket:** connected for %s, reconnects: %d", ago(now, h.ConnectedSince), h.ReconnectCount))
-	} else {
-		lines = append(lines, fmt.Sprintf("- **WebSocket:** disconnected for %s, reconnects: %d", ago(now, h.DisconnectedSince), h.ReconnectCount))
+	if d := since(now, at); d != "" {
+		state += " for " + d
 	}
+	lines = append(lines, fmt.Sprintf("- **WebSocket:** %s, reconnects: %d", state, h.ReconnectCount))
 	if h.LastDisconnectErr != "" {
 		lines = append(lines, fmt.Sprintf("- **Last disconnect error:** `%s`", h.LastDisconnectErr))
 	}
-	if !h.LastEventAt.IsZero() {
-		lines = append(lines, fmt.Sprintf("- **Last event:** %s ago", ago(now, h.LastEventAt)))
+	if d := since(now, h.LastEventAt); d != "" {
+		lines = append(lines, fmt.Sprintf("- **Last event:** %s ago", d))
+	} else {
+		lines = append(lines, "- **Last event:** none yet")
 	}
-	if !h.LastCatchUpAt.IsZero() {
-		lines = append(lines, fmt.Sprintf("- **Last catch-up sync:** %s ago (%d chats, %d messages) %s",
-			ago(now, h.LastCatchUpAt), h.LastCatchUpChats, h.LastCatchUpMsgs, h.LastCatchUpErr))
+	if d := since(now, h.LastCatchUpAt); d != "" {
+		line := fmt.Sprintf("- **Last catch-up sync:** %s ago (%d chats, %d messages)", d, h.LastCatchUpChats, h.LastCatchUpMsgs)
+		if h.LastCatchUpErr != "" {
+			line += fmt.Sprintf(" — error: `%s`", h.LastCatchUpErr)
+		}
+		lines = append(lines, line)
 	}
 	if h.ServerInfoErr != "" {
 		lines = append(lines, fmt.Sprintf("- **Server info error:** `%s`", h.ServerInfoErr))

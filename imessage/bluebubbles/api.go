@@ -2116,59 +2116,6 @@ func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) (r
 	return bb.convertChatQueryMessages(chatID, messages), nil
 }
 
-func (bb *blueBubbles) GetMessagesBetween(chatID string, minDate, maxDate time.Time) (resp []*imessage.Message, err error) {
-	bb.log.Trace().Str("chatID", chatID).Time("minDate", minDate).Time("maxDate", maxDate).Msg("GetMessagesBetween")
-
-	after := minDate.UnixNano() / int64(time.Millisecond)
-	before := maxDate.UnixNano() / int64(time.Millisecond)
-	request := MessageQueryRequest{
-		ChatGUID: chatID,
-		Limit:    100,
-		Offset:   0,
-		With:     defaultMessageQueryWith(),
-		After:    &after,
-		Before:   &before,
-		Sort:     MessageQuerySortDesc,
-	}
-
-	messages, err := bb.queryChatMessages(request, []Message{}, true)
-	if err != nil {
-		bb.log.Error().Err(err).Interface("request", request).Str("chatID", chatID).Time("minDate", minDate).Time("maxDate", maxDate).Str("search", "GetMessagesBetween").Msg("Failed to query chat Messages")
-		return nil, err
-	}
-
-	return bb.convertChatQueryMessages(chatID, messages), nil
-}
-
-func (bb *blueBubbles) GetMessagesBeforeWithLimit(chatID string, before time.Time, limit int) (resp []*imessage.Message, err error) {
-	bb.log.Trace().Str("chatID", chatID).Time("before", before).Int("limit", limit).Msg("GetMessagesBeforeWithLimit")
-
-	_before := before.UnixNano() / int64(time.Millisecond)
-
-	queryLimit := limit
-	if queryLimit > 1000 {
-		queryLimit = 1000
-	}
-
-	request := MessageQueryRequest{
-		ChatGUID: chatID,
-		Limit:    queryLimit,
-		Max:      &limit,
-		Offset:   0,
-		With:     defaultMessageQueryWith(),
-		Before:   &_before,
-		Sort:     MessageQuerySortDesc,
-	}
-
-	messages, err := bb.queryChatMessages(request, []Message{}, false)
-	if err != nil {
-		bb.log.Error().Err(err).Interface("request", request).Str("chatID", chatID).Time("before", before).Int("limit", limit).Str("search", "GetMessagesBeforeWithLimit").Msg("Failed to query chat Messages")
-		return nil, err
-	}
-
-	return bb.convertChatQueryMessages(chatID, messages), nil
-}
-
 func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) (resp []*imessage.Message, err error) {
 	bb.log.Trace().Str("chatID", chatID).Int("limit", limit).Msg("GetMessagesWithLimit")
 

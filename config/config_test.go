@@ -2,8 +2,13 @@ package config
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	up "go.mau.fi/util/configupgrade"
@@ -92,4 +97,71 @@ func TestValidate(t *testing.T) {
 			t.Errorf("Validate(%q, %q) = %v, want ok=%t", tc.url, tc.meta, err, tc.ok)
 		}
 	}
+}
+
+// TestUpgradeCopiesOnlyExistingKeys fails when upgrade.go copies a key that
+// example-config.yaml no longer has. configupgrade would otherwise print
+// "Ignoring config field ... missing in base config" for every user config
+// that still contains it.
+func TestUpgradeCopiesOnlyExistingKeys(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "example-config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var base yaml.Node
+	if err = yaml.Unmarshal(raw, &base); err != nil {
+		t.Fatal(err)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "upgrade.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Copy" || len(call.Args) < 2 {
+			return true
+		}
+		var path []string
+		for _, arg := range call.Args[1:] {
+			lit, ok := arg.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true // computed path; not checkable statically
+			}
+			key, _ := strconv.Unquote(lit.Value)
+			path = append(path, key)
+		}
+		copies++
+		if !yamlHasPath(base.Content[0], path) {
+			t.Errorf("upgrade.go copies %s, which example-config.yaml does not have", strings.Join(path, "->"))
+		}
+		return true
+	})
+	if copies == 0 {
+		t.Fatal("found no helper.Copy calls; the test is not checking anything")
+	}
+}
+
+func yamlHasPath(node *yaml.Node, path []string) bool {
+	for _, key := range path {
+		if node.Kind != yaml.MappingNode {
+			return false
+		}
+		var next *yaml.Node
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if node.Content[i].Value == key {
+				next = node.Content[i+1]
+				break
+			}
+		}
+		if next == nil {
+			return false
+		}
+		node = next
+	}
+	return true
 }

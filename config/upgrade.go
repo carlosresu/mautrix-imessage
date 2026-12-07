@@ -52,7 +52,6 @@ func DoUpgrade(helper *up.Helper) {
 	helper.Copy(up.Int, "bridge", "media_viewer", "sms_min_size")
 	helper.Copy(up.Int, "bridge", "media_viewer", "imessage_min_size")
 	helper.Copy(up.Str, "bridge", "media_viewer", "template")
-	helper.Copy(up.Bool, "bridge", "convert_heif")
 	helper.Copy(up.Bool, "bridge", "convert_tiff")
 	helper.Copy(up.Str, "bridge", "command_prefix")
 	helper.Copy(up.Bool, "bridge", "force_uniform_dm_senders")

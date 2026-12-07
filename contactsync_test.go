@@ -783,11 +783,18 @@ func TestSyncGroupMemberProfiles(t *testing.T) {
 			insertDBPortal(db, "iMessage;+;pending", "", "Pending", id.ContentURI{})
 			mockMX.setMember(room, puppet.MXID, tc.inJoined, tc.member)
 
-			for range 2 { // the second pass must be idempotent
-				br.syncGroupMemberProfiles(map[id.UserID]*Puppet{puppet.MXID: puppet})
-				if tc.failPut {
-					break
+			runSync := func() { br.syncGroupMemberProfiles(map[id.UserID]*Puppet{puppet.MXID: puppet}) }
+			runSync()
+			if tc.wantPuts > 0 && !tc.failPut {
+				// The cache holds the merged profile, including fields we didn't
+				// change. Check before another pass refetches joined members.
+				cached := br.AS.StateStore.GetMember(room, puppet.MXID)
+				if cached.Displayname != "New" || string(cached.AvatarURL) != tc.wantFields["avatar_url"] {
+					t.Fatalf("state store member = %+v, want displayname New and avatar %v", cached, tc.wantFields["avatar_url"])
 				}
+			}
+			if !tc.failPut {
+				runSync() // the second pass must be idempotent
 			}
 			if mockMX.statePutCount != tc.wantPuts {
 				t.Fatalf("state PUTs = %d, want %d", mockMX.statePutCount, tc.wantPuts)
@@ -798,11 +805,6 @@ func TestSyncGroupMemberProfiles(t *testing.T) {
 			for k, want := range tc.wantFields {
 				if got := mockMX.lastPutBody[k]; !reflect.DeepEqual(got, want) {
 					t.Errorf("PUT %s = %#v, want %#v", k, got, want)
-				}
-			}
-			if tc.wantPuts > 0 && !tc.failPut {
-				if cached := br.AS.StateStore.GetMember(room, puppet.MXID); cached.Displayname != "New" {
-					t.Fatalf("state store member not updated: %+v", cached)
 				}
 			}
 		})
