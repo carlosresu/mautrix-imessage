@@ -369,6 +369,11 @@ func TestCacheInitialRoomFeatures(t *testing.T) {
 		t.Fatal(err)
 	}
 	br.background.Wait()
+	for _, key := range []string{created.getBridgeInfoStateKey(), ""} {
+		if hs.state(created.MXID, "com.beeper.room_features", key) == nil {
+			t.Fatalf("expected createRoom to carry the features at state key %q", key)
+		}
+	}
 	if n := hs.count(on("state", "com.beeper.room_features")); n != 0 {
 		t.Fatalf("expected the features sent with createRoom to be cached, got %d writes", n)
 	}

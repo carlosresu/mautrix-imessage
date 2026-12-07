@@ -467,8 +467,7 @@ func buildTestBridge(t *testing.T, db *database.Database, im *fakeIM, hs *fakeHS
 // stopTestBridge stops every portal loop, waiting for each to drain.
 func stopTestBridge(t *testing.T, br *IMBridge) {
 	t.Helper()
-	br.stopOnce.Do(func() { close(br.stop) })
-	br.stopBackground()
+	br.Stop()
 	br.portalsLock.Lock()
 	portals := make(map[*Portal]struct{})
 	for _, portal := range br.portalsByGUID {
@@ -620,16 +619,23 @@ func fileGone(path string) bool {
 // directly in a function whose name ends with fn, from a goroutine dump. It
 // lets a test release a gate only once a caller is provably queued on a lock.
 func waitingForLock(fn string) bool {
+	return blockedIn(fn, "sync.(*RWMutex).Lock(", "sync.(*Mutex).Lock(")
+}
+
+// blockedIn reports whether a goroutine is blocked in one of the calls named
+// by prefix, called directly from a function whose name ends with fn.
+func blockedIn(fn string, calls ...string) bool {
 	buf := make([]byte, 1<<20)
 	buf = buf[:runtime.Stack(buf, true)]
 	for _, g := range strings.Split(string(buf), "\n\n") {
 		lines := strings.Split(g, "\n")
-		// Frames are a function line and a file line; the caller of Lock is
-		// two lines below it.
+		// Frames are a function line and a file line; the caller is two
+		// lines below the call.
 		for i := 0; i+2 < len(lines); i++ {
-			if (strings.HasPrefix(lines[i], "sync.(*RWMutex).Lock(") || strings.HasPrefix(lines[i], "sync.(*Mutex).Lock(")) &&
-				strings.Contains(lines[i+2], fn+"(") {
-				return true
+			for _, call := range calls {
+				if strings.HasPrefix(lines[i], call) && strings.Contains(lines[i+2], fn+"(") {
+					return true
+				}
 			}
 		}
 	}

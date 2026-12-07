@@ -17,6 +17,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"regexp"
@@ -456,10 +457,26 @@ func (br *IMBridge) UpdateBotProfile() {
 }
 
 func (br *IMBridge) Stop() {
-	br.stopOnce.Do(func() { close(br.stop) })
-	br.IM.Stop()
-	br.IMHandler.Stop()
-	br.stopBackground()
+	br.stopOnce.Do(func() {
+		close(br.stop)
+		br.IM.Stop()
+		br.IMHandler.Stop()
+		br.stopBackground()
+	})
+}
+
+// stopContext returns a context that is cancelled once Stop starts, for
+// background work that would otherwise hold up the drain.
+func (br *IMBridge) stopContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-br.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 // goBackground runs fn so that Stop waits for it, unless Stop has already

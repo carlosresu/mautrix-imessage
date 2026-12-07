@@ -17,7 +17,6 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -325,7 +324,9 @@ var avatarDownloadClient = http.Client{
 
 func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 	puppet.log.Debugfln("Updating avatar from remote URL in background")
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	ctx, cancel := puppet.bridge.stopContext()
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		puppet.log.Warnfln("Failed to prepare override avatar request for %s: %v", url, err)
 		return

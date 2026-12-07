@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -375,7 +376,7 @@ func TestProfileUpdateAfterStopSkipsPortals(t *testing.T) {
 	done := make(chan bool)
 	go func() { done <- puppet.UpdateNameDirect("Carol") }()
 	<-entered
-	br.stopBackground()
+	br.Stop()
 	release()
 	if !<-done {
 		t.Fatal("expected the profile itself to be updated")
@@ -384,4 +385,57 @@ func TestProfileUpdateAfterStopSkipsPortals(t *testing.T) {
 	if n := hs.count(on("state", "m.room.name")); n != 0 {
 		t.Fatalf("expected no portal rename after Stop, got %d", n)
 	}
+}
+
+// Stop waits for a portal update that already started before returning, so
+// the database outlives it.
+func TestStopWaitsForStartedPortalUpdate(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t, withPortalMetaAlways)
+	puppet := seedPuppet(br, "+15552225555", "", id.ContentURI{})
+	seedPortal(t, br, "iMessage;-;+15552225555", room)
+	entered, release := hs.gate(func(r hsRequest) bool { return on("state", "m.room.name")(r) && isPut(r) })
+	if !puppet.UpdateNameDirect("Dana") {
+		t.Fatal("expected the profile to be updated")
+	}
+	<-entered
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); br.Stop() }()
+	waitUntil(t, func() bool { return blockedIn("stopBackground", "sync.(*WaitGroup).Wait(") }, "Stop to wait for the rename")
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while the portal rename was still running")
+	default:
+	}
+	release()
+	waitClosed(t, stopped, "Stop to return")
+	if n := hs.count(on("state", "m.room.name")); n != 1 {
+		t.Fatalf("expected the rename to finish before Stop returned, got %d writes", n)
+	}
+}
+
+// Stop cancels a remote avatar download instead of waiting out the fetch
+// timeout (PR #41 review).
+func TestStopCancelsAvatarDownload(t *testing.T) {
+	t.Parallel()
+	br, _, _ := newTestBridge(t)
+	puppet := seedPuppet(br, "+15552226666", "", id.ContentURI{})
+	requested, cancelled := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(requested)
+		select {
+		case <-r.Context().Done():
+			close(cancelled)
+		case <-release:
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	puppet.SyncWithProfileOverride(ProfileOverride{PhotoURL: srv.URL + "/avatar.png"})
+	waitClosed(t, requested, "the avatar request")
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); br.Stop() }()
+	waitClosed(t, cancelled, "Stop to cancel the avatar request")
+	waitClosed(t, stopped, "Stop to return")
 }
