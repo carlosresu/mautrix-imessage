@@ -14,34 +14,19 @@ func TestBlueBubblesCapabilitiesMatrix(t *testing.T) {
 	}
 	bb := api.(*blueBubbles)
 
-	// Without Private API: only basic messaging/captions/bridge state.
 	bb.usingPrivateAPI.Store(false)
-	bb.supportsCustomEmojiTapbacks.Store(false)
-	without := bb.Capabilities()
-	if !without.MessageSendResponses || !without.SendCaptions || !without.BridgeState {
-		t.Fatalf("expected basic capabilities without Private API, got %+v", without)
+	bb.supportsCustomEmojiTapbacks.Store(true)
+	if caps := bb.Capabilities(); caps.PrivateAPI || caps.CustomEmojiTapbacks {
+		t.Fatalf("expected no Private API features without Private API, got %+v", caps)
 	}
-	if without.SendTapbacks || without.SendReplies || without.UnsendMessages || without.EditMessages ||
-		without.GroupAdmin || without.SendReadReceipts || without.SendTypingNotifications ||
-		without.DeliveredStatus || without.SendCustomEmojiTapbacks {
-		t.Fatalf("expected Private API features disabled when PrivateAPI=false, got %+v", without)
-	}
-
-	// With Private API enabled (default custom emoji flag=false): all Private API features except custom emoji.
 	bb.usingPrivateAPI.Store(true)
-	withPrivate := bb.Capabilities()
-	if !withPrivate.SendTapbacks || !withPrivate.SendReplies || !withPrivate.UnsendMessages ||
-		!withPrivate.EditMessages || !withPrivate.GroupAdmin || !withPrivate.SendReadReceipts ||
-		!withPrivate.SendTypingNotifications || !withPrivate.DeliveredStatus {
-		t.Fatalf("expected Private API capabilities enabled, got %+v", withPrivate)
+	bb.supportsCustomEmojiTapbacks.Store(false)
+	if caps := bb.Capabilities(); !caps.PrivateAPI || caps.CustomEmojiTapbacks {
+		t.Fatalf("expected Private API without custom emoji, got %+v", caps)
 	}
-	if withPrivate.SendCustomEmojiTapbacks {
-		t.Fatalf("expected SendCustomEmojiTapbacks disabled by default even with Private API")
-	}
-
 	// With custom emoji support enabled + Private API: enabled.
 	bb.supportsCustomEmojiTapbacks.Store(true)
-	if !bb.Capabilities().SendCustomEmojiTapbacks {
+	if !bb.Capabilities().CustomEmojiTapbacks {
 		t.Fatalf("expected SendCustomEmojiTapbacks enabled when PrivateAPI and custom emoji support are true")
 	}
 }

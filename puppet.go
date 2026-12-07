@@ -18,7 +18,6 @@ package main
 
 import (
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,7 +35,6 @@ import (
 
 	"go.mau.fi/mautrix-imessage/database"
 	"go.mau.fi/mautrix-imessage/imessage"
-	"go.mau.fi/mautrix-imessage/ipc"
 )
 
 var userIDRegex *regexp.Regexp
@@ -137,9 +135,6 @@ type Puppet struct {
 
 	bridge *IMBridge
 	log    log.Logger
-
-	typingIn id.RoomID
-	typingAt int64
 
 	MXID   id.UserID
 	Intent *appservice.IntentAPI
@@ -270,10 +265,6 @@ func (puppet *Puppet) updatePortalMeta(meta func(portal *Portal)) {
 	}
 }
 
-func (puppet *Puppet) updatePortalAvatar() {
-	puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
-}
-
 func (puppet *Puppet) updatePortalAvatarValue(avatarURL id.ContentURI, avatarHash *[32]byte) {
 	if avatarURL.IsEmpty() {
 		return
@@ -294,10 +285,6 @@ func (puppet *Puppet) updatePortalAvatarValue(avatarURL id.ContentURI, avatarHas
 		portal.Update(nil)
 		portal.UpdateBridgeInfo()
 	})
-}
-
-func (puppet *Puppet) updatePortalName() {
-	puppet.updatePortalNameValue(puppet.Displayname)
 }
 
 func (puppet *Puppet) updatePortalNameValue(displayname string) {
@@ -328,7 +315,7 @@ func (puppet *Puppet) Sync() {
 	}
 
 	contact, err := puppet.bridge.IM.GetContactInfo(puppet.ID)
-	if err != nil && !errors.Is(err, ipc.ErrUnknownCommand) {
+	if err != nil {
 		puppet.log.Errorln("Failed to get contact info:", err)
 	}
 
@@ -389,13 +376,8 @@ func (puppet *Puppet) UpdateContactInfo() bool {
 		} else {
 			contactInfo["com.beeper.bridge.identifiers"] = []string{fmt.Sprintf("tel:%s", puppet.ID)}
 		}
-		if puppet.bridge.Config.IMessage.Platform == "android" {
-			contactInfo["com.beeper.bridge.service"] = "androidsms"
-			contactInfo["com.beeper.bridge.network"] = "androidsms"
-		} else {
-			contactInfo["com.beeper.bridge.service"] = "imessagecloud"
-			contactInfo["com.beeper.bridge.network"] = "imessage"
-		}
+		contactInfo["com.beeper.bridge.service"] = "imessagecloud"
+		contactInfo["com.beeper.bridge.network"] = "imessage"
 		err := puppet.DefaultIntent().BeeperUpdateProfile(contactInfo)
 		if err != nil {
 			puppet.log.Warnln("Failed to store custom contact info in profile:", err)

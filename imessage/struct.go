@@ -305,25 +305,6 @@ type CreateGroupResponse struct {
 	ThreadID string `json:"thread_id"`
 }
 
-type ConnectorCapabilities struct {
-	MessageSendResponses     bool
-	SendTapbacks             bool
-	SendCustomEmojiTapbacks  bool
-	SendReplies              bool
-	SendReadReceipts         bool
-	SendTypingNotifications  bool
-	SendCaptions             bool
-	UnsendMessages           bool
-	EditMessages             bool
-	GroupAdmin               bool
-	BridgeState              bool
-	MessageStatusCheckpoints bool
-	DeliveredStatus          bool
-	ContactChatMerging       bool
-	RichLinks                bool
-	ChatBridgeResult         bool
-}
-
 type ConnectorHealth struct {
 	ServerVersion     string
 	OSVersion         string
@@ -343,16 +324,6 @@ type ConnectorHealth struct {
 	ServerInfoErr     string
 }
 
-type PushKeyRequest struct {
-	URL string `json:"url"`
-
-	AppID     string `json:"app_id"`
-	PushKey   string `json:"pushkey"`
-	PushKeyTS int64  `json:"pushkey_ts"`
-
-	Data map[string]interface{} `json:"data"`
-}
-
 type SendMessageStatus struct {
 	GUID       string `json:"guid"`
 	ChatGUID   string `json:"chat_guid"`
@@ -360,16 +331,6 @@ type SendMessageStatus struct {
 	Service    string `json:"service"`
 	Message    string `json:"message,omitempty"`
 	StatusCode string `json:"status_code,omitempty"`
-}
-
-type BackfillTask struct {
-	ChatGUID   string     `json:"chat_guid"`
-	Messages   []*Message `json:"messages"`
-	BackfillID string     `json:"backfill_id"`
-}
-
-type StartupSyncHookResponse struct {
-	SkipSync bool `json:"skip_sync"`
 }
 
 type RichLinkAsset struct {

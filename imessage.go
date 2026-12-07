@@ -39,119 +39,34 @@ func NewiMessageHandler(bridge *IMBridge) *iMessageHandler {
 }
 
 func (imh *iMessageHandler) Start() {
-	messages := imh.bridge.IM.MessageChan()
-	readReceipts := imh.bridge.IM.ReadReceiptChan()
-	typingNotifications := imh.bridge.IM.TypingNotificationChan()
-	chats := imh.bridge.IM.ChatChan()
-	contacts := imh.bridge.IM.ContactChan()
-	messageStatuses := imh.bridge.IM.MessageStatusChan()
-	backfillTasks := imh.bridge.IM.BackfillTaskChan()
+	events := imh.bridge.IM.Events()
 	for {
-		var start time.Time
-		var thing string
 		select {
-		case msg := <-messages:
-			thing = "message"
-			start = time.Now()
-			imh.HandleMessage(msg)
-		case rr := <-readReceipts:
-			thing = "read receipt"
-			start = time.Now()
-			imh.HandleReadReceipt(rr)
-		case notif := <-typingNotifications:
-			thing = "typing notification"
-			start = time.Now()
-			imh.HandleTypingNotification(notif)
-		case chat := <-chats:
-			thing = "chat"
-			start = time.Now()
-			imh.HandleChat(chat)
-		case contact := <-contacts:
-			thing = "contact"
-			start = time.Now()
-			imh.HandleContact(contact)
-		case status := <-messageStatuses:
-			thing = "message status"
-			start = time.Now()
-			imh.HandleMessageStatus(status)
-		case backfillTask := <-backfillTasks:
-			thing = "backfill task"
-			start = time.Now()
-			imh.HandleBackfillTask(backfillTask)
+		case evt := <-events:
+			start := time.Now()
+			switch evt := evt.(type) {
+			case *imessage.Message:
+				imh.HandleMessage(evt)
+			case *imessage.ReadReceipt:
+				imh.routeToPortal(evt.ChatGUID, evt)
+			case *imessage.SendMessageStatus:
+				imh.routeToPortal(evt.ChatGUID, evt)
+			case *imessage.TypingNotification:
+				imh.HandleTypingNotification(evt)
+			case *imessage.ChatInfo:
+				imh.HandleChat(evt)
+			}
+			imh.log.Debugfln("Handled %T in %s (queued: %d)", evt, time.Since(start), len(events))
 		case <-imh.stop:
 			return
 		}
-		imh.log.Debugfln(
-			"Handled %s in %s (queued: %dm/%dr/%dt/%dch/%dct/%ds/%db)",
-			thing, time.Since(start),
-			len(messages), len(readReceipts), len(typingNotifications), len(chats), len(contacts), len(messageStatuses), len(backfillTasks),
-		)
 	}
 }
 
 const PortalBufferTimeout = 10 * time.Second
 
-func (imh *iMessageHandler) rerouteGroupMMS(portal *Portal, msg *imessage.Message) *Portal {
-	if !imh.bridge.Config.Bridge.RerouteSMSGroupReplies ||
-		!portal.Identifier.IsGroup ||
-		portal.Identifier.Service != "SMS" ||
-		msg.ReplyToGUID == "" ||
-		portal.MXID != "" {
-		return portal
-	}
-	mergedChatGUID := imh.bridge.DB.MergedChat.Get(portal.GUID)
-	if mergedChatGUID != "" && mergedChatGUID != portal.GUID {
-		newPortal := imh.bridge.GetPortalByGUID(mergedChatGUID)
-		if newPortal.MXID != "" {
-			imh.log.Debugfln("Rerouted %s from %s to %s based on merged_chat table", msg.GUID, msg.ChatGUID, portal.GUID)
-			return newPortal
-		}
-	}
-	checkedChatGUIDs := []string{msg.ChatGUID}
-	isCheckedGUID := func(guid string) bool {
-		for _, checkedGUID := range checkedChatGUIDs {
-			if guid == checkedGUID {
-				return true
-			}
-		}
-		return false
-	}
-	replyMsg := msg
-	for i := 0; i < 20; i++ {
-		chatGUID := imh.bridge.DB.Message.FindChatByGUID(replyMsg.ReplyToGUID)
-		if chatGUID != "" && !isCheckedGUID(chatGUID) {
-			newPortal := imh.bridge.GetPortalByGUID(chatGUID)
-			if newPortal.MXID != "" {
-				imh.log.Debugfln("Rerouted %s from %s to %s based on reply metadata (found reply in local db)", msg.GUID, msg.ChatGUID, portal.GUID)
-				imh.log.Debugfln("Merging %+v -> %s", checkedChatGUIDs, newPortal.GUID)
-				imh.bridge.DB.MergedChat.Set(nil, newPortal.GUID, checkedChatGUIDs...)
-				return newPortal
-			}
-			checkedChatGUIDs = append(checkedChatGUIDs, chatGUID)
-		}
-		var err error
-		replyMsg, err = imh.bridge.IM.GetMessage(replyMsg.ReplyToGUID)
-		if err != nil {
-			imh.log.Warnfln("Failed to get reply target %s for rerouting %s: %v", replyMsg.ReplyToGUID, msg.GUID, err)
-			break
-		}
-		if !isCheckedGUID(replyMsg.ChatGUID) {
-			newPortal := imh.bridge.GetPortalByGUID(chatGUID)
-			if newPortal.MXID != "" {
-				imh.log.Debugfln("Rerouted %s from %s to %s based on reply metadata (got reply msg from connector)", msg.GUID, msg.ChatGUID, portal.GUID)
-				imh.log.Debugfln("Merging %+v -> %s", checkedChatGUIDs, newPortal.GUID)
-				imh.bridge.DB.MergedChat.Set(nil, newPortal.GUID, checkedChatGUIDs...)
-				return newPortal
-			}
-			checkedChatGUIDs = append(checkedChatGUIDs, chatGUID)
-		}
-	}
-	imh.log.Debugfln("Didn't find any existing room to reroute %s into (checked portals %+v)", msg.GUID, checkedChatGUIDs)
-	return portal
-}
-
 func (imh *iMessageHandler) updateChatGUIDByThreadID(portal *Portal, threadID string) *Portal {
-	if len(portal.MXID) > 0 || !portal.Identifier.IsGroup || threadID == "" || portal.bridge.Config.IMessage.Platform == "android" {
+	if len(portal.MXID) > 0 || !portal.Identifier.IsGroup || threadID == "" {
 		return portal
 	}
 	existingByThreadID := imh.bridge.FindPortalsByThreadID(threadID)
@@ -169,11 +84,6 @@ func (imh *iMessageHandler) updateChatGUIDByThreadID(portal *Portal, threadID st
 	return portal
 }
 
-func (imh *iMessageHandler) getPortalFromMessage(msg *imessage.Message) *Portal {
-	portal := imh.rerouteGroupMMS(imh.bridge.GetPortalByGUID(msg.ChatGUID), msg)
-	return portal
-}
-
 func (imh *iMessageHandler) HandleMessage(msg *imessage.Message) {
 	imh.handleMessage(msg, false)
 }
@@ -182,13 +92,7 @@ func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
 	imh.log.Debugfln("Received incoming message %s in %s (%s)", msg.GUID, msg.ChatGUID, msg.ThreadID)
 	// TODO trace log
 	//imh.log.Debugfln("Received incoming message: %+v", msg)
-	portal := imh.updateChatGUIDByThreadID(
-		imh.rerouteGroupMMS(
-			imh.bridge.GetPortalByGUID(msg.ChatGUID),
-			msg,
-		),
-		msg.ThreadID,
-	)
+	portal := imh.updateChatGUIDByThreadID(imh.bridge.GetPortalByGUID(msg.ChatGUID), msg.ThreadID)
 	if len(portal.MXID) == 0 && !portal.Identifier.IsGroup && portal.Identifier.Service == "any" {
 		if bound := imh.bridge.bindExistingDMPortal(msg.ChatGUID, msg.Service); bound != nil {
 			portal = bound
@@ -208,11 +112,11 @@ func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
 		if err != nil {
 			imh.log.Warnfln("Failed to create Matrix room to handle message: %v", err)
 			msg.CleanupTempAttachments()
-			imessage.ReportMessageBridgeResult(imh.bridge.IM, msg, "", false)
+			imh.bridge.IM.MessageBridged(msg, false)
 			return
 		}
 	}
-	if ok, stopped := portal.enqueueMessage(msg, PortalBufferTimeout); ok {
+	if ok, stopped := portal.enqueue(msg, PortalBufferTimeout); ok {
 		return
 	} else if stopped {
 		if target := portal.resolveRedirectTarget(); target != nil && target != portal {
@@ -220,11 +124,11 @@ func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
 				if err := target.CreateMatrixRoom(nil, nil); err != nil {
 					imh.log.Warnfln("Failed to create Matrix room for redirect target %s: %v", target.GUID, err)
 					msg.CleanupTempAttachments()
-					imessage.ReportMessageBridgeResult(imh.bridge.IM, msg, "", false)
+					imh.bridge.IM.MessageBridged(msg, false)
 					return
 				}
 			}
-			if ok2, _ := target.enqueueMessage(msg, PortalBufferTimeout); ok2 {
+			if ok2, _ := target.enqueue(msg, PortalBufferTimeout); ok2 {
 				return
 			}
 		} else if !retried {
@@ -236,58 +140,34 @@ func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
 		}
 		imh.log.Debugfln("Portal %s stopped before message %s could be queued", portal.GUID, msg.GUID)
 		msg.CleanupTempAttachments()
-		imessage.ReportMessageBridgeResult(imh.bridge.IM, msg, "", false)
+		imh.bridge.IM.MessageBridged(msg, false)
 		return
 	}
 	imh.log.Errorln("Portal message buffer is still full after 10 seconds, dropping message %s", msg.GUID)
 	msg.CleanupTempAttachments()
-	imessage.ReportMessageBridgeResult(imh.bridge.IM, msg, "", false)
+	imh.bridge.IM.MessageBridged(msg, false)
 }
 
-func (imh *iMessageHandler) HandleMessageStatus(status *imessage.SendMessageStatus) {
-	imh.handleMessageStatus(status, false)
-}
-
-func (imh *iMessageHandler) handleMessageStatus(status *imessage.SendMessageStatus, retried bool) {
-	portal := imh.bridge.GetPortalByGUID(status.ChatGUID)
-	if len(portal.MXID) == 0 {
-		imh.log.Debugfln("Ignoring message status for message from unknown portal %s/%s", status.GUID, status.ChatGUID)
-		return
-	}
-	if ok, stopped := portal.enqueueMessageStatus(status, PortalBufferTimeout); ok {
-		return
-	} else if stopped {
-		if target := portal.resolveRedirectTarget(); target != nil && target != portal && len(target.MXID) > 0 {
-			_, _ = target.enqueueMessageStatus(status, PortalBufferTimeout)
-		} else if !retried {
-			imh.handleMessageStatus(status, true)
+// routeToPortal queues a receipt or status for an existing portal room,
+// following merge redirects if the portal stopped.
+func (imh *iMessageHandler) routeToPortal(chatGUID string, evt imessage.Event) {
+	for attempt := 0; attempt < 2; attempt++ {
+		portal := imh.bridge.GetPortalByGUID(chatGUID)
+		if portal.MXID == "" {
+			return
 		}
-		return
-	}
-	imh.log.Errorln("Portal message status buffer is still full after 10 seconds, dropping %+v", *status)
-}
-
-func (imh *iMessageHandler) HandleReadReceipt(rr *imessage.ReadReceipt) {
-	imh.handleReadReceipt(rr, false)
-}
-
-func (imh *iMessageHandler) handleReadReceipt(rr *imessage.ReadReceipt, retried bool) {
-	portal := imh.bridge.GetPortalByGUID(rr.ChatGUID)
-	if len(portal.MXID) == 0 {
-		imh.log.Debugfln("Ignoring read receipt in unknown portal %s", rr.ChatGUID)
-		return
-	}
-	if ok, stopped := portal.enqueueReadReceipt(rr, PortalBufferTimeout); ok {
-		return
-	} else if stopped {
-		if target := portal.resolveRedirectTarget(); target != nil && target != portal && len(target.MXID) > 0 {
-			_, _ = target.enqueueReadReceipt(rr, PortalBufferTimeout)
-		} else if !retried {
-			imh.handleReadReceipt(rr, true)
+		ok, stopped := portal.enqueue(evt, PortalBufferTimeout)
+		if ok {
+			return
+		} else if !stopped {
+			imh.log.Errorfln("Portal %s buffer is still full after %s, dropping %T", portal.GUID, PortalBufferTimeout, evt)
+			return
 		}
-		return
+		if target := portal.resolveRedirectTarget(); target != nil && target != portal && target.MXID != "" {
+			_, _ = target.enqueue(evt, PortalBufferTimeout)
+			return
+		}
 	}
-	imh.log.Errorln("Portal read receipt buffer is still full after 10 seconds, dropping %+v", *rr)
 }
 
 func (imh *iMessageHandler) HandleTypingNotification(notif *imessage.TypingNotification) {
@@ -331,30 +211,6 @@ func (imh *iMessageHandler) HandleChat(chat *imessage.ChatInfo) {
 			imh.log.Warnfln("Failed to create Matrix room to handle chat command: %v", err)
 			return
 		}
-	}
-}
-
-func (imh *iMessageHandler) HandleBackfillTask(task *imessage.BackfillTask) {
-	if !imh.bridge.Config.Bridge.Backfill.Enable {
-		imh.log.Warnfln("Connector sent backfill task, but backfill is disabled in bridge config")
-		imh.bridge.IM.SendBackfillResult(task.ChatGUID, task.BackfillID, false, nil)
-		return
-	}
-	portal := imh.bridge.GetPortalByGUID(task.ChatGUID)
-	if len(portal.MXID) == 0 {
-		portal.log.Errorfln("Tried to backfill chat %s with no portal", portal.GUID)
-		imh.bridge.IM.SendBackfillResult(portal.GUID, task.BackfillID, false, nil)
-		return
-	}
-	portal.log.Debugfln("Running backfill %s in background", task.BackfillID)
-	go portal.sendBackfill(task.BackfillID, task.Messages, false, false, false)
-}
-
-func (imh *iMessageHandler) HandleContact(contact *imessage.Contact) {
-	puppet := imh.bridge.GetPuppetByGUID(contact.UserGUID)
-	if len(puppet.MXID) > 0 {
-		puppet.log.Infoln("Syncing Puppet to handle contact command")
-		puppet.SyncWithContact(contact)
 	}
 }
 

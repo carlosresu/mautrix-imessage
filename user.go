@@ -56,16 +56,10 @@ type User struct {
 	reloginFailedToken string
 	reloginFailedAt    time.Time
 
-	mgmtCreateLock sync.Mutex
-
 	// spaceLock serializes GetSpaceRoom so concurrent callers can't create
 	// duplicate space rooms, and guards spaceMembershipChecked.
 	spaceLock              sync.Mutex
 	spaceMembershipChecked bool
-
-	BackfillQueue  *BackfillQueue
-	backfillStatus BackfillStatus
-	backfillError  error
 }
 
 var _ bridge.User = (*User)(nil)
@@ -91,8 +85,6 @@ func (u blockedUser) GetIGhost() bridge.Ghost               { return nil }
 func (user *User) GetPermissionLevel() bridgeconfig.PermissionLevel {
 	if user == user.bridge.user {
 		return bridgeconfig.PermissionLevelAdmin
-	} else if user.bridge.Config.Bridge.Relay.IsWhitelisted(user.MXID) {
-		return bridgeconfig.PermissionLevelRelay
 	}
 	return bridgeconfig.PermissionLevelBlock
 }
@@ -389,10 +381,7 @@ func (user *User) GetSpaceRoom() id.RoomID {
 	user.doublePuppetMu.RUnlock()
 
 	if len(spaceRoom) == 0 {
-		name := "iMessage"
-		if user.bridge.Config.IMessage.Platform == "android" {
-			name = "Android SMS"
-		}
+		const name = "iMessage"
 		resp, err := user.bridge.Bot.CreateRoom(&mautrix.ReqCreateRoom{
 			Visibility: "private",
 			Name:       name,

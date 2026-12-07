@@ -44,7 +44,6 @@ const (
 	KVDoublePuppetLoggedOut         = "double_puppet_logged_out"
 	KVPortalServicePrefix           = "portal_service:"
 	KVRoomFeaturesPrefix            = "bluebubbles_room_features:"
-	KVRoomFeaturesAndroidPrefix     = "bluebubbles_room_features_android:"
 	KVPendingTapbackRedactionPrefix = "pending_tapback_redaction:"
 
 	ExpectedBridgeInfoVersion = "2"

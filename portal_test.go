@@ -58,7 +58,7 @@ func TestConvertEditedMultipartCaptionTargetsStoredCaptionOnly(t *testing.T) {
 	}
 	br.Log = log.DefaultLogger
 	br.ZLog = &zlog
-	bbAPI, err := bluebubbles.NewBlueBubblesConnector(br)
+	bbAPI, err := bluebubbles.New(br), error(nil)
 	if err != nil {
 		t.Fatalf("failed to create bluebubbles connector: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestFormatHealthReport(t *testing.T) {
 	helperTrue := true
 	helperFalse := false
 
-	healthy := formatHealthReport("bluebubbles", &imessage.ConnectorHealth{
+	healthy := formatHealthReport(imessage.ConnectorHealth{
 		ServerVersion:    "1.9.7",
 		OSVersion:        "15.3.1",
 		PrivateAPI:       true,
@@ -186,13 +186,13 @@ func TestFormatHealthReport(t *testing.T) {
 		LastCatchUpChats: 3,
 		LastCatchUpMsgs:  7,
 	}, now)
-	for _, want := range []string{"Healthy", "1.9.7", "macOS 15.3.1", "helper: connected", "up 2h", "45s ago", "3 chats, 7 messages"} {
+	for _, want := range []string{"Healthy", "1.9.7", "macOS 15.3.1", "helper: connected", "connected for 2h", "45s ago", "3 chats, 7 messages"} {
 		if !strings.Contains(healthy, want) {
 			t.Fatalf("expected healthy report to contain %q, got:\n%s", want, healthy)
 		}
 	}
 
-	degradedHelper := formatHealthReport("bluebubbles", &imessage.ConnectorHealth{
+	degradedHelper := formatHealthReport(imessage.ConnectorHealth{
 		ServerVersion:   "1.9.7",
 		PrivateAPI:      true,
 		HelperConnected: &helperFalse,
@@ -202,7 +202,7 @@ func TestFormatHealthReport(t *testing.T) {
 		t.Fatalf("expected degraded helper report, got:\n%s", degradedHelper)
 	}
 
-	disconnected := formatHealthReport("bluebubbles", &imessage.ConnectorHealth{
+	disconnected := formatHealthReport(imessage.ConnectorHealth{
 		WSConnected:       false,
 		DisconnectedSince: now.Add(-30 * time.Second),
 		LastDisconnectErr: "unexpected EOF",
@@ -240,7 +240,7 @@ func TestBackfillMetaIndexesZeroBased(t *testing.T) {
 	br.Log = log.DefaultLogger
 	br.ZLog = &zlog
 	br.Bot = &appservice.IntentAPI{UserID: "@bot:example.com"}
-	bbAPI, _ := bluebubbles.NewBlueBubblesConnector(br)
+	bbAPI, _ := bluebubbles.New(br), error(nil)
 	br.IM = bbAPI
 
 	dbPortal := db.Portal.New()
@@ -287,7 +287,6 @@ func TestPortalEffectiveServiceAndSequoiaAny(t *testing.T) {
 	br := &IMBridge{
 		Config: &config.Config{
 			BaseConfig: &bridgeconfig.BaseConfig{},
-			IMessage:   imessage.PlatformConfig{Platform: "bluebubbles"},
 		},
 		puppets: make(map[string]*Puppet),
 	}
@@ -372,8 +371,8 @@ type fakeGroupAdminAPI struct {
 	groupAdmin bool
 }
 
-func (f *fakeGroupAdminAPI) Capabilities() imessage.ConnectorCapabilities {
-	return imessage.ConnectorCapabilities{GroupAdmin: f.groupAdmin}
+func (f *fakeGroupAdminAPI) Capabilities() imessage.Capabilities {
+	return imessage.Capabilities{PrivateAPI: f.groupAdmin} // Known=false: no room features (no DB in these tests)
 }
 
 func TestPortalPowerLevelsGroupAdmin(t *testing.T) {
@@ -456,27 +455,21 @@ type fakeTestIMAPI struct {
 	lastSendMsgText    string
 }
 
-func (f *fakeTestIMAPI) Capabilities() imessage.ConnectorCapabilities {
-	return imessage.ConnectorCapabilities{MessageSendResponses: true}
+func (f *fakeTestIMAPI) Capabilities() imessage.Capabilities {
+	return imessage.Capabilities{Known: true}
 }
 
 func (f *fakeTestIMAPI) ResolveIdentifier(identifier string) (string, error) {
 	return f.resolvedGUID, nil
 }
 
-func (f *fakeTestIMAPI) PrepareDM(guid string) error { return nil }
-
-func (f *fakeTestIMAPI) GetMessagesSinceDate(chatID string, minDate time.Time, backfillID string) ([]*imessage.Message, error) {
+func (f *fakeTestIMAPI) GetMessagesSinceDate(chatID string, minDate time.Time) ([]*imessage.Message, error) {
 	return f.backfillMessages, nil
 }
 
-func (f *fakeTestIMAPI) SendBackfillResult(chatID, backfillID string, success bool, idMap map[string][]id.EventID) {
-}
+func (f *fakeTestIMAPI) MessageBridged(*imessage.Message, bool) {}
 
-func (f *fakeTestIMAPI) SendMessageBridgeResult(chatID, messageID string, eventID id.EventID, success bool) {
-}
-
-func (f *fakeTestIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, richLink *imessage.RichLink, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (f *fakeTestIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
 	f.lastSendMsgChatID = chatID
 	f.lastSendMsgText = text
 	return &imessage.SendResponse{GUID: "out-msg-1", Service: "iMessage", ChatGUID: chatID, Time: time.Now()}, nil
@@ -491,10 +484,6 @@ func (f *fakeTestIMAPI) SendFile(chatID, text, filename string, pathOnDisk strin
 	f.lastSendFileMime = mimeType
 	f.lastSendFileVoice = voiceMemo
 	return &imessage.SendResponse{GUID: "sent-file-1", Service: "SMS", ChatGUID: chatID, Time: time.Now()}, nil
-}
-
-func (f *fakeTestIMAPI) SendFileCleanup(sendFileDir string) {
-	_ = os.RemoveAll(sendFileDir)
 }
 
 func TestStartChatReusesExistingRoomWhenResolveReturnsAny(t *testing.T) {
@@ -1017,7 +1006,7 @@ func TestReIDIntoAliasingScopedToSequoiaAny(t *testing.T) {
 
 	legacyPortal := br1.GetPortalByGUID("iMessage;-;+15550001111")
 	defer legacyPortal.stopLoop()
-	if !br1.ReIDPortal("iMessage;-;+15550001111", "SMS;-;+15550001111", false) {
+	if !reIDPortal(br1, "iMessage;-;+15550001111", "SMS;-;+15550001111") {
 		t.Fatal("expected legacy ReIDPortal to succeed")
 	}
 	if _, stillAliased := br1.portalsByGUID["iMessage;-;+15550001111"]; stillAliased {
@@ -1137,7 +1126,7 @@ func TestDeletedAndReplacedPortalsStopMessageLoop(t *testing.T) {
 	defer sourcePortal.stopLoop()
 	emptyTargetPortal := br.GetPortalByGUID("SMS;-;+15553000002")
 
-	if !br.ReIDPortal("iMessage;-;+15553000002", "SMS;-;+15553000002", false) {
+	if !reIDPortal(br, "iMessage;-;+15553000002", "SMS;-;+15553000002") {
 		t.Fatal("expected ReIDPortal replacing empty target portal to succeed")
 	}
 	select {
@@ -1157,7 +1146,7 @@ func TestDeletedAndReplacedPortalsStopMessageLoop(t *testing.T) {
 	existingTarget := br.GetPortalByGUID("SMS;-;+15553000003")
 	defer existingTarget.stopLoop()
 
-	if br.ReIDPortal("iMessage;-;+15553000003", "SMS;-;+15553000003", false) {
+	if reIDPortal(br, "iMessage;-;+15553000003", "SMS;-;+15553000003") {
 		t.Fatal("expected ReIDPortal to return false when target already exists and old portal is nuked")
 	}
 	select {
@@ -1198,13 +1187,13 @@ type recordingBridgeResultIMAPI struct {
 	}
 }
 
-func (r *recordingBridgeResultIMAPI) SendMessageBridgeResult(chatID, messageID string, eventID id.EventID, success bool) {
+func (r *recordingBridgeResultIMAPI) MessageBridged(msg *imessage.Message, success bool) {
 	r.mu.Lock()
 	r.results = append(r.results, struct {
 		chatID    string
 		messageID string
 		success   bool
-	}{chatID: chatID, messageID: messageID, success: success})
+	}{chatID: msg.ChatGUID, messageID: msg.GUID, success: success})
 	r.mu.Unlock()
 }
 
@@ -1279,7 +1268,7 @@ func TestEnqueueSynchronizedWithShutdownNoStrandedMessages(t *testing.T) {
 				ChatGUID:    portal.GUID,
 				Attachments: []*imessage.Attachment{{GUID: fmt.Sprintf("a-%d", i), PathOnDisk: attPaths[i], IsTemp: true}},
 			}
-			ok, stopped := portal.enqueueMessage(msg, time.Second)
+			ok, stopped := portal.enqueue(msg, time.Second)
 			if ok {
 				accepted.Add(1)
 			} else {
@@ -1308,13 +1297,13 @@ func TestEnqueueSynchronizedWithShutdownNoStrandedMessages(t *testing.T) {
 		ChatGUID:    portal.GUID,
 		Attachments: []*imessage.Attachment{{GUID: "a-late", PathOnDisk: latePath, IsTemp: true}},
 	}
-	if ok, stopped := portal.enqueueMessage(lateMsg, time.Second); ok || !stopped {
+	if ok, stopped := portal.enqueue(lateMsg, time.Second); ok || !stopped {
 		t.Fatalf("expected late enqueue on stopped portal to return (false, true), got (%v, %v)", ok, stopped)
 	}
 
 	// Zero stranded messages may remain in portal.Messages.
-	if rem := len(portal.Messages); rem != 0 {
-		t.Fatalf("expected 0 stranded messages in portal.Messages after loopDone, got %d", rem)
+	if rem := len(portal.Events); rem != 0 {
+		t.Fatalf("expected 0 stranded messages in portal.Events after loopDone, got %d", rem)
 	}
 
 	// Every accepted message must have been accounted for by the final drain (temp file deleted + failure result).
@@ -1386,7 +1375,6 @@ func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
 		Config: &config.Config{
 			BaseConfig: &bridgeconfig.BaseConfig{},
 			IMessage: imessage.PlatformConfig{
-				Platform:            "bluebubbles",
 				BlueBubblesURL:      srv.URL,
 				BlueBubblesPassword: "pw",
 			},
@@ -1399,18 +1387,16 @@ func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
 	br.ZLog = &zlog
 	br.AS = appservice.Create()
 
-	bbAPI, err := bluebubbles.NewBlueBubblesConnector(br)
+	bbAPI, err := bluebubbles.New(br), error(nil)
 	if err != nil {
 		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
 	}
 	br.IM = bbAPI
 
-	ready := make(chan struct{})
-	if err := bbAPI.Start(func() { close(ready) }); err != nil {
+	if err := bbAPI.Start(); err != nil {
 		t.Fatalf("bbAPI.Start failed: %v", err)
 	}
 	defer bbAPI.Stop()
-	<-ready
 
 	portal := br.GetPortalByGUID("iMessage;-;+15554000002")
 	// Pause handleMessageLoop deterministically so the queued edit is discarded by the drain on stop.
@@ -1422,12 +1408,12 @@ func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
 
 	var firstEdit *imessage.Message
 	select {
-	case firstEdit = <-bbAPI.MessageChan():
+	case firstEdit = <-messagesOf(bbAPI):
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for initial edit from BlueBubbles")
 	}
 
-	if ok, _ := portal.enqueueMessage(firstEdit, time.Second); !ok {
+	if ok, _ := portal.enqueue(firstEdit, time.Second); !ok {
 		t.Fatal("failed to enqueue edit onto portal")
 	}
 
@@ -1445,7 +1431,7 @@ func TestDrainedEditClearsBlueBubblesInflightState(t *testing.T) {
 	// and MUST emit the edit again.
 	wsSendCh <- editFrame
 	select {
-	case retried := <-bbAPI.MessageChan():
+	case retried := <-messagesOf(bbAPI):
 		if retried.GUID != "edit-drain-1" || !retried.IsEdited || retried.Text != "edited text" {
 			t.Fatalf("unexpected retried edit: %+v", retried)
 		}
@@ -1485,7 +1471,7 @@ func TestReIDIntoFailurePreservesSurvivingPortalLookup(t *testing.T) {
 		t.Fatalf("failed to create abort trigger: %v", err)
 	}
 
-	if br.ReIDPortal("iMessage;-;+15555000001", "SMS;-;+15555000001", false) {
+	if reIDPortal(br, "iMessage;-;+15555000001", "SMS;-;+15555000001") {
 		t.Fatal("expected ReIDPortal to return false when DB update fails")
 	}
 
@@ -1514,7 +1500,7 @@ func TestReIDIntoFailurePreservesSurvivingPortalLookup(t *testing.T) {
 	emptyTarget := br.GetPortalByGUID("SMS;-;+15555000002")
 	defer emptyTarget.stopLoop()
 
-	if br.ReIDPortal("iMessage;-;+15555000002", "SMS;-;+15555000002", false) {
+	if reIDPortal(br, "iMessage;-;+15555000002", "SMS;-;+15555000002") {
 		t.Fatal("expected ReIDPortal replacing empty target to return false when DB update fails")
 	}
 	if row := db.Portal.GetByGUID("SMS;-;+15555000002"); row == nil {
@@ -1640,7 +1626,7 @@ func TestMergeTwoRoomFallbackEvictsRetiredMXIDAndForwardsQueuedMessages(t *testi
 		Text:     "arrived during merge",
 		Time:     time.Now(),
 	}
-	if ok, _ := retired.enqueueMessage(queuedMsg, time.Second); !ok {
+	if ok, _ := retired.enqueue(queuedMsg, time.Second); !ok {
 		t.Fatal("failed to queue message on retired portal")
 	}
 
@@ -1770,7 +1756,7 @@ func TestReIDIntoNukedOldPortalForwardsQueuedMessages(t *testing.T) {
 	defer newPortal.stopLoop()
 
 	unpauseOld := pausePortalLoop(t, oldPortal)
-	if ok, _ := oldPortal.enqueueMessage(&imessage.Message{
+	if ok, _ := oldPortal.enqueue(&imessage.Message{
 		GUID:     "reid-queued-1",
 		ChatGUID: oldPortal.GUID,
 		Sender:   imessage.Identifier{LocalID: "+15558000001", Service: "iMessage"},
@@ -1781,7 +1767,7 @@ func TestReIDIntoNukedOldPortalForwardsQueuedMessages(t *testing.T) {
 		t.Fatal("failed to queue message on oldPortal")
 	}
 
-	if br.ReIDPortal(oldRow.GUID, newRow.GUID, false) {
+	if reIDPortal(br, oldRow.GUID, newRow.GUID) {
 		t.Fatal("expected ReIDPortal to return false when nuking old portal in favor of existing target")
 	}
 	unpauseOld()
@@ -2097,13 +2083,13 @@ func TestHandleMatrixMediaDirectExtensionInference(t *testing.T) {
 
 type fakeReactionTapbackAPI struct {
 	imessage.API
-	caps         imessage.ConnectorCapabilities
+	caps         imessage.Capabilities
 	classicCalls []imessage.TapbackType
 	customCalls  []string
 	nextGUID     int
 }
 
-func (f *fakeReactionTapbackAPI) Capabilities() imessage.ConnectorCapabilities {
+func (f *fakeReactionTapbackAPI) Capabilities() imessage.Capabilities {
 	return f.caps
 }
 
@@ -2156,11 +2142,7 @@ func TestHandleMatrixReactionUnicodeAndSMSFallback(t *testing.T) {
 	botIntent.IsCustomPuppet = true
 
 	fakeIM := &fakeReactionTapbackAPI{
-		caps: imessage.ConnectorCapabilities{
-			SendTapbacks:             true,
-			SendCustomEmojiTapbacks:  true,
-			MessageStatusCheckpoints: true,
-		},
+		caps: imessage.Capabilities{Known: true, PrivateAPI: true, CustomEmojiTapbacks: true},
 	}
 
 	zlog := zerolog.Nop()
@@ -2307,7 +2289,7 @@ type timeoutThenSucceedIMAPI struct {
 	sendCount int
 }
 
-func (f *timeoutThenSucceedIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, richLink *imessage.RichLink, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (f *timeoutThenSucceedIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
 	f.sendCount++
 	if f.sendCount == 1 {
 		return nil, imessage.ErrSendTimeout
@@ -3330,7 +3312,7 @@ type recordingOutboundIMAPI struct {
 	notify chan struct{}
 }
 
-func (r *recordingOutboundIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, richLink *imessage.RichLink, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+func (r *recordingOutboundIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
 	r.mu.Lock()
 	r.sends = append(r.sends, struct {
 		chatID string
@@ -4094,8 +4076,8 @@ type redirectTestIMAPI struct {
 	results    chan bool
 }
 
-func (f *redirectTestIMAPI) Capabilities() imessage.ConnectorCapabilities {
-	return imessage.ConnectorCapabilities{MessageSendResponses: true, GroupAdmin: true}
+func (f *redirectTestIMAPI) Capabilities() imessage.Capabilities {
+	return imessage.Capabilities{Known: true, PrivateAPI: true}
 }
 
 func (f *redirectTestIMAPI) SetGroupName(chatID, name string) error {
@@ -4110,7 +4092,7 @@ func (f *redirectTestIMAPI) SetGroupAvatar(chatID, filename string, data []byte)
 func (f *redirectTestIMAPI) RemoveGroupAvatar(chatID string) error { return nil }
 func (f *redirectTestIMAPI) LeaveGroup(chatID string) error        { return nil }
 
-func (f *redirectTestIMAPI) SendMessageBridgeResult(chatID, messageID string, eventID id.EventID, success bool) {
+func (f *redirectTestIMAPI) MessageBridged(_ *imessage.Message, success bool) {
 	select {
 	case f.results <- success:
 	default:
@@ -4490,4 +4472,24 @@ func TestHandleMessageRevokeOwnMessageWithoutDoublePuppet(t *testing.T) {
 	if br.DB.Message.GetByGUID(portal.GUID, "msg-from-matrix", 0) != nil {
 		t.Fatal("expected revoked message mapping to be deleted")
 	}
+}
+
+// messagesOf returns a channel yielding the next *imessage.Message emitted by api.
+func messagesOf(api imessage.API) <-chan *imessage.Message {
+	ch := make(chan *imessage.Message, 1)
+	go func() {
+		for evt := range api.Events() {
+			if msg, ok := evt.(*imessage.Message); ok {
+				ch <- msg
+				return
+			}
+		}
+	}()
+	return ch
+}
+
+// reIDPortal moves the portal at oldGUID to newGUID without merging.
+func reIDPortal(br *IMBridge, oldGUID, newGUID string) bool {
+	portal := br.GetPortalByGUIDIfExists(oldGUID)
+	return portal != nil && portal.reIDInto(newGUID, nil, true, false)
 }

@@ -18,14 +18,12 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"net/http"
 
-	"github.com/tidwall/gjson"
 	"maunium.net/go/mautrix/crypto/attachment"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -47,72 +45,6 @@ type BeeperLinkPreview struct {
 	ImageWidth  int    `json:"og:image:width,omitempty"`
 	ImageHeight int    `json:"og:image:height,omitempty"`
 	ImageType   string `json:"og:image:type,omitempty"`
-}
-
-func (portal *Portal) convertURLPreviewToIMessage(evt *event.Event) (output *imessage.RichLink) {
-	rawPreview := gjson.GetBytes(evt.Content.VeryRaw, `com\.beeper\.linkpreviews`)
-	if !rawPreview.Exists() || !rawPreview.IsArray() {
-		return
-	}
-	var previews []BeeperLinkPreview
-	if err := json.Unmarshal([]byte(rawPreview.Raw), &previews); err != nil || len(previews) == 0 {
-		return
-	}
-	// iMessage only supports a single preview.
-	preview := previews[0]
-	if len(preview.MatchedURL) == 0 && len(preview.CanonicalURL) == 0 {
-		return
-	}
-
-	output = &imessage.RichLink{
-		OriginalURL: preview.MatchedURL,
-		URL:         preview.CanonicalURL,
-		Title:       preview.Title,
-		Summary:     preview.Description,
-		ItemType:    preview.Type,
-	}
-
-	if output.URL == "" {
-		output.URL = preview.MatchedURL
-	} else if output.OriginalURL == "" {
-		output.OriginalURL = preview.CanonicalURL
-	}
-
-	if preview.ImageURL != "" || preview.ImageEncryption != nil {
-		output.Image = &imessage.RichLinkAsset{
-			MimeType: preview.ImageType,
-			Size: &imessage.RichLinkAssetSize{
-				Width:  float64(preview.ImageWidth),
-				Height: float64(preview.ImageHeight),
-			},
-			Source: &imessage.RichLinkAssetSource{},
-		}
-
-		var contentUri id.ContentURI
-		var err error
-		if preview.ImageURL == "" {
-			contentUri, err = preview.ImageEncryption.URL.Parse()
-		} else {
-			contentUri, err = preview.ImageURL.Parse()
-		}
-		if err != nil {
-			return
-		}
-
-		imgBytes, err := portal.bridge.Bot.DownloadBytes(contentUri)
-		if err != nil {
-			return
-		}
-
-		if preview.ImageEncryption != nil {
-			err = preview.ImageEncryption.DecryptInPlace(imgBytes)
-			if err != nil {
-				return
-			}
-		}
-		output.Image.Source.Data = imgBytes
-	}
-	return
 }
 
 func (portal *Portal) convertRichLinkToBeeper(richLink *imessage.RichLink) (output *BeeperLinkPreview) {

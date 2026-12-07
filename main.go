@@ -17,39 +17,25 @@
 package main
 
 import (
-	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
-	flag "maunium.net/go/mauflag"
-	"maunium.net/go/maulogger/v2"
-
-	"maunium.net/go/mautrix/bridge/bridgeconfig"
-
-	"maunium.net/go/mautrix/event"
-
 	"go.mau.fi/util/configupgrade"
-	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge"
+	"maunium.net/go/mautrix/bridge/bridgeconfig"
 	"maunium.net/go/mautrix/bridge/commands"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/database"
 	"go.mau.fi/mautrix-imessage/imessage"
-	_ "go.mau.fi/mautrix-imessage/imessage/bluebubbles"
-	_ "go.mau.fi/mautrix-imessage/imessage/ios"
-	_ "go.mau.fi/mautrix-imessage/imessage/mac-nosip"
-	"go.mau.fi/mautrix-imessage/ipc"
+	"go.mau.fi/mautrix-imessage/imessage/bluebubbles"
 )
 
 var (
@@ -62,17 +48,12 @@ var (
 //go:embed example-config.yaml
 var ExampleConfig string
 
-var configURL = flag.MakeFull("u", "url", "The URL to download the config file from.", "").String()
-var configOutputRedirect = flag.MakeFull("o", "output-redirect", "Whether or not to output the URL of the first redirect when downloading the config file.", "false").Bool()
-var checkPermissions = flag.MakeFull("p", "check-permissions", "Check for full disk access permissions and quit.", "false").Bool()
-
 type IMBridge struct {
 	bridge.Bridge
 	Config    *config.Config
 	DB        *database.Database
 	IM        imessage.API
 	IMHandler *iMessageHandler
-	IPC       *ipc.Processor
 
 	WebsocketHandler *WebsocketCommandHandler
 
@@ -95,20 +76,10 @@ type IMBridge struct {
 	userCacheLock sync.Mutex
 	puppets       map[string]*Puppet
 	puppetsLock   sync.Mutex
-	latestState   *imessage.BridgeStatus
-	pushKey       *imessage.PushKeyRequest
+	latestState   atomic.Pointer[imessage.BridgeStatus]
 
 	SendStatusStartTS    int64
 	sendStatusUpdateInfo bool
-	wasConnected         bool
-	hackyTestLoopStarted bool
-
-	firstConnectTime time.Time
-	noPhoneNumbers   bool
-
-	pendingHackyTestGUID     string
-	pendingHackyTestRandomID string
-	hackyTestSuccess         bool
 
 	wsOnConnectWait        sync.WaitGroup
 	syncInProgress         atomic.Bool
@@ -122,7 +93,7 @@ func (br *IMBridge) GetExampleConfig() string {
 	return ExampleConfig
 }
 
-func (br *IMBridge) GetConfigPtr() interface{} {
+func (br *IMBridge) GetConfigPtr() any {
 	br.Config = &config.Config{
 		BaseConfig: &br.Bridge.Config,
 	}
@@ -131,29 +102,29 @@ func (br *IMBridge) GetConfigPtr() interface{} {
 }
 
 func (br *IMBridge) GetIPortal(roomID id.RoomID) bridge.Portal {
-	portal := br.GetPortalByMXID(roomID)
-	if portal != nil {
+	if portal := br.GetPortalByMXID(roomID); portal != nil {
 		return portal
 	}
 	return nil
 }
 
-func (br *IMBridge) GetAllIPortals() (iportals []bridge.Portal) {
+func (br *IMBridge) GetAllIPortals() []bridge.Portal {
 	portals := br.GetAllPortals()
-	iportals = make([]bridge.Portal, len(portals))
+	iportals := make([]bridge.Portal, len(portals))
 	for i, portal := range portals {
 		iportals[i] = portal
 	}
 	return iportals
 }
 
+// waitReady blocks until Start() has finished initializing, and reports false
+// if the bridge stopped first. A bridge that never ran Init (nil ready) is
+// treated as ready.
 func (br *IMBridge) waitReady() bool {
-	if br.stop != nil {
-		select {
-		case <-br.stop:
-			return false
-		default:
-		}
+	select {
+	case <-br.stop:
+		return false
+	default:
 	}
 	if br.ready == nil {
 		return true
@@ -174,24 +145,12 @@ func (br *IMBridge) markReady() {
 	})
 }
 
-func (br *IMBridge) markStopped() {
-	br.stopOnce.Do(func() {
-		if br.stop != nil {
-			close(br.stop)
-		}
-	})
-}
-
 func (br *IMBridge) ensureUser() *User {
 	br.userOnce.Do(func() {
 		// Preserve pre-populated br.user in unit tests that construct IMBridge directly.
-		if br.user != nil {
-			return
+		if br.user == nil {
+			br.user = br.loadDBUser()
 		}
-		if br.ZLog != nil {
-			br.ZLog.Debug().Msg("Finding bridge user")
-		}
-		br.user = br.loadDBUser()
 	})
 	return br.user
 }
@@ -209,10 +168,6 @@ func (br *IMBridge) GetIUser(userID id.UserID, create bool) bridge.User {
 	}
 	br.userCacheLock.Lock()
 	defer br.userCacheLock.Unlock()
-	// Lazily initialize userCache for unit tests that skip main().
-	if br.userCache == nil {
-		br.userCache = make(map[id.UserID]*User)
-	}
 	cached, ok := br.userCache[userID]
 	if !ok {
 		if !create {
@@ -234,123 +189,45 @@ func (br *IMBridge) IsGhost(userID id.UserID) bool {
 }
 
 func (br *IMBridge) GetIGhost(userID id.UserID) bridge.Ghost {
-	puppet := br.GetPuppetByMXID(userID)
-	if puppet != nil {
+	if puppet := br.GetPuppetByMXID(userID); puppet != nil {
 		return puppet
 	}
 	return nil
 }
 
-func (br *IMBridge) CreatePrivatePortal(roomID id.RoomID, user bridge.User, ghost bridge.Ghost) {
-	// TODO implement
-}
+func (br *IMBridge) CreatePrivatePortal(id.RoomID, bridge.User, bridge.Ghost) {}
 
-func (br *IMBridge) ensureConnection() {
-	for {
-		resp, err := br.Bot.Whoami()
-		if err != nil {
-			if httpErr, ok := err.(mautrix.HTTPError); ok && httpErr.RespError != nil && httpErr.RespError.ErrCode == "M_UNKNOWN_ACCESS_TOKEN" {
-				br.Log.Fatalln("Access token invalid. Is the registration installed in your homeserver correctly?")
-				os.Exit(16)
-			}
-			br.Log.Errorfln("Failed to connect to homeserver: %v. Retrying in 10 seconds...", err)
-			time.Sleep(10 * time.Second)
-		} else if resp.UserID != br.Bot.UserID {
-			br.Log.Fatalln("Unexpected user ID in whoami call: got %s, expected %s", resp.UserID, br.Bot.UserID)
-			os.Exit(17)
-		} else {
-			break
-		}
-	}
-}
-
-func logStartupConfigWarnings(zlog *zerolog.Logger, cfg *config.Config, canConvertHEIF bool) {
-	if zlog == nil || cfg == nil {
-		return
-	}
-	if cfg.Bridge.ConvertHEIF && !canConvertHEIF {
-		zlog.Warn().
-			Str("option", "bridge.convert_heif").
-			Bool("value", true).
-			Bool("libheif_built", false).
-			Msg("convert_heif is enabled, but this binary was built without libheif; HEIC/HEIF images will be sent unconverted")
-	}
-	if cfg.IMessage.Platform == "bluebubbles" && cfg.IMessage.BlueBubblesCustomEmojiReactions {
+func logStartupConfigWarnings(zlog *zerolog.Logger, cfg *config.Config) {
+	if cfg.IMessage.BlueBubblesCustomEmojiReactions {
 		zlog.Warn().
 			Str("option", "imessage.bluebubbles_custom_emoji_reactions").
-			Bool("value", true).
 			Msg("bluebubbles_custom_emoji_reactions is enabled; older BlueBubbles servers only accept the 6 classic tapbacks on /api/v1/message/react, so verify server support before relying on custom emoji reactions")
 	}
-	if cfg.BaseConfig != nil && cfg.Homeserver.Software == bridgeconfig.SoftwareHungry {
-		if cfg.Bridge.PrivateChatPortalMeta != config.PrivateChatPortalMetaNever {
-			zlog.Warn().
-				Str("option", "bridge.private_chat_portal_meta").
-				Str("value", string(cfg.Bridge.PrivateChatPortalMeta)).
-				Str("recommended", string(config.PrivateChatPortalMetaNever)).
-				Str("homeserver_software", string(cfg.Homeserver.Software)).
-				Msg("private_chat_portal_meta is not set to never on hungryserv; setting m.room.name or m.room.avatar on DM rooms causes Beeper to display them as group chats")
-		}
-		if cfg.Bridge.SyncDirectChatList {
-			zlog.Warn().
-				Str("option", "bridge.sync_direct_chat_list").
-				Bool("value", true).
-				Bool("recommended", false).
-				Str("homeserver_software", string(cfg.Homeserver.Software)).
-				Msg("sync_direct_chat_list is enabled on hungryserv; hungryserv rejects double-puppet m.direct PUT requests with M_UNKNOWN_TOKEN")
-		}
+	if cfg.BaseConfig == nil || cfg.Homeserver.Software != bridgeconfig.SoftwareHungry {
+		return
+	}
+	if cfg.Bridge.PrivateChatPortalMeta != config.PrivateChatPortalMetaNever {
+		zlog.Warn().
+			Str("option", "bridge.private_chat_portal_meta").
+			Str("value", string(cfg.Bridge.PrivateChatPortalMeta)).
+			Msg("private_chat_portal_meta is not set to never on hungryserv; setting m.room.name or m.room.avatar on DM rooms causes Beeper to display them as group chats")
+	}
+	if cfg.Bridge.SyncDirectChatList {
+		zlog.Warn().
+			Str("option", "bridge.sync_direct_chat_list").
+			Msg("sync_direct_chat_list is enabled on hungryserv; hungryserv rejects double-puppet m.direct PUT requests with M_UNKNOWN_TOKEN")
 	}
 }
 
 func (br *IMBridge) Init() {
 	br.DB = database.New(br.Bridge.DB, br.Log.Sub("Database"))
-
-	br.initSegment()
-
-	br.IPC = ipc.NewStdioProcessor(br.Log, br.Config.IMessage.LogIPCPayloads)
-	br.IPC.SetHandler("reset-encryption", br.ipcResetEncryption)
-	br.IPC.SetHandler("ping", br.ipcPing)
-	br.IPC.SetHandler("ping-server", br.ipcPingServer)
-	br.IPC.SetHandler("stop", br.ipcStop)
-	br.IPC.SetHandler("merge-rooms", br.ipcMergeRooms)
-	br.IPC.SetHandler("split-rooms", br.ipcSplitRooms)
-	br.IPC.SetHandler("do-auto-merge", br.ipcDoAutoMerge)
-	br.IPC.SetHandler("backfill-status", br.ipcBackfillStatus)
-
-	br.Log.Debugln("Initializing iMessage connector")
 	if err := br.Config.IMessage.Validate(); err != nil {
-		br.Log.Fatalln("Invalid iMessage connector configuration:", err)
-		os.Exit(14)
+		br.ZLog.Fatal().Err(err).Msg("Invalid iMessage connector configuration")
 	}
-	logStartupConfigWarnings(br.ZLog, br.Config, CanConvertHEIF)
-	var err error
-	br.IM, err = imessage.NewAPI(br)
-	if err != nil {
-		br.Log.Fatalln("Failed to initialize iMessage connector:", err)
-		os.Exit(14)
-	}
-
-	if br.Config.IMessage.Platform == "android" {
-		br.EventProcessor.PrependHandler(event.EventEncrypted, func(evt *event.Event) {
-			go func() {
-				if !br.waitReady() {
-					return
-				}
-				br.IM.NotifyUpcomingMessage(evt.ID)
-			}()
-		})
-		br.Bridge.BeeperNetworkName = "androidsms"
-		br.Bridge.BeeperServiceName = "androidsms"
-	} else if br.Config.IMessage.Platform == "mac-nosip" || br.Config.Bridge.Backfill.OnlyBackfill {
-		br.Bridge.BeeperNetworkName = "imessage"
-		br.Bridge.BeeperServiceName = "imessagecloud"
-	} else {
-		br.Bridge.BeeperNetworkName = "imessage"
-		br.Bridge.BeeperServiceName = "imessage"
-	}
-
-	if br.Config.Bridge.Backfill.OnlyBackfill {
-		br.ProtocolName = "iMessage (Backfill)"
-	}
+	logStartupConfigWarnings(br.ZLog, br.Config)
+	br.IM = bluebubbles.New(br)
+	br.Bridge.BeeperNetworkName = "imessage"
+	br.Bridge.BeeperServiceName = "imessage"
 
 	br.IMHandler = NewiMessageHandler(br)
 	br.WebsocketHandler = NewWebsocketCommandHandler(br)
@@ -362,290 +239,49 @@ func (br *IMBridge) Init() {
 	br.RegisterCommands()
 }
 
-type PingResponse struct {
-	OK bool `json:"ok"`
-}
-
-func (br *IMBridge) GetIPC() *ipc.Processor {
-	return br.IPC
-}
-
-func (br *IMBridge) GetLog() maulogger.Logger {
-	return br.Log
-}
-
-func (br *IMBridge) GetZLog() *zerolog.Logger {
-	return br.ZLog
-}
-
-func (br *IMBridge) GetConnectorConfig() *imessage.PlatformConfig {
-	return &br.Config.IMessage
-}
-
-func (br *IMBridge) GetKV(key string) string {
-	if br == nil || br.DB == nil || br.DB.KV == nil {
-		return ""
-	}
-	return br.DB.KV.Get(key)
-}
-
-func (br *IMBridge) SetKV(key, value string) {
-	if br == nil || br.DB == nil || br.DB.KV == nil {
-		return
-	}
-	br.DB.KV.Set(key, value)
-}
-
-func (br *IMBridge) DeleteKV(key string) {
-	if br == nil || br.DB == nil || br.DB.KV == nil {
-		return
-	}
-	br.DB.KV.Delete(key)
-}
+func (br *IMBridge) GetZLog() *zerolog.Logger                     { return br.ZLog }
+func (br *IMBridge) GetConnectorConfig() *imessage.PlatformConfig { return &br.Config.IMessage }
+func (br *IMBridge) GetKV(key string) string                      { return br.DB.KV.Get(key) }
+func (br *IMBridge) SetKV(key, value string)                      { br.DB.KV.Set(key, value) }
+func (br *IMBridge) DeleteKV(key string)                          { br.DB.KV.Delete(key) }
+func (br *IMBridge) IsCaptionInMessage() bool                     { return br.Config.Bridge.CaptionInMessage }
+func (br *IMBridge) IsPeriodicSyncEnabled() bool                  { return br.Config.Bridge.PeriodicSync }
 
 func (br *IMBridge) DeleteKVPrefixOlderThan(prefix string, cutoff int64) (int64, error) {
-	if br == nil || br.DB == nil || br.DB.KV == nil {
-		return 0, nil
-	}
 	return br.DB.KV.DeletePrefixOlderThan(prefix, cutoff)
-}
-
-func (br *IMBridge) IsCaptionInMessage() bool {
-	if br == nil || br.Config == nil {
-		return false
-	}
-	return br.Config.Bridge.CaptionInMessage
-}
-
-func (br *IMBridge) IsPeriodicSyncEnabled() bool {
-	if br == nil || br.Config == nil {
-		return false
-	}
-	return br.Config.Bridge.PeriodicSync
-}
-
-func (br *IMBridge) ipcResetEncryption(_ json.RawMessage) interface{} {
-	br.Crypto.Reset(true)
-	return PingResponse{true}
-}
-
-func (br *IMBridge) ipcPing(_ json.RawMessage) interface{} {
-	return PingResponse{true}
-}
-
-type PingServerResponse struct {
-	Start  int64 `json:"start_ts"`
-	Server int64 `json:"server_ts"`
-	End    int64 `json:"end_ts"`
-}
-
-func (br *IMBridge) ipcPingServer(_ json.RawMessage) interface{} {
-	start, server, end := br.PingServer()
-	return &PingServerResponse{
-		Start:  start.UnixNano(),
-		Server: server.UnixNano(),
-		End:    end.UnixNano(),
-	}
-}
-
-type ipcMergeRequest struct {
-	GUIDs []string `json:"guids"`
-}
-
-type ipcMergeResponse struct {
-	MXID id.RoomID `json:"mxid"`
-}
-
-func (br *IMBridge) ipcMergeRooms(rawReq json.RawMessage) interface{} {
-	var req ipcMergeRequest
-	err := json.Unmarshal(rawReq, &req)
-	if err != nil {
-		return err
-	}
-	var portals []*Portal
-	for _, guid := range req.GUIDs {
-		portals = append(portals, br.GetPortalByGUID(guid))
-	}
-	if len(portals) < 2 {
-		return fmt.Errorf("must pass at least 2 portals to merge")
-	}
-	portals[0].Merge(portals[1:])
-	return ipcMergeResponse{MXID: portals[0].MXID}
-}
-
-type ipcSplitRequest struct {
-	GUID  string              `json:"guid"`
-	Parts map[string][]string `json:"parts"`
-}
-
-type ipcSplitResponse struct{}
-
-func (br *IMBridge) ipcSplitRooms(rawReq json.RawMessage) interface{} {
-	var req ipcSplitRequest
-	err := json.Unmarshal(rawReq, &req)
-	if err != nil {
-		return err
-	}
-	sourcePortal := br.GetPortalByGUID(req.GUID)
-	sourcePortal.Split(req.Parts)
-	return ipcSplitResponse{}
-}
-
-func (br *IMBridge) ipcDoAutoMerge(_ json.RawMessage) any {
-	contacts, err := br.IM.GetContactList()
-	if err != nil {
-		return fmt.Errorf("failed to get contact list: %w", err)
-	}
-	br.UpdateMerges(contacts)
-	return struct{}{}
-}
-
-func (br *IMBridge) ipcBackfillStatus(_ json.RawMessage) any {
-	return br.user.GetBackfillInfo()
-}
-
-type StartSyncRequest struct {
-	AccessToken string      `json:"access_token"`
-	DeviceID    id.DeviceID `json:"device_id"`
-	UserID      id.UserID   `json:"user_id"`
 }
 
 const BridgeStatusConnected = "CONNECTED"
 
 func (br *IMBridge) SendBridgeStatus(state imessage.BridgeStatus) {
-	br.Log.Debugfln("Sending bridge status to server: %+v", state)
 	if state.Timestamp == 0 {
 		state.Timestamp = time.Now().Unix()
 	}
 	if state.TTL == 0 {
 		state.TTL = 600
 	}
-	if len(state.Source) == 0 {
+	if state.Source == "" {
 		state.Source = "bridge"
 	}
-	if len(state.UserID) == 0 {
+	if state.UserID == "" {
 		state.UserID = br.ensureUser().MXID
 	}
-	if br.IM.Capabilities().BridgeState {
-		br.latestState = &state
-	}
-	activeNumberCountVal, ok := state.Info["active_phone_number_count"]
-	if ok {
-		br.noPhoneNumbers = int(activeNumberCountVal.(float64)) == 0
-	}
-	wasConnected := br.wasConnected
-	if state.StateEvent == BridgeStatusConnected && !wasConnected && br.firstConnectTime.IsZero() {
-		br.wasConnected = true
-		br.firstConnectTime = time.Now().UTC()
-		br.DB.KV.Set(database.KVBridgeFirstConnect, br.firstConnectTime.Format(time.RFC3339))
-	}
-	if !br.firstConnectTime.IsZero() {
-		if state.Info == nil {
-			state.Info = make(map[string]any)
-		}
-		state.Info["first_connected_time"] = br.firstConnectTime.Format(time.RFC3339)
-		if br.Config.IMessage.Platform == "mac-nosip" {
-			state.Info["warming_up"] = br.isWarmingUp()
-		}
-	}
+	br.ZLog.Debug().Any("state", state).Msg("Sending bridge status to server")
+	br.latestState.Store(&state)
 	err := br.AS.SendWebsocket(&appservice.WebsocketRequest{
 		Command: "bridge_status",
 		Data:    &state,
 	})
 	if err != nil {
-		br.Log.Warnln("Error sending bridge status:", err)
-	}
-	if br.Config.HackyStartupTest.Identifier != "" && state.StateEvent == BridgeStatusConnected && !br.Config.HackyStartupTest.EchoMode {
-		if !wasConnected {
-			go br.hackyStartupTests(true, false)
-		}
-		if !br.hackyTestLoopStarted && br.Config.HackyStartupTest.PeriodicResolve > 0 {
-			br.hackyTestLoopStarted = true
-			go br.hackyTestLoop()
-		}
-	}
-}
-
-func (br *IMBridge) sendPushKey() {
-	if br.pushKey == nil {
-		return
-	}
-	err := br.AS.RequestWebsocket(context.Background(), &appservice.WebsocketRequest{
-		Command: "push_key",
-		Data:    br.pushKey,
-	}, nil)
-	if err != nil {
-		// Don't care about websocket not connected errors, we'll retry automatically when reconnecting
-		if !errors.Is(err, appservice.ErrWebsocketNotConnected) {
-			br.Log.Warnln("Error sending push key to asmux:", err)
-		}
-	} else {
-		br.Log.Infoln("Successfully sent push key to asmux")
-	}
-}
-
-func (br *IMBridge) SetPushKey(req *imessage.PushKeyRequest) {
-	if req.PushKeyTS == 0 {
-		req.PushKeyTS = time.Now().Unix()
-	}
-	br.pushKey = req
-	go br.sendPushKey()
-}
-
-func (br *IMBridge) RequestStartSync() {
-	if !br.Config.Bridge.Encryption.Appservice ||
-		br.Config.Homeserver.Software == bridgeconfig.SoftwareHungry ||
-		br.Crypto == nil ||
-		!br.AS.HasWebsocket() {
-		return
-	}
-	resp := map[string]interface{}{}
-	br.Log.Debugln("Sending /sync start request through websocket")
-	cryptoClient := br.Crypto.Client()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	err := br.AS.RequestWebsocket(ctx, &appservice.WebsocketRequest{
-		Command:  "start_sync",
-		Deadline: 30 * time.Second,
-		Data: &StartSyncRequest{
-			AccessToken: cryptoClient.AccessToken,
-			DeviceID:    cryptoClient.DeviceID,
-			UserID:      cryptoClient.UserID,
-		},
-	}, &resp)
-	if err != nil {
-		go br.WebsocketHandler.HandleSyncProxyError(nil, err)
-	} else {
-		br.Log.Debugln("Started receiving encryption data with sync proxy:", resp)
+		br.ZLog.Warn().Err(err).Msg("Error sending bridge status")
 	}
 }
 
 func (br *IMBridge) OnWebsocketConnect() {
 	br.wsOnConnectWait.Wait()
-	if br.latestState != nil {
-		go br.SendBridgeStatus(*br.latestState)
-	} else if !br.IM.Capabilities().BridgeState {
-		go br.SendBridgeStatus(imessage.BridgeStatus{
-			StateEvent: BridgeStatusConnected,
-			RemoteID:   "unknown",
-		})
+	if state := br.latestState.Load(); state != nil {
+		go br.SendBridgeStatus(*state)
 	}
-	go br.sendPushKey()
-	br.RequestStartSync()
-}
-
-func (br *IMBridge) connectToiMessage(wg *sync.WaitGroup) {
-	err := br.IM.Start(wg.Done)
-	if err != nil {
-		br.Log.Fatalln("Error in iMessage connection:", err)
-		os.Exit(40)
-	}
-}
-
-const warmupPeriod = 2 * 24 * time.Hour
-
-func (br *IMBridge) isWarmingUp() bool {
-	return br.Config.IMessage.Platform == "mac-nosip" && br.noPhoneNumbers && !br.firstConnectTime.IsZero() && time.Since(br.firstConnectTime) < warmupPeriod
 }
 
 func (br *IMBridge) Start() {
@@ -653,75 +289,27 @@ func (br *IMBridge) Start() {
 	user := br.ensureUser()
 	user.initDoublePuppet()
 
-	// If this bridge is in OnlyBackfill mode, then only run the backfill
-	// queue and the IPC listener, and not the new message listeners.
-	if br.Config.Bridge.Backfill.OnlyBackfill {
-		br.markReady()
-		br.ZLog.Debug().Msg("Starting IPC loop")
-		go br.IPC.Loop()
-		br.user.runOnlyBackfillMode()
-		return
-	}
-
 	if br.Config.Bridge.MessageStatusEvents {
-		sendStatusStart := br.DB.KV.Get(database.KVSendStatusStart)
-		if len(sendStatusStart) > 0 {
-			br.SendStatusStartTS, _ = strconv.ParseInt(sendStatusStart, 10, 64)
-		}
+		br.SendStatusStartTS, _ = strconv.ParseInt(br.DB.KV.Get(database.KVSendStatusStart), 10, 64)
 		if br.SendStatusStartTS == 0 {
 			br.SendStatusStartTS = time.Now().UnixMilli()
 			br.DB.KV.Set(database.KVSendStatusStart, strconv.FormatInt(br.SendStatusStartTS, 10))
 			br.sendStatusUpdateInfo = true
 		}
 	}
-	br.wasConnected = br.DB.KV.Get(database.KVBridgeWasConnected) == "true"
-	if firstConnectTime := br.DB.KV.Get(database.KVBridgeFirstConnect); firstConnectTime != "" {
-		var err error
-		br.firstConnectTime, err = time.Parse(time.RFC3339, firstConnectTime)
-		if err != nil {
-			br.ZLog.Warn().Err(err).Msg("Failed to parse first connect time from database")
-		}
+
+	if err := br.IM.Start(); err != nil {
+		br.ZLog.Fatal().Err(err).Msg("Error in iMessage connection")
 	}
-
-	needsPortalFinding := br.Config.Bridge.FindPortalsIfEmpty && br.DB.Portal.Count() == 0 &&
-		br.DB.KV.Get(database.KVLookedForPortals) != "true"
-
-	var startupGroup sync.WaitGroup
-	startupGroup.Add(1)
-	br.Log.Debugln("Connecting to iMessage")
-	go br.connectToiMessage(&startupGroup)
-
-	if needsPortalFinding {
-		br.Log.Infoln("Portal database is empty, finding portals from Matrix room state")
-		err := br.FindPortalsFromMatrix()
-		if err != nil {
-			br.Log.Fatalln("Error finding portals:", err)
-			os.Exit(30)
-		}
-		br.DB.KV.Set(database.KVLookedForPortals, "true")
-		// The database was probably reset, so log out of all bridge bot devices to keep the list clean
-		// TODO this may be unsafe with appservice encryption, it would be better to just log out other devices
-		if br.Crypto != nil && br.Config.Homeserver.Software != bridgeconfig.SoftwareHungry {
-			br.Crypto.Reset(true)
-		}
-	}
-
-	br.Log.Debugln("Starting iMessage handler")
 	go br.IMHandler.Start()
-	startupGroup.Wait()
-	// Unblock Matrix event handlers only after user, double puppeting, portal
-	// recovery, and the iMessage connector are ready, but before releasing
+	// Unblock Matrix event handlers only after user, double puppeting and the
+	// iMessage connector are ready, but before releasing
 	// OnWebsocketConnect()/WaitWebsocketConnected() so a full event channel
-	// cannot block websocket request/response handling (e.g. start_sync).
+	// cannot block websocket request/response handling.
 	br.markReady()
 	br.wsOnConnectWait.Done()
 	br.WaitWebsocketConnected()
-	br.Log.Debugln("Starting IPC loop")
-	go br.IPC.Loop()
 
-	if _, asyncCaps := br.IM.(imessage.CapabilitiesReadyAPI); !asyncCaps {
-		go br.refreshRoomFeatures()
-	}
 	go func() {
 		br.StartupSync()
 		// Rebuild the bridge's m.direct entries after the startup sync has created
@@ -735,41 +323,21 @@ func (br *IMBridge) Start() {
 }
 
 func (br *IMBridge) StartupSync() {
-	resp, err := br.IM.PreStartupSyncHook()
-	if err != nil {
-		br.Log.Errorln("iMessage connector returned error in startup sync hook:", err)
-	} else if resp.SkipSync {
-		br.Log.Debugln("Skipping startup sync")
-		return
-	}
-
 	forceUpdateBridgeInfo := br.sendStatusUpdateInfo ||
 		br.DB.KV.Get(database.KVBridgeInfoVersion) != database.ExpectedBridgeInfoVersion
 	bridgeInfoUpdated := true
 	alreadySynced := make(map[string]bool)
 	for _, portal := range br.GetAllPortals() {
-		removed := portal.CleanupIfEmpty(true)
-		if !removed && len(portal.MXID) > 0 {
-			if br.Config.Bridge.DisableSMSPortals && portal.Identifier.Service == "SMS" && !portal.Identifier.IsGroup {
-				imIdentifier := portal.Identifier
-				imIdentifier.Service = "iMessage"
-				if !portal.reIDInto(imIdentifier.String(), nil, true, true) {
-					// Portal was dropped/merged, don't sync it
-					continue
-				} // else: portal was re-id'd, sync it as usual
-			} else if !br.Config.Bridge.DisableSMSPortals && portal.Identifier.Service == "iMessage" && !portal.Identifier.IsGroup && portal.LastSeenHandle != "" {
-				lastSeenHandle := imessage.ParseIdentifier(portal.LastSeenHandle)
-				if lastSeenHandle.Service == "SMS" && lastSeenHandle.LocalID == portal.Identifier.LocalID {
-					if !portal.reIDInto(portal.LastSeenHandle, nil, true, true) {
-						continue
-					}
-				}
-			}
-			portal.Sync(true)
-			alreadySynced[portal.GUID] = true
-			if forceUpdateBridgeInfo && !portal.updateBridgeInfo() {
-				bridgeInfoUpdated = false
-			}
+		if portal.CleanupIfEmpty(true) || portal.MXID == "" {
+			continue
+		}
+		if !portal.reIDForSMSPreference() {
+			continue
+		}
+		portal.Sync(true)
+		alreadySynced[portal.GUID] = true
+		if forceUpdateBridgeInfo && !portal.updateBridgeInfo() {
+			bridgeInfoUpdated = false
 		}
 	}
 	if forceUpdateBridgeInfo {
@@ -778,111 +346,99 @@ func (br *IMBridge) StartupSync() {
 		} else {
 			// Leave the stored version alone so the next start retries. Rooms that
 			// already succeeded just get the same state again.
-			br.Log.Warnln("Failed to update bridge info in some rooms, will retry on next start")
+			br.ZLog.Warn().Msg("Failed to update bridge info in some rooms, will retry on next start")
 		}
 	}
-	syncChatMaxAge := time.Duration(br.Config.Bridge.Backfill.InitialSyncMaxAge*24*60) * time.Minute
+	syncChatMaxAge := time.Duration(br.Config.Bridge.Backfill.InitialSyncMaxAge*24) * time.Hour
 	chats, err := br.IM.GetChatsWithMessagesAfter(time.Now().Add(-syncChatMaxAge))
 	if err != nil {
 		br.ZLog.Error().Err(err).Msg("Failed to get chat list to backfill")
 		return
 	}
 	for _, chat := range chats {
-		if !alreadySynced[chat.ChatGUID] {
-			alreadySynced[chat.ChatGUID] = true
-			portal := br.GetPortalByGUID(chat.ChatGUID)
-			if portal.ThreadID == "" {
-				portal.ThreadID = chat.ThreadID
-			}
-			portal.log.Infoln("Syncing portal (startup sync, new portal)")
-			portal.Sync(true)
+		if alreadySynced[chat.ChatGUID] {
+			continue
 		}
+		alreadySynced[chat.ChatGUID] = true
+		portal := br.GetPortalByGUID(chat.ChatGUID)
+		if portal.ThreadID == "" {
+			portal.ThreadID = chat.ThreadID
+		}
+		portal.log.Infoln("Syncing portal (startup sync, new portal)")
+		portal.Sync(true)
 	}
 	br.ZLog.Info().Msg("Startup sync complete")
-	br.IM.PostStartupSyncHook()
+}
+
+// reIDForSMSPreference moves a DM portal between its SMS and iMessage GUIDs to
+// match disable_sms_portals, and reports whether the portal still exists.
+func (portal *Portal) reIDForSMSPreference() bool {
+	id := portal.Identifier
+	if id.IsGroup {
+		return true
+	}
+	if portal.bridge.Config.Bridge.DisableSMSPortals && id.Service == "SMS" {
+		id.Service = "iMessage"
+		return portal.reIDInto(id.String(), nil, true, true)
+	}
+	if !portal.bridge.Config.Bridge.DisableSMSPortals && id.Service == "iMessage" && portal.LastSeenHandle != "" {
+		lastSeen := imessage.ParseIdentifier(portal.LastSeenHandle)
+		if lastSeen.Service == "SMS" && lastSeen.LocalID == id.LocalID {
+			return portal.reIDInto(portal.LastSeenHandle, nil, true, true)
+		}
+	}
+	return true
 }
 
 func (br *IMBridge) PeriodicSync() {
 	if !br.Config.Bridge.PeriodicSync {
-		br.Log.Debugln("Periodic sync is disabled")
 		return
 	}
-	br.Log.Debugln("Periodic sync is enabled")
 	for {
 		time.Sleep(time.Hour)
 		if !br.syncInProgress.CompareAndSwap(false, true) {
-			br.Log.Debugln("Skipping periodic sync because another sync is already in progress")
+			br.ZLog.Debug().Msg("Skipping periodic sync because another sync is already in progress")
 			continue
 		}
-		func() {
-			defer br.syncInProgress.Store(false)
-			br.Log.Infoln("Executing periodic chat/contact info sync")
-			if err := br.IM.RefreshContactList(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
-				br.ZLog.Warn().Err(err).Msg("Failed to refresh contact list during periodic sync")
+		br.ZLog.Info().Msg("Executing periodic chat/contact info sync")
+		if err := br.IM.RefreshContactList(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			br.ZLog.Warn().Err(err).Msg("Failed to refresh contact list during periodic sync")
+		}
+		br.syncBlueBubblesContactProfiles()
+		for _, portal := range br.GetAllPortals() {
+			if portal.MXID != "" {
+				portal.Sync(false)
 			}
-			br.syncBlueBubblesContactProfiles()
-			for _, portal := range br.GetAllPortals() {
-				if len(portal.MXID) > 0 {
-					portal.log.Infoln("Syncing portal (periodic sync, existing portal)")
-					portal.Sync(false)
-				}
-			}
-		}()
+		}
+		br.syncInProgress.Store(false)
 	}
 }
 
 func (br *IMBridge) UpdateBotProfile() {
-	br.Log.Debugln("Updating bot profile")
 	botConfig := br.Config.AppService.Bot
-
 	var err error
 	if botConfig.Avatar == "remove" {
 		err = br.Bot.SetAvatarURL(id.ContentURI{})
-	} else if len(botConfig.Avatar) > 0 && !botConfig.ParsedAvatar.IsEmpty() {
+	} else if botConfig.Avatar != "" && !botConfig.ParsedAvatar.IsEmpty() {
 		err = br.Bot.SetAvatarURL(botConfig.ParsedAvatar)
 	}
 	if err != nil {
-		br.Log.Warnln("Failed to update bot avatar:", err)
+		br.ZLog.Warn().Err(err).Msg("Failed to update bot avatar")
 	}
-
 	if botConfig.Displayname == "remove" {
 		err = br.Bot.SetDisplayName("")
-	} else if len(botConfig.Avatar) > 0 {
+	} else if botConfig.Displayname != "" {
 		err = br.Bot.SetDisplayName(botConfig.Displayname)
 	}
 	if err != nil {
-		br.Log.Warnln("Failed to update bot displayname:", err)
+		br.ZLog.Warn().Err(err).Msg("Failed to update bot displayname")
 	}
-}
-
-func (br *IMBridge) ipcStop(_ json.RawMessage) interface{} {
-	br.Stop()
-	return nil
 }
 
 func (br *IMBridge) Stop() {
-	br.markStopped()
-	br.ZLog.Debug().Msg("Stopping iMessage connector")
-	if br.Config.Bridge.Backfill.OnlyBackfill {
-		return
-	}
+	br.stopOnce.Do(func() { close(br.stop) })
 	br.IM.Stop()
 	br.IMHandler.Stop()
-}
-
-func (br *IMBridge) HandleFlags() bool {
-	if *checkPermissions {
-		checkMacPermissions()
-		return true
-	}
-	if len(*configURL) > 0 {
-		err := config.Download(*configURL, br.ConfigPath, *configOutputRedirect)
-		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "Failed to download config: %v\n", err)
-			os.Exit(2)
-		}
-	}
-	return false
 }
 
 func main() {
@@ -893,27 +449,19 @@ func main() {
 		userCache:     make(map[id.UserID]*User),
 	}
 	br.Bridge = bridge.Bridge{
-		Name: "mautrix-imessage",
-
-		URL:          "https://github.com/mautrix/imessage",
-		Description:  "A Matrix-iMessage puppeting bridge.",
-		Version:      "0.1.0",
-		ProtocolName: "iMessage",
-
-		AdditionalShortFlags: "po",
-		AdditionalLongFlags:  " [-u <url>]",
-
+		Name:            "mautrix-imessage",
+		URL:             "https://github.com/mautrix/imessage",
+		Description:     "A Matrix-iMessage puppeting bridge.",
+		Version:         "0.1.0",
+		ProtocolName:    "iMessage",
 		CryptoPickleKey: "go.mau.fi/mautrix-imessage",
-
 		ConfigUpgrader: &configupgrade.StructUpgrader{
 			SimpleUpgrader: configupgrade.SimpleUpgrader(config.DoUpgrade),
 			Blocks:         config.SpacedBlocks,
 			Base:           ExampleConfig,
 		},
-
 		Child: br,
 	}
 	br.InitVersion(Tag, Commit, BuildTime)
-
 	br.Main()
 }

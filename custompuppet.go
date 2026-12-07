@@ -130,8 +130,8 @@ func (user *User) loginWithSharedSecretToken() (string, error) {
 	}
 	req := mautrix.ReqLogin{
 		Identifier:               mautrix.UserIdentifier{Type: mautrix.IdentifierTypeUser, User: string(user.MXID)},
-		DeviceID:                 id.DeviceID(user.bridge.Config.IMessage.BridgeName()),
-		InitialDeviceDisplayName: user.bridge.Config.IMessage.BridgeName(),
+		DeviceID:                 "iMessage Bridge",
+		InitialDeviceDisplayName: "iMessage Bridge",
 	}
 	if loginSecret == "appservice" {
 		client.AccessToken = user.bridge.AS.Registration.AppToken

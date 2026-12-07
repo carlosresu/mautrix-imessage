@@ -27,7 +27,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog"
 	"github.com/sahilm/fuzzy"
-	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/imessage"
 )
@@ -113,16 +112,7 @@ type inflightMessageOp struct {
 	enqueuedAt time.Time
 }
 
-var (
-	_ imessage.API                             = (*blueBubbles)(nil)
-	_ imessage.VenturaFeatures                 = (*blueBubbles)(nil)
-	_ imessage.CustomEmojiTapbackAPI           = (*blueBubbles)(nil)
-	_ imessage.GroupCreationWithMessageAPI     = (*blueBubbles)(nil)
-	_ imessage.GroupAdminAPI                   = (*blueBubbles)(nil)
-	_ imessage.HealthAPI                       = (*blueBubbles)(nil)
-	_ imessage.CapabilitiesReadyAPI            = (*blueBubbles)(nil)
-	_ imessage.MessageOperationBridgeResultAPI = (*blueBubbles)(nil)
-)
+var _ imessage.API = (*blueBubbles)(nil)
 
 type blueBubbles struct {
 	bridge             imessage.Bridge
@@ -132,13 +122,7 @@ type blueBubbles struct {
 	wsWriteLock        sync.Mutex
 	wsReadTimeout      atomic.Int64
 	wsHandshakeTimeout time.Duration
-	messageChan        chan *imessage.Message
-	receiptChan        chan *imessage.ReadReceipt
-	typingChan         chan *imessage.TypingNotification
-	chatChan           chan *imessage.ChatInfo
-	contactChan        chan *imessage.Contact
-	messageStatusChan  chan *imessage.SendMessageStatus
-	backfillTaskChan   chan *imessage.BackfillTask
+	events             chan imessage.Event
 
 	contactsRefreshLock    sync.Mutex
 	contactsLock           sync.RWMutex
@@ -213,7 +197,7 @@ type blueBubbles struct {
 	supportsCustomEmojiTapbacks atomic.Bool
 }
 
-func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
+func New(bridge imessage.Bridge) imessage.API {
 	ctx, cancel := context.WithCancel(context.Background())
 	bb := &blueBubbles{
 		bridge: bridge,
@@ -221,13 +205,7 @@ func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
 
 		wsHandshakeTimeout: defaultWSHandshakeTimeout,
 
-		messageChan:       make(chan *imessage.Message, 256),
-		receiptChan:       make(chan *imessage.ReadReceipt, 32),
-		typingChan:        make(chan *imessage.TypingNotification, 32),
-		chatChan:          make(chan *imessage.ChatInfo, 32),
-		contactChan:       make(chan *imessage.Contact, 2048),
-		messageStatusChan: make(chan *imessage.SendMessageStatus, 32),
-		backfillTaskChan:  make(chan *imessage.BackfillTask, 32),
+		events: make(chan imessage.Event, 256),
 
 		contactRefreshInterval: defaultContactRefreshInterval,
 		lastEdited:             make(map[string]int64),
@@ -259,11 +237,7 @@ func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
 	}
 	bb.wsReadTimeout.Store(int64(defaultWSReadTimeout))
 	bb.supportsCustomEmojiTapbacks.Store(bb.customEmojiTapbacksConfigured())
-	return bb, nil
-}
-
-func init() {
-	imessage.Implementations["bluebubbles"] = NewBlueBubblesConnector
+	return bb
 }
 
 func (bb *blueBubbles) context() context.Context {
@@ -446,24 +420,17 @@ func serverVersionAtLeast(serverVersion, minVersion string) bool {
 	return compareSemverPrerelease(got.prerelease, want.prerelease) >= 0
 }
 
-func (bb *blueBubbles) CapabilitiesKnown() bool {
-	bb.healthMu.RLock()
-	known := bb.hasServerInfo
-	bb.healthMu.RUnlock()
-	return known
-}
-
 func (bb *blueBubbles) applyServerInfo(info ServerInfo) {
 	bb.healthMu.Lock()
 	hadServerInfo := bb.hasServerInfo
-	prevCaps := bb.Capabilities()
+	prevCaps := bb.capabilities(hadServerInfo)
 	bb.usingPrivateAPI.Store(info.PrivateAPI)
 	bb.supportsCustomEmojiTapbacks.Store(
 		bb.customEmojiTapbacksConfigured() || serverVersionAtLeast(info.ServerVersion, minCustomEmojiTapbacksServerVersion),
 	)
 	bb.serverInfo = info
 	bb.hasServerInfo = true
-	newCaps := bb.Capabilities()
+	newCaps := bb.capabilities(true)
 	bb.healthMu.Unlock()
 
 	if info.PrivateAPI && info.HelperConnected != nil && !*info.HelperConnected {
@@ -473,14 +440,12 @@ func (bb *blueBubbles) applyServerInfo(info ServerInfo) {
 			Msg("BlueBubbles reports Private API enabled, but helper_connected is false; Private API actions may fail until the helper reconnects to Messages.app")
 	}
 	if !hadServerInfo || newCaps != prevCaps {
-		if listener, ok := bb.bridge.(imessage.CapabilitiesListener); ok && listener != nil {
-			go listener.OnCapabilitiesChanged()
-		}
+		go bb.bridge.OnCapabilitiesChanged()
 	}
 }
 
-func (bb *blueBubbles) GetHealth() *imessage.ConnectorHealth {
-	health := &imessage.ConnectorHealth{
+func (bb *blueBubbles) Health() imessage.ConnectorHealth {
+	health := imessage.ConnectorHealth{
 		WSConnected:    bb.wsConnected.Load(),
 		ReconnectCount: bb.reconnectCount.Load(),
 	}
@@ -524,7 +489,7 @@ func (bb *blueBubbles) GetHealth() *imessage.ConnectorHealth {
 	return health
 }
 
-func (bb *blueBubbles) Start(readyCallback func()) error {
+func (bb *blueBubbles) Start() error {
 	bb.log.Trace().Msg("Start")
 
 	bb.ctxMu.Lock()
@@ -562,14 +527,11 @@ func (bb *blueBubbles) Start(readyCallback func()) error {
 	// Skip the connector's own hourly contact refresh ticker when bridge-level
 	// PeriodicSync is enabled, since PeriodicSync already calls
 	// RefreshContactList() and reconciles contact profiles on the same cadence.
-	if cfg, ok := bb.bridge.(imessage.PeriodicSyncConfig); !ok || !cfg.IsPeriodicSyncEnabled() {
+	if !bb.bridge.IsPeriodicSyncEnabled() {
 		go bb.contactRefreshLoop()
 	}
 	go bb.editKVCleanupLoop()
 	go bb.readReceiptLoop()
-
-	// Notify main this API is fully loaded
-	readyCallback()
 
 	return nil
 }
@@ -606,9 +568,7 @@ func (bb *blueBubbles) contactRefreshLoop() {
 			if bb.context().Err() != nil {
 				return
 			}
-			if listener, ok := bb.bridge.(imessage.ContactsRefreshedListener); ok && listener != nil {
-				listener.OnContactsRefreshed()
-			}
+			bb.bridge.OnContactsRefreshed()
 		}
 	}
 }
@@ -628,10 +588,7 @@ func (bb *blueBubbles) pruneExpiredEditTimestamps(now time.Time) {
 	}
 	bb.editedLock.Unlock()
 
-	kv, ok := bb.bridge.(imessage.KVStore)
-	if !ok || kv == nil {
-		return
-	}
+	kv := bb.bridge
 	deleted, err := kv.DeleteKVPrefixOlderThan(kvEditedPrefix, cutoffMs)
 	if err != nil {
 		bb.log.Warn().Err(err).Int64("cutoffMs", cutoffMs).Msg("Failed to prune expired persisted BlueBubbles edit timestamps")
@@ -1254,10 +1211,7 @@ func (bb *blueBubbles) stopListening() {
 }
 
 func (bb *blueBubbles) getPersistedEditTS(guid string) int64 {
-	kv, ok := bb.bridge.(imessage.KVStore)
-	if !ok || kv == nil {
-		return 0
-	}
+	kv := bb.bridge
 	raw := kv.GetKV(kvEditedPrefix + guid)
 	if raw == "" {
 		return 0
@@ -1270,18 +1224,12 @@ func (bb *blueBubbles) getPersistedEditTS(guid string) int64 {
 }
 
 func (bb *blueBubbles) persistEditTS(guid string, dateEdited int64) {
-	kv, ok := bb.bridge.(imessage.KVStore)
-	if !ok || kv == nil {
-		return
-	}
+	kv := bb.bridge
 	kv.SetKV(kvEditedPrefix+guid, strconv.FormatInt(dateEdited, 10))
 }
 
 func (bb *blueBubbles) deletePersistedEditTS(guid string) {
-	kv, ok := bb.bridge.(imessage.KVStore)
-	if !ok || kv == nil {
-		return
-	}
+	kv := bb.bridge
 	kv.DeleteKV(kvEditedPrefix + guid)
 }
 
@@ -1289,7 +1237,7 @@ func (bb *blueBubbles) shouldDownloadEditAttachments(attachmentCount int) bool {
 	if attachmentCount == 0 || attachmentCount > 1 {
 		return false
 	}
-	if cfg, ok := bb.bridge.(imessage.CaptionConfig); ok && cfg != nil && !cfg.IsCaptionInMessage() {
+	if !bb.bridge.IsCaptionInMessage() {
 		return false
 	}
 	return true
@@ -1573,7 +1521,7 @@ func (bb *blueBubbles) enqueueIncomingMessage(msg *imessage.Message, kind inflig
 	}
 	if blockUntilCtx {
 		select {
-		case bb.messageChan <- msg:
+		case bb.events <- msg:
 			return true, nil
 		case <-bb.context().Done():
 			bb.cancelInflightOp(msg.GUID, opID)
@@ -1582,7 +1530,7 @@ func (bb *blueBubbles) enqueueIncomingMessage(msg *imessage.Message, kind inflig
 		}
 	}
 	select {
-	case bb.messageChan <- msg:
+	case bb.events <- msg:
 		return true, nil
 	default:
 		bb.cancelInflightOp(msg.GUID, opID)
@@ -1768,7 +1716,7 @@ func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) 
 		return nil // the regular message channel should handle edits and unsends updates
 	} else if message.IsRead {
 		select {
-		case bb.receiptChan <- &imessage.ReadReceipt{
+		case bb.events <- &imessage.ReadReceipt{
 			SenderGUID: message.ChatGUID,
 			IsFromMe:   !message.IsFromMe,
 			ChatGUID:   message.ChatGUID,
@@ -1780,7 +1728,7 @@ func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) 
 		}
 	} else if message.IsDelivered {
 		select {
-		case bb.messageStatusChan <- &imessage.SendMessageStatus{
+		case bb.events <- &imessage.SendMessageStatus{
 			GUID:     message.GUID,
 			ChatGUID: message.ChatGUID,
 			Status:   "delivered",
@@ -1818,7 +1766,7 @@ func (bb *blueBubbles) handleMessageSendError(rawMessage json.RawMessage) (err e
 	}
 
 	select {
-	case bb.messageStatusChan <- &imessage.SendMessageStatus{
+	case bb.events <- &imessage.SendMessageStatus{
 		GUID:       data.GUID,
 		ChatGUID:   chatGUID,
 		Status:     "failed",
@@ -1879,7 +1827,7 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 	if !message.IsRetracted {
 		if message.IsRead {
 			select {
-			case bb.receiptChan <- &imessage.ReadReceipt{
+			case bb.events <- &imessage.ReadReceipt{
 				SenderGUID: message.ChatGUID,
 				IsFromMe:   !message.IsFromMe,
 				ChatGUID:   message.ChatGUID,
@@ -1891,7 +1839,7 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 			}
 		} else if message.IsDelivered {
 			select {
-			case bb.messageStatusChan <- &imessage.SendMessageStatus{
+			case bb.events <- &imessage.SendMessageStatus{
 				GUID:     message.GUID,
 				ChatGUID: message.ChatGUID,
 				Status:   "delivered",
@@ -1964,7 +1912,7 @@ func (bb *blueBubbles) chatRoomUpdate(rawMessage json.RawMessage, eventName stri
 	}
 
 	select {
-	case bb.chatChan <- chat:
+	case bb.events <- chat:
 	default:
 		bb.log.Warn().Msg("Incoming chat buffer is full")
 	}
@@ -2010,7 +1958,7 @@ func (bb *blueBubbles) handleChatReadStatusChanged(data json.RawMessage) (err er
 	}
 
 	select {
-	case bb.receiptChan <- &receipt:
+	case bb.events <- &receipt:
 	default:
 		bb.log.Warn().Msg("Incoming receipt buffer is full")
 	}
@@ -2032,7 +1980,7 @@ func (bb *blueBubbles) handleTypingIndicator(data json.RawMessage) (err error) {
 	}
 
 	select {
-	case bb.typingChan <- &notif:
+	case bb.events <- &notif:
 	default:
 		bb.log.Warn().Msg("Incoming typing notification buffer is full")
 	}
@@ -2146,8 +2094,8 @@ func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Messag
 	return reverseList(resp)
 }
 
-func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time, backfillID string) (resp []*imessage.Message, err error) {
-	bb.log.Trace().Str("chatID", chatID).Time("minDate", minDate).Str("backfillID", backfillID).Msg("GetMessagesSinceDate")
+func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) (resp []*imessage.Message, err error) {
+	bb.log.Trace().Str("chatID", chatID).Time("minDate", minDate).Msg("GetMessagesSinceDate")
 
 	after := minDate.UnixNano() / int64(time.Millisecond)
 	request := MessageQueryRequest{
@@ -2161,7 +2109,7 @@ func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time, ba
 
 	messages, err := bb.queryChatMessages(request, []Message{}, true)
 	if err != nil {
-		bb.log.Error().Err(err).Interface("request", request).Str("chatID", chatID).Time("minDate", minDate).Str("backfillID", backfillID).Str("search", "GetMessagesSinceDate").Msg("Failed to query chat Messages")
+		bb.log.Error().Err(err).Interface("request", request).Str("chatID", chatID).Time("minDate", minDate).Str("search", "GetMessagesSinceDate").Msg("Failed to query chat Messages")
 		return nil, err
 	}
 
@@ -2221,8 +2169,8 @@ func (bb *blueBubbles) GetMessagesBeforeWithLimit(chatID string, before time.Tim
 	return bb.convertChatQueryMessages(chatID, messages), nil
 }
 
-func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int, backfillID string) (resp []*imessage.Message, err error) {
-	bb.log.Trace().Str("chatID", chatID).Int("limit", limit).Str("backfillID", backfillID).Msg("GetMessagesWithLimit")
+func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) (resp []*imessage.Message, err error) {
+	bb.log.Trace().Str("chatID", chatID).Int("limit", limit).Msg("GetMessagesWithLimit")
 
 	queryLimit := limit
 	if queryLimit > 1000 {
@@ -2240,7 +2188,7 @@ func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int, backfillID
 
 	messages, err := bb.queryChatMessages(request, []Message{}, false)
 	if err != nil {
-		bb.log.Error().Err(err).Interface("request", request).Str("chatID", chatID).Int("limit", limit).Str("backfillID", backfillID).Str("search", "GetMessagesWithLimit").Msg("Failed to query chat Messages")
+		bb.log.Error().Err(err).Interface("request", request).Str("chatID", chatID).Int("limit", limit).Str("search", "GetMessagesWithLimit").Msg("Failed to query chat Messages")
 		return nil, err
 	}
 
@@ -2296,10 +2244,6 @@ func (bb *blueBubbles) GetMessage(guid string) (resp *imessage.Message, err erro
 	}
 
 	return resp, nil
-}
-
-func (bb *blueBubbles) queryChats(query ChatQueryRequest, allResults []Chat) ([]Chat, error) {
-	return bb.queryChatsWithStop(query, allResults, 0)
 }
 
 func (bb *blueBubbles) queryChatsWithStop(query ChatQueryRequest, allResults []Chat, stopBeforeCreatedMs int64) ([]Chat, error) {
@@ -2599,18 +2543,18 @@ func (bb *blueBubbles) getChatInfo(chatID string) (*ChatResponse, error) {
 	return &chatResponse, nil
 }
 
-func (bb *blueBubbles) GetChatInfo(chatID, threadID string) (*imessage.ChatInfo, error) {
-	bb.log.Trace().Str("chatID", chatID).Str("threadID", threadID).Msg("GetChatInfo")
+func (bb *blueBubbles) GetChatInfo(chatID string) (*imessage.ChatInfo, error) {
+	bb.log.Trace().Str("chatID", chatID).Msg("GetChatInfo")
 
 	chatResponse, err := bb.getChatInfo(chatID)
 	if err != nil {
-		bb.log.Error().Err(err).Str("chatID", chatID).Str("threadID", threadID).Msg("Failed to fetch chat info")
+		bb.log.Error().Err(err).Str("chatID", chatID).Msg("Failed to fetch chat info")
 		return nil, err
 	}
 
 	chatInfo, err := bb.convertBBChatToiMessageChat(*chatResponse.Data)
 	if err != nil {
-		bb.log.Error().Err(err).Str("chatID", chatID).Str("threadID", threadID).Msg("Failed to convert chat info")
+		bb.log.Error().Err(err).Str("chatID", chatID).Msg("Failed to convert chat info")
 		return nil, err
 	}
 
@@ -2647,32 +2591,8 @@ func (bb *blueBubbles) GetGroupAvatar(chatID string) (*imessage.Attachment, erro
 }
 
 // These functions all provide "channels" to allow concurrent processing in the bridge
-func (bb *blueBubbles) MessageChan() <-chan *imessage.Message {
-	return bb.messageChan
-}
-
-func (bb *blueBubbles) ReadReceiptChan() <-chan *imessage.ReadReceipt {
-	return bb.receiptChan
-}
-
-func (bb *blueBubbles) TypingNotificationChan() <-chan *imessage.TypingNotification {
-	return bb.typingChan
-}
-
-func (bb *blueBubbles) ChatChan() <-chan *imessage.ChatInfo {
-	return bb.chatChan
-}
-
-func (bb *blueBubbles) ContactChan() <-chan *imessage.Contact {
-	return bb.contactChan
-}
-
-func (bb *blueBubbles) MessageStatusChan() <-chan *imessage.SendMessageStatus {
-	return bb.messageStatusChan
-}
-
-func (bb *blueBubbles) BackfillTaskChan() <-chan *imessage.BackfillTask {
-	return bb.backfillTaskChan
+func (bb *blueBubbles) Events() <-chan imessage.Event {
+	return bb.events
 }
 
 func buildSendResponse(chatID string, msg Message) *imessage.SendResponse {
@@ -2692,8 +2612,8 @@ func buildSendResponse(chatID string, msg Message) *imessage.SendResponse {
 	}
 }
 
-func (bb *blueBubbles) SendMessage(chatID, text string, replyTo string, replyToPart int, richLink *imessage.RichLink, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
-	bb.log.Trace().Str("chatID", chatID).Str("text", text).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Any("richLink", richLink).Interface("metadata", metadata).Msg("SendMessage")
+func (bb *blueBubbles) SendMessage(chatID, text string, replyTo string, replyToPart int, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+	bb.log.Trace().Str("chatID", chatID).Str("text", text).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Interface("metadata", metadata).Msg("SendMessage")
 
 	privateAPI := bb.usingPrivateAPI.Load()
 	var method string
@@ -2902,16 +2822,12 @@ func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string
 	}
 
 	if !privateAPI && text != "" {
-		if _, err := bb.SendMessage(chatID, text, replyTo, replyToPart, nil, nil); err != nil {
+		if _, err := bb.SendMessage(chatID, text, replyTo, replyToPart, nil); err != nil {
 			bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to send caption text after attachment")
 		}
 	}
 
 	return buildSendResponse(chatID, response.Data), nil
-}
-
-func (bb *blueBubbles) SendFileCleanup(sendFileDir string) {
-	_ = os.RemoveAll(sendFileDir)
 }
 
 func (bb *blueBubbles) sendReaction(chatID, targetGUID string, targetPart int, reaction string, remove bool) (*imessage.SendResponse, error) {
@@ -3296,22 +3212,12 @@ func (bb *blueBubbles) lookupExistingAnyChat(address string) string {
 	return ""
 }
 
-func (bb *blueBubbles) PrepareDM(guid string) error {
-	bb.log.Trace().Str("guid", guid).Msg("PrepareDM")
-	return nil
-}
-
-func (bb *blueBubbles) CreateGroup(users []string) (*imessage.CreateGroupResponse, error) {
-	bb.log.Trace().Interface("users", users).Msg("CreateGroup")
-	return nil, fmt.Errorf("%w: BlueBubbles requires a non-empty initial message to create a group chat", errors.ErrUnsupported)
-}
-
 func isCarrierGroupService(service string) bool {
 	return strings.EqualFold(service, "SMS") || strings.EqualFold(service, "RCS")
 }
 
-func (bb *blueBubbles) CreateGroupWithMessage(users []string, initialMessage string) (*imessage.CreateGroupResponse, error) {
-	bb.log.Trace().Interface("users", users).Msg("CreateGroupWithMessage")
+func (bb *blueBubbles) CreateGroup(users []string, initialMessage string) (*imessage.CreateGroupResponse, error) {
+	bb.log.Trace().Interface("users", users).Msg("CreateGroup")
 
 	if !bb.usingPrivateAPI.Load() {
 		bb.log.Warn().Interface("users", users).Msg("The private-api isn't enabled in BlueBubbles, can't create group")
@@ -4421,24 +4327,6 @@ func reverseList(input []*imessage.Message) []*imessage.Message {
 	return reversed
 }
 
-func containsString(slice []string, str string) bool {
-	for _, s := range slice {
-		if s == str {
-			return true
-		}
-	}
-	return false
-}
-
-func containsInt(slice []int, num int) bool {
-	for _, n := range slice {
-		if n == num {
-			return true
-		}
-	}
-	return false
-}
-
 func numericOnly(s string) string {
 	var result strings.Builder
 	for _, char := range s {
@@ -4546,7 +4434,7 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbac
 	}
 }
 
-func (bb *blueBubbles) SendMessageOperationBridgeResult(msg *imessage.Message, eventID id.EventID, success bool) {
+func (bb *blueBubbles) MessageBridged(msg *imessage.Message, success bool) {
 	if msg == nil || msg.GUID == "" {
 		return
 	}
@@ -4561,41 +4449,18 @@ func (bb *blueBubbles) SendMessageOperationBridgeResult(msg *imessage.Message, e
 	bb.completeInflightOp(msg.GUID, msg.BridgeOperationID, fallbackKind, fallbackEditTS, success)
 }
 
-func (bb *blueBubbles) SendMessageBridgeResult(chatID, messageID string, eventID id.EventID, success bool) {
-	bb.completeInflightOp(messageID, 0, inflightOpMessage, 0, success)
-}
-func (bb *blueBubbles) SendBackfillResult(chatID, backfillID string, success bool, idMap map[string][]id.EventID) {
-}
-func (bb *blueBubbles) SendChatBridgeResult(guid string, mxid id.RoomID) {
-}
-func (bb *blueBubbles) NotifyUpcomingMessage(eventID id.EventID) {
-}
-func (bb *blueBubbles) PreStartupSyncHook() (resp imessage.StartupSyncHookResponse, err error) {
-	return imessage.StartupSyncHookResponse{
-		SkipSync: false,
-	}, nil
-}
-func (bb *blueBubbles) PostStartupSyncHook() {
+func (bb *blueBubbles) Capabilities() imessage.Capabilities {
+	bb.healthMu.RLock()
+	known := bb.hasServerInfo
+	bb.healthMu.RUnlock()
+	return bb.capabilities(known)
 }
 
-func (bb *blueBubbles) Capabilities() imessage.ConnectorCapabilities {
+func (bb *blueBubbles) capabilities(known bool) imessage.Capabilities {
 	privateAPI := bb.usingPrivateAPI.Load()
-	return imessage.ConnectorCapabilities{
-		MessageSendResponses:     true,
-		SendTapbacks:             privateAPI,
-		SendCustomEmojiTapbacks:  privateAPI && bb.supportsCustomEmojiTapbacks.Load(),
-		SendReplies:              privateAPI,
-		UnsendMessages:           privateAPI,
-		EditMessages:             privateAPI,
-		GroupAdmin:               privateAPI,
-		SendReadReceipts:         privateAPI,
-		SendTypingNotifications:  privateAPI,
-		SendCaptions:             true,
-		BridgeState:              true,
-		MessageStatusCheckpoints: false,
-		DeliveredStatus:          privateAPI,
-		ContactChatMerging:       false,
-		RichLinks:                false,
-		ChatBridgeResult:         false,
+	return imessage.Capabilities{
+		Known:               known,
+		PrivateAPI:          privateAPI,
+		CustomEmojiTapbacks: privateAPI && bb.supportsCustomEmojiTapbacks.Load(),
 	}
 }
