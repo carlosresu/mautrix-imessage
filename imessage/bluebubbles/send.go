@@ -113,9 +113,9 @@ func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int) 
 		return nil, errors.New("unsend target GUID is empty")
 	}
 
-	// Expect the empty-edit echo before the POST: on macOS versions that unsend
-	// by editing to empty (date_retracted == 0), the updated-message event can
-	// arrive before the HTTP response or the response may omit dateEdited.
+	// Expect the echo (a retraction, or an empty edit on some macOS versions)
+	// before the POST: the updated-message event can arrive before the HTTP
+	// response.
 	bb.echoes.expect("unsend:"+targetGUID, "")
 	msg, err := bb.postSend("unsend message", apiRequest{
 		path: "/api/v1/message/" + targetGUID + "/unsend",
@@ -125,12 +125,10 @@ func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int) 
 		bb.echoes.forget("unsend:"+targetGUID, "")
 		return nil, err
 	}
-	// A retraction echoes as a retraction, not an empty edit. An empty-edit
-	// echo stays expected until it arrives (live or in catch-up) or expires.
-	if msg.DateRetracted != 0 {
-		bb.echoes.forget("unsend:"+targetGUID, "")
-	}
+	// Record the unsend before forgetting the pending echo, so no echo slips
+	// between the two. The durable record suppresses every later echo.
 	bb.noteOwnUnsend(targetGUID)
+	bb.echoes.forget("unsend:"+targetGUID, "")
 	return buildSendResponse(chatID, msg), nil
 }
 

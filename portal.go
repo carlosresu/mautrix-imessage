@@ -2539,33 +2539,38 @@ func (portal *Portal) convertiMessage(msg *imessage.Text, intent *appservice.Int
 	return parts
 }
 
-// convertEditediMessage converts msg to a single Matrix edit of dbMessage,
-// or returns nil if it can't be one.
-func (portal *Portal) convertEditediMessage(msg *imessage.Edit, dbMessage *database.Message, intent *appservice.IntentAPI) []*ConvertedMessage {
+// convertEditediMessage converts msg to a single Matrix edit of dbMessage.
+// It returns nil if the edit can never be one (e.g. no stored caption part),
+// and an error if it can't be one now but may be on a replay.
+func (portal *Portal) convertEditediMessage(msg *imessage.Edit, dbMessage *database.Message, intent *appservice.IntentAPI) ([]*ConvertedMessage, error) {
 	// When attachments and caption are bridged as separate events (caption_in_message: false,
 	// or 2+ attachments), target only the stored caption event instead of re-uploading media.
 	isSingleCombinedCaption := len(msg.Attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage
 	if len(msg.Attachments) > 0 && !isSingleCombinedCaption {
 		text := portal.convertIMText(msg.GUID, &msg.MessageContent)
 		if text == nil {
-			return nil
+			return nil, nil
 		}
 		captionMsg := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, len(msg.Attachments))
 		if captionMsg == nil {
 			portal.log.Debugfln("Skipping edit for %s: no stored caption part at index %d", msg.GUID, len(msg.Attachments))
-			return nil
+			return nil, nil
 		}
 		text.Content.SetEdit(captionMsg.MXID)
-		return []*ConvertedMessage{text}
+		return []*ConvertedMessage{text}, nil
 	}
 
 	parts := portal.convertContent(msg.GUID, &msg.MessageContent, false, intent)
-	if len(parts) == 1 {
+	if isSingleCombinedCaption && parts[0].Content.MsgType == event.MsgNotice {
+		// The attachment failed to download, read or upload, which may work
+		// on a replay.
+		return nil, fmt.Errorf("attachment failed: %s", parts[0].Content.Body)
+	} else if len(parts) == 1 {
 		parts[0].Content.SetEdit(dbMessage.MXID)
-		return parts
+		return parts, nil
 	}
 	portal.log.Warnfln("Skipping edit for %s: converted into %d parts instead of 1", msg.GUID, len(parts))
-	return nil
+	return nil, nil
 }
 
 // sendParts sends converted parts of message guid. If dbMessage is set, it
@@ -2719,12 +2724,14 @@ func (portal *Portal) handleIMText(msg *imessage.Text) {
 		portal.log.Warnfln("iMessage %s doesn't contain any attachments nor text", msg.GUID)
 		return
 	}
-	portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, dbMessage)
+	allSent := portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, dbMessage)
 	if dbMessage.MXID == "" {
 		portal.log.Debugfln("Unhandled message %s", msg.GUID)
 		return
 	}
-	if msg.EditedAt > 0 {
+	// Record the edit only if every part is on Matrix. Otherwise a later
+	// edit, which replaces just one part, can still be bridged.
+	if allSent && msg.EditedAt > 0 {
 		portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)
 	}
 	portal.finishNewMessage(&msg.MessageHeader, dbMessage.MXID)
@@ -2745,9 +2752,13 @@ func (portal *Portal) handleIMEdit(msg *imessage.Edit) {
 	}
 	// An own edit while double puppeting is off is dropped on purpose.
 	if intent := portal.getIntentForMessage(&msg.MessageHeader); intent != nil {
-		// An edit that can't be converted (e.g. no stored caption part) is
-		// skipped for good, so it isn't retried on every replay.
-		parts := portal.convertEditediMessage(msg, dbMessage, intent)
+		// An edit that can never be converted (e.g. no stored caption part)
+		// is skipped for good, so it isn't retried on every replay.
+		parts, err := portal.convertEditediMessage(msg, dbMessage, intent)
+		if err != nil {
+			portal.log.Warnfln("Failed to convert edit of %s, will retry on replay: %v", msg.GUID, err)
+			return
+		}
 		if !portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, nil) {
 			return
 		}

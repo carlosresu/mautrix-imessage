@@ -264,7 +264,7 @@ func (bb *blueBubbles) noteOwnUnsend(guid string) {
 
 // isOwnUnsend reports whether unsend raw echoes an unsend made from Matrix.
 func (bb *blueBubbles) isOwnUnsend(raw Message) bool {
-	if isEmptyEditedMessage(raw) && bb.echoes.consume("unsend:"+raw.GUID, "") {
+	if bb.echoes.consume("unsend:"+raw.GUID, "") {
 		return true
 	}
 	return bb.bridge.GetKV(ownUnsendKey(raw.GUID)) != ""

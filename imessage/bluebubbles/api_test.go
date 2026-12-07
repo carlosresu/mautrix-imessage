@@ -3777,6 +3777,16 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 					Chats:       []Chat{{GUID: chatGUID}},
 				},
 			})
+		case "/api/v1/message/msg-retract-early/unsend":
+			// A plain retraction whose echo arrives before the HTTP response.
+			earlyEcho := json.RawMessage(fmt.Sprintf(`{"guid":"msg-retract-early","isFromMe":true,"text":"","dateCreated":%d,"dateRetracted":%d,"chats":[{"guid":%q}]}`, baseMs, unsend4TS, chatGUID))
+			if err := bb.handleEvent(MessageUpdated, earlyEcho); err != nil {
+				t.Errorf("early retraction echo failed: %v", err)
+			}
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
+				Status: 200,
+				Data:   Message{GUID: "msg-retract-early", DateCreated: baseMs, DateRetracted: unsend4TS, IsFromMe: true, Chats: []Chat{{GUID: chatGUID}}},
+			})
 		case "/api/v1/message/msg-unsend-fail/unsend":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"status":500,"message":"unsend failed"}`))
@@ -3828,6 +3838,11 @@ func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
 	echo3 := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-stale-resp","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":%q}]}`, baseMs, unsend3TS, chatGUID))
 	if err := bb.handleEvent(MessageUpdated, echo3); err != nil {
 		t.Fatalf("handleEvent echo3 failed: %v", err)
+	}
+
+	// Case 3b: a retraction echo that arrives before the HTTP response.
+	if _, err := bb.UnsendMessage(chatGUID, "msg-retract-early", 0); err != nil {
+		t.Fatalf("UnsendMessage retract-early failed: %v", err)
 	}
 
 	select {

@@ -164,6 +164,9 @@ func (imh *iMessageHandler) handleStoppedPortalMessage(portal *Portal, msg imess
 
 func (imh *iMessageHandler) enqueueInRedirectTarget(target *Portal, msg imessage.Message) bool {
 	if len(target.MXID) == 0 {
+		if !startsRoom(msg) {
+			return false
+		}
 		if err := target.CreateMatrixRoom(nil, nil); err != nil {
 			imh.log.Warnfln("Failed to create Matrix room for redirect target %s: %v", target.GUID, err)
 			return false

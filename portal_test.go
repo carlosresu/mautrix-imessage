@@ -104,8 +104,8 @@ func TestConvertEditedMultipartCaptionTargetsStoredCaptionOnly(t *testing.T) {
 	}
 
 	lastRow := db.Message.GetLastByGUID(dbPortal.GUID, editedMsg.GUID)
-	parts := portal.convertEditediMessage(editedMsg, lastRow, nil)
-	if len(parts) != 1 {
+	parts, err := portal.convertEditediMessage(editedMsg, lastRow, nil)
+	if err != nil || len(parts) != 1 {
 		t.Fatalf("expected exactly 1 edit event (no duplicate media), got %d", len(parts))
 	}
 	content := parts[0].Content
@@ -3908,9 +3908,11 @@ type redirectTestRecorder struct {
 	}
 	// edits holds the body of each m.replace event, in order.
 	edits []string
-	// failSends and failRedactions make the homeserver reject those requests.
+	// failSends and failRedactions make the homeserver reject those
+	// requests; failBody rejects only messages with that body.
 	failSends      bool
 	failRedactions bool
+	failBody       string
 	nextEvtID      int
 }
 
@@ -3989,7 +3991,20 @@ func newRedirectTestBridge(t *testing.T, dbName string, rooms ...id.RoomID) (*IM
 			rec.mu.Lock()
 			isSend := strings.Contains(r.URL.Path, "/send/m.room.message/")
 			isRedact := strings.Contains(r.URL.Path, "/redact/")
-			if (isSend && rec.failSends) || (isRedact && rec.failRedactions) {
+			var body struct {
+				Body      string `json:"body"`
+				RelatesTo struct {
+					Type string `json:"rel_type"`
+				} `json:"m.relates_to"`
+				NewContent struct {
+					Body string `json:"body"`
+				} `json:"m.new_content"`
+			}
+			if isSend {
+				_ = json.NewDecoder(r.Body).Decode(&body)
+			}
+			failSend := isSend && (rec.failSends || (rec.failBody != "" && body.Body == rec.failBody))
+			if failSend || (isRedact && rec.failRedactions) {
 				rec.mu.Unlock()
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"rejected"}`))
@@ -4008,15 +4023,6 @@ func newRedirectTestBridge(t *testing.T, dbName string, rooms ...id.RoomID) (*IM
 					eventID string
 				}{room, relID})
 			case isSend:
-				var body struct {
-					RelatesTo struct {
-						Type string `json:"rel_type"`
-					} `json:"m.relates_to"`
-					NewContent struct {
-						Body string `json:"body"`
-					} `json:"m.new_content"`
-				}
-				_ = json.NewDecoder(r.Body).Decode(&body)
 				if body.RelatesTo.Type == string(event.RelReplace) {
 					rec.edits = append(rec.edits, body.NewContent.Body)
 				} else {
@@ -4635,6 +4641,63 @@ func TestRoutingDoesNotCreateRoomsForMessageReferences(t *testing.T) {
 	imh.handleMessage(&imessage.Text{MessageHeader: hdr, MessageContent: imessage.MessageContent{Body: "hi"}}, false)
 	if probe.lookups.Load() == 0 {
 		t.Fatal("expected a new message to try to create the room")
+	}
+}
+
+// An edit's time is recorded only once the edit is fully on Matrix, so an edit
+// that failed for a reason that may pass is retried on a replay.
+func TestHandleiMessagePartialEditFailuresAreRetried(t *testing.T) {
+	roomID := id.RoomID("!edit-partial:example.com")
+	br, _, rec, makeIntent := newRedirectTestBridge(t, "edit_partial_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100011")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100011")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+	sender := imessage.Identifier{LocalID: "+15557100011", Service: "iMessage"}
+	failed := func() []imessage.Attachment {
+		return []imessage.Attachment{&imessage.FailedDownload{FileName: "photo.jpg", Err: "timeout"}}
+	}
+
+	// 1. A message bridged as attachment + caption, edited before it was
+	// first bridged: if the caption part fails, the edit isn't recorded.
+	rec.mu.Lock()
+	rec.failBody = "caption"
+	rec.mu.Unlock()
+	portal.HandleiMessage(&imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: "msg-partial", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "caption", Attachments: failed()},
+		EditedAt:       7000,
+	})
+	rec.mu.Lock()
+	rec.failBody = ""
+	rec.mu.Unlock()
+	if msgs, _, _ := rec.counts(); msgs != 1 {
+		t.Fatalf("expected only the attachment part to be sent, got %d messages", msgs)
+	}
+	if got := portal.lastBridgedEdit("msg-partial"); got != 0 {
+		t.Fatalf("expected a partly sent edited message not to record its edit, got %d", got)
+	}
+
+	// 2. With caption_in_message, editing a single-attachment message
+	// re-sends the attachment. If it fails to download, the edit is retried.
+	br.Config.Bridge.CaptionInMessage = true
+	orig := br.DB.Message.New()
+	orig.PortalGUID = portal.GUID
+	orig.GUID = "msg-combined"
+	orig.MXID = "$combined"
+	orig.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+	orig.Insert(nil)
+	portal.HandleiMessage(&imessage.Edit{
+		MessageHeader:  imessage.MessageHeader{GUID: "msg-combined", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
+		MessageContent: imessage.MessageContent{Body: "new caption", Attachments: failed()},
+		EditedAt:       8000,
+	})
+	if _, edits, _ := rec.counts(); edits != 0 {
+		t.Fatalf("expected no edit to be sent, got %d", edits)
+	}
+	if got := portal.lastBridgedEdit("msg-combined"); got != 0 {
+		t.Fatalf("expected an edit whose attachment failed not to be recorded, got %d", got)
 	}
 }
 
