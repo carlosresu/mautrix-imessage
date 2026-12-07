@@ -4527,11 +4527,21 @@ func TestHandleiMessageEmptyEditWithoutMappingCompletesAsUnsend(t *testing.T) {
 	pending.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
 	pending.Insert(nil)
 
-	for _, guid := range []string{"msg-unknown", "msg-pending"} {
+	cases := []struct {
+		guid     string
+		isFromMe bool
+		sender   imessage.Identifier
+	}{
+		{guid: "msg-unknown", isFromMe: true},
+		{guid: "msg-pending", isFromMe: true},
+		{guid: "msg-remote-unknown", isFromMe: false, sender: imessage.Identifier{LocalID: "+15557100004", Service: "iMessage"}},
+	}
+	for _, tc := range cases {
 		portal.HandleiMessage(&imessage.Message{
-			GUID:     guid,
+			GUID:     tc.guid,
 			ChatGUID: portal.GUID,
-			IsFromMe: true,
+			Sender:   tc.sender,
+			IsFromMe: tc.isFromMe,
 			IsEdited: true,
 			ItemType: imessage.ItemTypeMessage,
 			Time:     time.Now(),
@@ -4539,10 +4549,10 @@ func TestHandleiMessageEmptyEditWithoutMappingCompletesAsUnsend(t *testing.T) {
 		select {
 		case success := <-im.results:
 			if !success {
-				t.Fatalf("%s: expected empty edit without mapping to be acknowledged as success", guid)
+				t.Fatalf("%s: expected empty edit without mapping to be acknowledged as success", tc.guid)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatalf("%s: expected bridge result", guid)
+			t.Fatalf("%s: expected bridge result", tc.guid)
 		}
 	}
 
@@ -4597,6 +4607,39 @@ func TestHandleiMessageEmptyEditOfBridgedMessageRevokes(t *testing.T) {
 	}
 	if br.DB.Message.GetByGUID(portal.GUID, "msg-bridged", 0) != nil {
 		t.Fatal("expected revoked message mapping to be deleted")
+	}
+}
+
+func TestHandleiMessageEmptyEditRevokeFailureReportsFalse(t *testing.T) {
+	roomID := id.RoomID("!empty-edit-fail:example.com")
+	br, im, _, makeIntent := newRedirectTestBridge(t, "empty_edit_fail_test", roomID)
+	addTestPuppet(br, makeIntent, "+15557100006")
+	portal := br.GetPortalByGUID("iMessage;-;+15557100006")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	// Closing the DB forces GetLastByGUID to return nil and HandleMessageRevoke's
+	// GetAllByGUID to fail, verifying the empty-edit branch propagates failure.
+	if err := br.DB.RawDB.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	portal.HandleiMessage(&imessage.Message{
+		GUID:     "msg-db-error",
+		ChatGUID: portal.GUID,
+		IsFromMe: true,
+		IsEdited: true,
+		ItemType: imessage.ItemTypeMessage,
+		Time:     time.Now(),
+	})
+	select {
+	case success := <-im.results:
+		if success {
+			t.Fatal("expected failed revoke on empty edit to report bridge failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected bridge result")
 	}
 }
 

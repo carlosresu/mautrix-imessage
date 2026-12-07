@@ -2724,9 +2724,14 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 	// to post; complete it as a revoke so the edit is acknowledged and not replayed.
 	if msg.IsEdited && isEmpty && msg.ItemType == imessage.ItemTypeMessage && (dbMessage == nil || dbMessage.MXID == "") {
 		explicitResult = true
-		bridgeSuccess = portal.HandleMessageRevoke(*msg)
-		portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Bool("success", bridgeSuccess).
-			Msg("Treated empty edit of unbridged message as completed unsend")
+		if portal.HandleMessageRevoke(*msg) {
+			bridgeSuccess = true
+			portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).
+				Msg("Treated empty edit of unbridged message as completed unsend")
+		} else {
+			portal.zlog.Warn().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).
+				Msg("Failed to revoke message for empty edit")
+		}
 		return ""
 	}
 

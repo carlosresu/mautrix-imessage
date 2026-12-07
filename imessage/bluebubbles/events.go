@@ -151,6 +151,18 @@ func (bb *blueBubbles) emitReceiptOrDelivery(message *imessage.Message) {
 	}
 }
 
+// isEmptyEditedMessage reports whether raw is an empty-content edit used by
+// some macOS versions to represent an unsend (date_retracted stays 0).
+func isEmptyEditedMessage(raw Message) bool {
+	return raw.DateEdited != 0 &&
+		raw.DateRetracted == 0 &&
+		imessage.ItemType(raw.ItemType) == imessage.ItemTypeMessage &&
+		raw.Text == "" &&
+		raw.Subject == "" &&
+		countEffectiveAttachments(raw.Attachments) == 0 &&
+		raw.AssociatedMessageGUID == ""
+}
+
 // messageOp classifies data for in-flight edit tracking.
 func messageOp(data Message) (inflightMessageOpKind, int64) {
 	switch {
@@ -209,12 +221,17 @@ func (bb *blueBubbles) handleMessageSendError(data Message) {
 
 func (bb *blueBubbles) handleMessageUpdated(data Message) error {
 	isRetracted := data.DateRetracted != 0
+	isEmptyEdit := isEmptyEditedMessage(data)
 	isNewEdit := false
 	if data.DateEdited != 0 {
-		if bb.echoes.consume("edit:"+data.GUID, data.Text) {
+		switch {
+		case bb.echoes.consume("edit:"+data.GUID, data.Text):
 			// Echo of our own Matrix-initiated edit (arrived before HTTP response or without dateEdited in response).
 			bb.markEdited(data.GUID, data.DateEdited)
-		} else {
+		case isEmptyEdit && bb.echoes.consume("unsend:"+data.GUID, ""):
+			// Echo of our own Matrix-initiated unsend on macOS versions that edit to empty.
+			bb.markEdited(data.GUID, data.DateEdited)
+		default:
 			isNewEdit = bb.isNewEdit(data.GUID, data.DateEdited)
 		}
 	}
@@ -234,7 +251,7 @@ func (bb *blueBubbles) handleMessageUpdated(data Message) error {
 			bb.log.Warn().Err(err).Msg("Incoming message buffer is full")
 		}
 	}
-	if !isRetracted {
+	if !isRetracted && !isEmptyEdit {
 		bb.emitReceiptOrDelivery(message)
 	}
 	return nil

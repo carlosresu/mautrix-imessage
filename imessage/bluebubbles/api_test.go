@@ -4457,3 +4457,237 @@ func removeTestFile(t *testing.T, path string) {
 		t.Errorf("remove %s: %v", path, err)
 	}
 }
+
+func TestUnsendMessageSuppressesEmptyEditEchoAndCatchUpReplay(t *testing.T) {
+	var bb *blueBubbles
+	var triggerEarlyEcho atomic.Bool
+	const chatGUID = "iMessage;-;+15551234567"
+	now := time.Now()
+	baseMs := now.Add(-30 * time.Second).UnixMilli()
+	unsend1TS := baseMs + 5000
+	unsend2TS := baseMs + 10000
+	unsend3TS := baseMs + 15000
+	unsend4TS := baseMs + 20000
+
+	var catchUpMsgs []Message
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/message/msg-unsend-resp/unsend":
+			// Response already includes the empty-edit timestamp.
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
+				Status: 200,
+				Data: Message{
+					GUID:        "msg-unsend-resp",
+					DateCreated: baseMs,
+					DateEdited:  unsend1TS,
+					IsFromMe:    true,
+					Chats:       []Chat{{GUID: chatGUID}},
+				},
+			})
+		case "/api/v1/message/msg-unsend-early/unsend":
+			if triggerEarlyEcho.Load() {
+				// Simulate WebSocket empty-edit updated-message arriving BEFORE HTTP response returns.
+				earlyEcho := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-early","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"dateDelivered":%d,"chats":[{"guid":%q}]}`, baseMs, unsend2TS, baseMs+1000, chatGUID))
+				if err := bb.handleEvent(MessageUpdated, earlyEcho); err != nil {
+					t.Errorf("early handleMessageUpdated failed: %v", err)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
+				Status: 200,
+				Data: Message{
+					GUID:        "msg-unsend-early",
+					DateCreated: baseMs,
+					DateEdited:  unsend2TS,
+					IsFromMe:    true,
+					Chats:       []Chat{{GUID: chatGUID}},
+				},
+			})
+		case "/api/v1/message/msg-unsend-stale-resp/unsend":
+			// Response still has pre-unsend text (chat.db not updated yet).
+			_ = json.NewEncoder(w).Encode(apiResponse[Message]{
+				Status: 200,
+				Data: Message{
+					GUID:        "msg-unsend-stale-resp",
+					DateCreated: baseMs,
+					DateEdited:  baseMs + 2000,
+					IsFromMe:    true,
+					Text:        "previously edited text",
+					Chats:       []Chat{{GUID: chatGUID}},
+				},
+			})
+		case "/api/v1/message/msg-unsend-fail/unsend":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"status":500,"message":"unsend failed"}`))
+		case "/api/v1/chat/query":
+			last := catchUpMsgs[len(catchUpMsgs)-1]
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Chat]{
+				Status: 200,
+				Data: []Chat{{
+					GUID:        chatGUID,
+					LastMessage: &last,
+				}},
+				Metadata: PageMetadata{Total: 1, Limit: 1000, Offset: 0, Count: 1},
+			})
+		case "/api/v1/chat/" + chatGUID + "/message":
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
+				Status:   200,
+				Data:     catchUpMsgs,
+				Metadata: PageMetadata{Total: int64(len(catchUpMsgs)), Limit: 100, Offset: 0, Count: int64(len(catchUpMsgs))},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var fb *fakeBridge
+	bb, fb = newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+	triggerEarlyEcho.Store(true)
+
+	// Case 1: HTTP response carries empty edit + dateEdited; follow-up WS event is suppressed.
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-resp", 0); err != nil {
+		t.Fatalf("UnsendMessage resp failed: %v", err)
+	}
+	echo1 := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-resp","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"dateDelivered":%d,"chats":[{"guid":%q}]}`, baseMs, unsend1TS, baseMs+1000, chatGUID))
+	if err := bb.handleEvent(MessageUpdated, echo1); err != nil {
+		t.Fatalf("handleEvent echo1 failed: %v", err)
+	}
+
+	// Case 2: WS empty edit arrives before HTTP response completes; suppressed and persisted.
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-early", 0); err != nil {
+		t.Fatalf("UnsendMessage early failed: %v", err)
+	}
+
+	// Case 3: HTTP response still has non-empty text; follow-up empty-edit WS event consumes echo.
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-stale-resp", 0); err != nil {
+		t.Fatalf("UnsendMessage stale-resp failed: %v", err)
+	}
+	echo3 := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-stale-resp","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":%q}]}`, baseMs, unsend3TS, chatGUID))
+	if err := bb.handleEvent(MessageUpdated, echo3); err != nil {
+		t.Fatalf("handleEvent echo3 failed: %v", err)
+	}
+
+	select {
+	case evt := <-bb.events:
+		t.Fatalf("expected all own unsend echoes (and receipts) to be suppressed, got %#v", evt)
+	default:
+	}
+	for guid, wantTS := range map[string]int64{
+		"msg-unsend-resp":       unsend1TS,
+		"msg-unsend-early":      unsend2TS,
+		"msg-unsend-stale-resp": unsend3TS,
+	} {
+		if got := fb.GetKV(kvEditedPrefix + guid); got != strconv.FormatInt(wantTS, 10) {
+			t.Fatalf("%s: expected persisted edit TS %d, got %q", guid, wantTS, got)
+		}
+	}
+
+	// A reconnect catch-up whose window still covers DateCreated (with empty DB,
+	// since Matrix redaction deleted the rows) must not re-enqueue any of them.
+	catchUpMsgs = []Message{
+		{GUID: "msg-unsend-resp", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend1TS, Chats: []Chat{{GUID: chatGUID}}},
+		{GUID: "msg-unsend-early", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend2TS, Chats: []Chat{{GUID: chatGUID}}},
+		{GUID: "msg-unsend-stale-resp", IsFromMe: true, DateCreated: baseMs, DateEdited: unsend3TS, Chats: []Chat{{GUID: chatGUID}}},
+	}
+	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	select {
+	case evt := <-bb.events:
+		t.Fatalf("expected catch-up not to replay handled empty-edit unsends, got %#v", evt)
+	default:
+	}
+
+	// Case 4: Failed UnsendMessage must forget the pending echo so a later unsend is not swallowed.
+	if _, err := bb.UnsendMessage(chatGUID, "msg-unsend-fail", 0); err == nil {
+		t.Fatal("expected failed UnsendMessage to return error")
+	}
+	laterUnsend := json.RawMessage(fmt.Sprintf(`{"guid":"msg-unsend-fail","isFromMe":true,"text":"","dateCreated":%d,"dateEdited":%d,"chats":[{"guid":%q}]}`, baseMs, unsend4TS, chatGUID))
+	if err := bb.handleEvent(MessageUpdated, laterUnsend); err != nil {
+		t.Fatalf("handleEvent laterUnsend failed: %v", err)
+	}
+	if msg, ok := recvEvent[*imessage.Message](bb, nil); !ok || msg.GUID != "msg-unsend-fail" || !msg.IsEdited {
+		t.Fatalf("expected empty edit after failed UnsendMessage not to be suppressed, got ok=%v msg=%+v", ok, msg)
+	}
+}
+
+func TestEmptyEditAckPreventsCatchUpReplayWithinOverlapWindow(t *testing.T) {
+	const chatGUID = "iMessage;-;+15551234568"
+	now := time.Now()
+	createdMs := now.Add(-30 * time.Second).UnixMilli()
+	editedMs := createdMs + 5000
+
+	msgs := []Message{
+		{
+			GUID:        "remote-empty-acked",
+			IsFromMe:    false,
+			DateCreated: createdMs,
+			DateEdited:  editedMs,
+			Handle:      Handle{Address: "+15551234568", Service: "iMessage"},
+			Chats:       []Chat{{GUID: chatGUID}},
+		},
+		{
+			GUID:        "remote-empty-failed",
+			IsFromMe:    false,
+			DateCreated: createdMs,
+			DateEdited:  editedMs + 1000,
+			Handle:      Handle{Address: "+15551234568", Service: "iMessage"},
+			Chats:       []Chat{{GUID: chatGUID}},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat/query":
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Chat]{
+				Status:   200,
+				Data:     []Chat{{GUID: chatGUID, LastMessage: &msgs[1]}},
+				Metadata: PageMetadata{Total: 1, Limit: 1000, Offset: 0, Count: 1},
+			})
+		case "/api/v1/chat/" + chatGUID + "/message":
+			_ = json.NewEncoder(w).Encode(apiResponse[[]Message]{
+				Status:   200,
+				Data:     msgs,
+				Metadata: PageMetadata{Total: int64(len(msgs)), Limit: 100, Offset: 0, Count: int64(len(msgs))},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+
+	// Deliver both remote empty edits over WS: acknowledge one as succeeded and one as failed.
+	for _, m := range msgs {
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", m.GUID, err)
+		}
+		if err := bb.handleEvent(MessageUpdated, raw); err != nil {
+			t.Fatalf("handleEvent %s: %v", m.GUID, err)
+		}
+	}
+	msg1, ok1 := recvEvent[*imessage.Message](bb, nil)
+	msg2, ok2 := recvEvent[*imessage.Message](bb, nil)
+	if !ok1 || !ok2 {
+		t.Fatalf("expected both remote empty edits to be enqueued, got ok1=%v ok2=%v", ok1, ok2)
+	}
+	bb.MessageBridged(msg1, true)
+	bb.MessageBridged(msg2, false)
+
+	// Reconnect catch-up whose since window still covers DateCreated and whose DB
+	// has no rows for either GUID must skip the acknowledged empty edit but retry the failed one.
+	bb.runReconnectCatchUp(now.Add(-time.Minute))
+
+	replayed, ok := recvEvent[*imessage.Message](bb, nil)
+	if !ok {
+		t.Fatal("expected failed empty edit to be retried by catch-up")
+	}
+	if replayed.GUID != "remote-empty-failed" {
+		t.Fatalf("expected only remote-empty-failed to be replayed, got %s", replayed.GUID)
+	}
+	select {
+	case extra := <-bb.events:
+		t.Fatalf("expected acknowledged empty edit not to be replayed, got %#v", extra)
+	default:
+	}
+}

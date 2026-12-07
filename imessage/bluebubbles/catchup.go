@@ -194,6 +194,9 @@ func (bb *blueBubbles) isCatchUpEdit(raw Message, sinceMs int64) bool {
 	case bb.echoes.consume("edit:"+raw.GUID, raw.Text):
 		bb.markEdited(raw.GUID, raw.DateEdited)
 		return false
+	case isEmptyEditedMessage(raw) && bb.echoes.consume("unsend:"+raw.GUID, ""):
+		bb.markEdited(raw.GUID, raw.DateEdited)
+		return false
 	case raw.DateEdited >= sinceMs:
 		// Inside the explicit reconnect disconnect window: allow recovering unseen
 		// edits even when the disconnect lasted longer than editKVTTL.
@@ -204,10 +207,17 @@ func (bb *blueBubbles) isCatchUpEdit(raw Message, sinceMs int64) bool {
 
 // shouldReplay reports whether catch-up should bridge raw. A message created
 // before the disconnect window is replayed only if it was retracted or newly
-// edited during it; a newer one unless it was already bridged unchanged.
+// edited during it; a newer one unless it was already bridged unchanged (or is
+// an empty-edit unsend that was already handled).
 func shouldReplay(raw Message, sinceMs int64, alreadySeen, isNewEdit bool) bool {
 	if raw.DateCreated < sinceMs {
 		return raw.DateRetracted >= sinceMs || (raw.DateEdited >= sinceMs && isNewEdit)
 	}
-	return !alreadySeen || raw.DateRetracted != 0 || isNewEdit
+	if raw.DateRetracted != 0 || isNewEdit {
+		return true
+	}
+	if isEmptyEditedMessage(raw) {
+		return false
+	}
+	return !alreadySeen
 }

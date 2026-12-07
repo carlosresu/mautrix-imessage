@@ -109,12 +109,30 @@ func (bb *blueBubbles) UnsendMessage(chatID, targetGUID string, targetPart int) 
 	if err := bb.requirePrivateAPI("unsend"); err != nil {
 		return nil, err
 	}
+	if targetGUID == "" {
+		return nil, errors.New("unsend target GUID is empty")
+	}
+
+	// Expect the empty-edit echo before the POST: on macOS versions that unsend
+	// by editing to empty (date_retracted == 0), the updated-message event can
+	// arrive before the HTTP response or the response may omit dateEdited.
+	bb.echoes.expect("unsend:"+targetGUID, "")
 	msg, err := bb.postSend("unsend message", apiRequest{
 		path: "/api/v1/message/" + targetGUID + "/unsend",
 		body: UnsendMessage{PartIndex: targetPart},
 	})
 	if err != nil {
+		bb.echoes.forget("unsend:"+targetGUID, "")
 		return nil, err
+	}
+	if msg.DateRetracted != 0 {
+		bb.echoes.forget("unsend:"+targetGUID, "")
+	} else if isEmptyEditedMessage(msg) {
+		bb.markEdited(targetGUID, msg.DateEdited)
+		if msg.GUID != "" && msg.GUID != targetGUID {
+			bb.markEdited(msg.GUID, msg.DateEdited)
+		}
+		bb.echoes.forget("unsend:"+targetGUID, "")
 	}
 	return buildSendResponse(chatID, msg), nil
 }
