@@ -1,0 +1,368 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-imessage/config"
+	"go.mau.fi/mautrix-imessage/imessage"
+)
+
+const room = id.RoomID("!room:example.com")
+
+var (
+	privateAPI  = imessage.Capabilities{Known: true, PrivateAPI: true}
+	customEmoji = imessage.Capabilities{Known: true, PrivateAPI: true, CustomEmojiTapbacks: true}
+	noPrivate   = imessage.Capabilities{Known: true}
+)
+
+func TestBridgeInfo(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		guid, service     string // service is noted from an incoming message
+		protocol, display string
+		roomType, chanSvc string
+	}{
+		{guid: "iMessage;-;+15550001", protocol: "imessagego", display: "iMessage", roomType: "dm", chanSvc: "iMessage"},
+		{guid: "iMessage;+;chat123", protocol: "imessagego", display: "iMessage", chanSvc: "iMessage"},
+		{guid: "any;-;+15550001", protocol: "imessagego", display: "iMessage", roomType: "dm", chanSvc: "iMessage"},
+		{guid: "any;-;+15550001", service: "RCS", protocol: "imessage-sms", display: "iMessage (RCS)", roomType: "dm", chanSvc: "RCS"},
+		{guid: "any;-;+15550001", service: "SMS", protocol: "imessage-sms", display: "iMessage (SMS)", roomType: "dm", chanSvc: "SMS"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.guid+" "+tc.service, func(t *testing.T) {
+			br, _, hs := newTestBridge(t)
+			portal := seedPortal(t, br, tc.guid, room)
+			if tc.service != "" {
+				portal.noteMessageService(tc.service)
+			}
+			if !portal.updateBridgeInfo() {
+				t.Fatal("expected the bridge info update to succeed")
+			}
+			info := hs.state(room, "m.bridge", portal.getBridgeInfoStateKey())
+			protocol, _ := info["protocol"].(map[string]any)
+			channel, _ := info["channel"].(map[string]any)
+			if protocol["id"] != tc.protocol || protocol["displayname"] != tc.display || channel["fi.mau.imessage.service"] != tc.chanSvc {
+				t.Fatalf("unexpected bridge info: %v", info)
+			}
+			for _, key := range []string{"com.beeper.room_type", "com.beeper.room_type.v2"} {
+				if got, _ := info[key].(string); got != tc.roomType {
+					t.Fatalf("%s = %q, want %q", key, got, tc.roomType)
+				}
+			}
+			if hs.state(room, "uk.half-shot.bridge", portal.getBridgeInfoStateKey()) == nil {
+				t.Fatal("expected uk.half-shot.bridge to be set")
+			}
+		})
+	}
+}
+
+// The bridge bot is marked as a service member so clients don't count it as
+// a participant: in new rooms' initial state, and in existing rooms by the
+// main intent (unencrypted DMs) or the bot (encrypted DMs).
+func TestFunctionalMembers(t *testing.T) {
+	t.Parallel()
+	for _, guid := range []string{"iMessage;-;+15550001", "iMessage;+;chat123"} {
+		br, _, _ := newTestBridge(t)
+		req, _ := br.GetPortalByGUID(guid).getRoomCreateContent()
+		var found *event.Event
+		for _, evt := range req.InitialState {
+			if evt.Type == StateElementFunctionalMembers {
+				found = evt
+			}
+		}
+		content, _ := found.Content.Parsed.(*ElementFunctionalMembersContent)
+		if found == nil || found.StateKey == nil || *found.StateKey != "" || content == nil || len(content.ServiceMembers) != 1 || content.ServiceMembers[0] != hsBot {
+			t.Fatalf("%s: expected the bot as the only service member in the initial state, got %+v", guid, found)
+		}
+	}
+	for _, encrypted := range []bool{false, true} {
+		br, _, hs := newTestBridge(t)
+		portal := seedPortal(t, br, "iMessage;-;+15550001", room)
+		portal.Encrypted = encrypted
+		if !portal.updateBridgeInfo() {
+			t.Fatal("expected the bridge info update to succeed")
+		}
+		want := portal.MainIntent().UserID
+		if encrypted {
+			want = hsBot
+		}
+		sent := hs.log(on("state", "io.element.functional_members"), succeeded)
+		if len(sent) != 1 || sent[0].Actor != want {
+			t.Fatalf("encrypted=%v: expected functional members sent by %s, got %+v", encrypted, want, sent)
+		}
+		if members := hs.state(room, "io.element.functional_members", "")["service_members"]; len(members.([]any)) != 1 || members.([]any)[0] != string(hsBot) {
+			t.Fatalf("unexpected functional members %v", members)
+		}
+	}
+}
+
+// StartupSync keeps the old bridge info version when an update fails, so a
+// room that missed its markers is retried on the next start.
+func TestUpdateBridgeInfoReportsFailedStateWrites(t *testing.T) {
+	t.Parallel()
+	for _, typ := range []string{"m.bridge", "uk.half-shot.bridge", "io.element.functional_members"} {
+		br, _, hs := newTestBridge(t)
+		hs.fail(on("state", typ), http.StatusInternalServerError, "M_UNKNOWN")
+		if seedPortal(t, br, "iMessage;-;+15550001", room).updateBridgeInfo() {
+			t.Fatalf("expected a failed %s write to be reported", typ)
+		}
+	}
+}
+
+func TestShouldSetDMRoomMetadata(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		guid      string
+		encrypted bool
+		mode      config.PrivateChatPortalMetaMode
+		want      bool
+	}{
+		{"iMessage;-;+15550001", true, config.PrivateChatPortalMetaNever, false},
+		{"iMessage;-;+15550001", false, config.PrivateChatPortalMetaNever, false},
+		{"iMessage;-;+15550001", true, config.PrivateChatPortalMetaDefault, true},
+		{"iMessage;-;+15550001", false, config.PrivateChatPortalMetaDefault, false},
+		{"iMessage;-;+15550001", false, config.PrivateChatPortalMetaAlways, true},
+		{"iMessage;+;chat123", true, config.PrivateChatPortalMetaNever, true},
+	}
+	br, _, _ := newTestBridge(t)
+	for _, tc := range cases {
+		portal := br.GetPortalByGUID(tc.guid)
+		portal.Encrypted = tc.encrypted
+		br.Config.Bridge.PrivateChatPortalMeta = tc.mode
+		if got := portal.shouldSetDMRoomMetadata(); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
+// Clearing a room avatar must send "url": "", not null.
+func TestSetRoomAvatarEmptyURIEmitsEmptyString(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t)
+	if _, err := br.Bot.SetRoomAvatar(room, id.ContentURI{}); err != nil {
+		t.Fatal(err)
+	}
+	sent := hs.log(on("state", "m.room.avatar"))
+	if len(sent) != 1 || strings.Contains(string(sent[0].Body), "null") || sent[0].JSON()["url"] != "" {
+		t.Fatalf("expected url to be an empty string, got %+v", sent)
+	}
+}
+
+func TestGroupPowerLevels(t *testing.T) {
+	t.Parallel()
+	br, im, hs := newTestBridge(t)
+	levels := func(pl *event.PowerLevelsEventContent) [3]int {
+		return [3]int{pl.Invite(), pl.Kick(), pl.GetUserLevel(testUser)}
+	}
+	moderated, locked := [3]int{50, 50, 50}, [3]int{99, 99, 0}
+	if got := levels(br.GetPortalByGUID("iMessage;+;chat123").GetBasePowerLevels()); got != moderated {
+		t.Fatalf("iMessage group with the private API: got %v, want %v", got, moderated)
+	}
+	if got := levels(br.GetPortalByGUID("SMS;+;chat456").GetBasePowerLevels()); got != locked {
+		t.Fatalf("SMS group: got %v, want %v", got, locked)
+	}
+	im.setCaps(noPrivate)
+	if got := levels(br.GetPortalByGUID("iMessage;+;chat789").GetBasePowerLevels()); got != locked {
+		t.Fatalf("iMessage group without the private API: got %v, want %v", got, locked)
+	}
+	im.setCaps(privateAPI)
+
+	// A unified any;+; group stays locked until a message confirms it's
+	// iMessage, and then its room's power levels are updated at once.
+	hs.setState(room, "m.room.power_levels", "", map[string]any{"invite": 99, "kick": 99, "users": map[string]int{string(hsBot): 100}})
+	anyGroup := seedPortal(t, br, "any;+;chat555", room)
+	if got := levels(anyGroup.GetBasePowerLevels()); got != locked {
+		t.Fatalf("unconfirmed any;+; group: got %v, want %v", got, locked)
+	}
+	anyGroup.noteMessageService("SMS")
+	if anyGroup.canManageGroup() {
+		t.Fatal("expected an SMS any;+; group not to allow group admin")
+	}
+	anyGroup.noteMessageService("iMessage")
+	pl := hs.state(room, "m.room.power_levels", "")
+	if pl["invite"] != float64(50) || pl["kick"] != float64(50) || pl["users"].(map[string]any)[string(testUser)] != float64(50) {
+		t.Fatalf("expected the room's power levels to allow invites and kicks, got %v", pl)
+	}
+}
+
+func TestNewRoomFeatures(t *testing.T) {
+	t.Parallel()
+	const on, off = supported, unsupported
+	cases := []struct {
+		name                     string
+		caps                     imessage.Capabilities
+		service                  string
+		reply, reaction, caption supportLevel
+		signals, classicOnly     bool
+	}{
+		{"iMessage with custom emoji", customEmoji, "iMessage", on, on, on, true, false},
+		{"unified any;-; chat", customEmoji, "any", on, on, on, true, false},
+		{"iMessage without custom emoji", privateAPI, "iMessage", on, on, on, true, true},
+		{"RCS keeps receipts and typing", customEmoji, "RCS", off, on, off, true, true},
+		{"SMS is conservative", customEmoji, "SMS", off, on, off, false, true},
+		{"no private API", noPrivate, "iMessage", off, off, on, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRoomFeatures(tc.caps, tc.service)
+			if f.Reply != tc.reply || f.Edit != tc.reply || f.Delete != tc.reply || f.Reaction != tc.reaction {
+				t.Errorf("reply/edit/delete/reaction = %d/%d/%d/%d, want %d/%d", f.Reply, f.Edit, f.Delete, f.Reaction, tc.reply, tc.reaction)
+			}
+			if f.File["m.image"].Caption != tc.caption {
+				t.Errorf("caption = %d, want %d", f.File["m.image"].Caption, tc.caption)
+			}
+			if f.ReadReceipts != tc.signals || f.TypingNotifications != tc.signals {
+				t.Errorf("receipts/typing = %v/%v, want %v", f.ReadReceipts, f.TypingNotifications, tc.signals)
+			}
+			if got := len(f.AllowedReactions) == len(imessage.ClassicTapbacks); got != tc.classicOnly {
+				t.Errorf("allowed_reactions = %v, classicOnly want %v", f.AllowedReactions, tc.classicOnly)
+			}
+			if f.ReactionCount != 1 || f.CustomEmojiReactions {
+				t.Errorf("reaction_count/custom_emoji_reactions = %d/%v", f.ReactionCount, f.CustomEmojiReactions)
+			}
+			raw, err := json.Marshal(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), "allowed_reactions") == !tc.classicOnly {
+				t.Errorf("allowed_reactions omitempty mismatch: %s", raw)
+			}
+		})
+	}
+	if newRoomFeatures(customEmoji, "iMessage").ID == newRoomFeatures(privateAPI, "iMessage").ID {
+		t.Fatal("feature ID must change when features change")
+	}
+}
+
+// featureWrites returns the state keys and edit levels of the room feature
+// writes since the last call.
+type featureLog struct {
+	hs   *fakeHS
+	seen int
+}
+
+func (l *featureLog) take() (keys []string, edits []any) {
+	all := l.hs.log(on("state", "com.beeper.room_features"))
+	for _, req := range all[l.seen:] {
+		keys = append(keys, req.Key)
+		edits = append(edits, req.JSON()["edit"])
+	}
+	l.seen = len(all)
+	return keys, edits
+}
+
+func newRoomFeaturesBridge(t *testing.T, caps imessage.Capabilities) (*IMBridge, *fakeIM, *fakeHS, *Portal, *featureLog) {
+	br, im, hs := newTestBridge(t)
+	im.setCaps(caps)
+	portal := seedPortal(t, br, "iMessage;+;chat1", room)
+	return br, im, hs, portal, &featureLog{hs: hs}
+}
+
+func TestRoomFeaturesPublishCacheAndRepublish(t *testing.T) {
+	t.Parallel()
+	br, im, _, portal, writes := newRoomFeaturesBridge(t, imessage.Capabilities{})
+	key := portal.getBridgeInfoStateKey()
+
+	br.OnCapabilitiesChanged()
+	if keys, _ := writes.take(); len(keys) != 0 {
+		t.Fatalf("unknown capabilities must not publish, got %q", keys)
+	}
+	im.setCaps(customEmoji)
+	br.OnCapabilitiesChanged()
+	if keys, edits := writes.take(); len(keys) != 2 || keys[0] != key || keys[1] != "" || edits[0] != float64(supported) {
+		t.Fatalf("expected features under the bridge info and empty keys, got %q %v", keys, edits)
+	}
+	br.OnCapabilitiesChanged()
+	if keys, _ := writes.take(); len(keys) != 0 {
+		t.Fatalf("unchanged features must be cached, got %q", keys)
+	}
+	im.setCaps(noPrivate)
+	portal.UpdateRoomFeatures()
+	if keys, edits := writes.take(); len(keys) != 2 || edits[0] != float64(unsupported) {
+		t.Fatalf("expected a republish after losing the private API, got %q %v", keys, edits)
+	}
+	// Re-identifying the chat moves the m.bridge state key; the unchanged
+	// features must still be written under the new key.
+	portal.GUID = "iMessage;+;chat2"
+	portal.Identifier = imessage.ParseIdentifier(portal.GUID)
+	portal.UpdateRoomFeatures()
+	if keys, _ := writes.take(); len(keys) != 2 || keys[0] != portal.getBridgeInfoStateKey() {
+		t.Fatalf("expected a republish under the new state key, got %q", keys)
+	}
+}
+
+func TestRoomFeaturesFollowEffectiveService(t *testing.T) {
+	t.Parallel()
+	br, im, _ := newTestBridge(t)
+	im.setCaps(customEmoji)
+	portal := br.GetPortalByGUID("any;-;+15551234567")
+	if f := portal.getRoomFeatures(); f.Reply != supported || f.AllowedReactions != nil {
+		t.Fatalf("an unresolved any;-; chat should get iMessage features, got %+v", f)
+	}
+	portal.noteMessageService("SMS")
+	if f := portal.getRoomFeatures(); f.Reply != unsupported || f.ReadReceipts {
+		t.Fatalf("an any;-; chat resolved to SMS should get SMS features, got %+v", f)
+	}
+	im.setCaps(imessage.Capabilities{})
+	if f := portal.getRoomFeatures(); f != nil {
+		t.Fatalf("unknown capabilities must not produce features, got %+v", f)
+	}
+}
+
+func TestCacheInitialRoomFeatures(t *testing.T) {
+	t.Parallel()
+	_, _, _, portal, writes := newRoomFeaturesBridge(t, customEmoji)
+	portal.cacheInitialRoomFeatures(portal.getBridgeInfoStateKey(), portal.getRoomFeatures())
+	if keys, _ := writes.take(); len(keys) != 0 {
+		t.Fatalf("expected no write when createRoom carried the current features, got %q", keys)
+	}
+	// Capabilities became known while createRoom was in flight.
+	_, _, _, portal, writes = newRoomFeaturesBridge(t, customEmoji)
+	portal.cacheInitialRoomFeatures(portal.getBridgeInfoStateKey(), nil)
+	if keys, _ := writes.take(); len(keys) != 2 {
+		t.Fatalf("expected features to be written after createRoom without them, got %q", keys)
+	}
+}
+
+func TestRoomFeaturesCoalescedRefreshConverges(t *testing.T) {
+	t.Parallel()
+	br, im, hs, _, writes := newRoomFeaturesBridge(t, noPrivate)
+	entered, release := hs.gate(on("state", "com.beeper.room_features"))
+	done := make(chan struct{})
+	go func() { defer close(done); br.OnCapabilitiesChanged() }()
+	<-entered
+	im.setCaps(customEmoji)
+	br.OnCapabilitiesChanged() // coalesces into the running refresh
+	release()
+	waitClosed(t, done, "the refresh")
+	if _, edits := writes.take(); edits[len(edits)-1] != float64(supported) {
+		t.Fatalf("the last write must reflect the latest capabilities, got %v", edits)
+	}
+}
+
+func TestRoomFeaturesWritesEveryKeyAndRetriesFailures(t *testing.T) {
+	t.Parallel()
+	_, _, hs, portal, writes := newRoomFeaturesBridge(t, customEmoji)
+	bridgeKey := portal.getBridgeInfoStateKey()
+	unfail := hs.fail(func(r hsRequest) bool { return on("state", "com.beeper.room_features")(r) && r.Key == bridgeKey }, http.StatusInternalServerError, "M_UNKNOWN")
+	// The empty key Beeper Android reads is written even if the other fails.
+	portal.UpdateRoomFeatures()
+	if keys, _ := writes.take(); len(keys) != 2 || keys[0] != bridgeKey || keys[1] != "" {
+		t.Fatalf("expected attempts under both keys, got %q", keys)
+	}
+	unfail()
+	portal.UpdateRoomFeatures()
+	if keys, _ := writes.take(); len(keys) != 2 {
+		t.Fatalf("expected a retry of both keys after a partial failure, got %q", keys)
+	}
+	portal.UpdateRoomFeatures()
+	if keys, _ := writes.take(); len(keys) != 0 {
+		t.Fatalf("expected a cached no-op once both writes succeeded, got %q", keys)
+	}
+}

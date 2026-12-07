@@ -8,10 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,7 +18,10 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
+// Hidden, empty plugin payloads (link preview metadata) are skipped without
+// a request; everything else is downloaded.
+func TestEmptyHiddenPluginPayloads(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		att  Attachment
@@ -39,139 +40,50 @@ func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
 		{"hidden ordinary file", Attachment{HideAttachment: true, TransferName: "photo.heic"}, false},
 		{"suffix required", Attachment{HideAttachment: true, TransferName: "meta.pluginPayloadAttachment.png"}, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var requests []string
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				requests = append(requests, r.URL.Path)
-				mu.Unlock()
-				if strings.HasSuffix(r.URL.Path, "/download") {
-					_, _ = w.Write([]byte("abc"))
-				} else {
-					_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{Status: 200, Data: tc.att})
-				}
-			}))
-			defer srv.Close()
+		f := newFakeBB(t)
+		att := tc.att
+		att.GUID = "test"
+		f.addAttachment(att, []byte("abc"))
+		bb, _ := f.connector()
+		raw := Message{Chats: []Chat{{GUID: dm}}, Attachments: []Attachment{att}}
 
-			bb, _ := newTestConnector(t, srv.URL)
-			att := tc.att
-			att.GUID = "test"
-			raw := Message{
-				Chats:       []Chat{{GUID: "iMessage;-;+15551234567"}},
-				Attachments: []Attachment{att},
+		// Metadata-only conversion skips the same attachments.
+		metaOnly := bb.convertContent(raw, false)
+		if tc.skip != (metaOnly.Attachments == nil) || (!tc.skip && metaOnly.Attachments[0].Name() != att.TransferName) || f.count("", "/") != 0 {
+			t.Errorf("%s: metadata-only attachments %+v", tc.name, metaOnly.Attachments)
+			continue
+		}
+		msg := convert[*imessage.Text](t, bb, raw)
+		t.Cleanup(func() { imessage.RemoveTempFiles(msg) })
+		if tc.skip {
+			if msg.Attachments != nil || f.count("", "/") != 0 {
+				t.Errorf("%s: expected skipped, got %+v", tc.name, msg.Attachments)
 			}
-
-			// When downloadAttachments is false, no HTTP requests are made and
-			// skipped empty plugin payloads are filtered consistently with delivery.
-			metaOnly := bb.convertContent(raw, false)
-			mu.Lock()
-			if len(requests) != 0 {
-				mu.Unlock()
-				t.Fatalf("downloadAttachments=false generated requests: %v", requests)
-			}
-			mu.Unlock()
-			if tc.skip {
-				if metaOnly.Attachments != nil {
-					t.Fatalf("downloadAttachments=false kept skipped payload: %#v", metaOnly.Attachments)
-				}
-			} else if len(metaOnly.Attachments) != 1 || metaOnly.Attachments[0].Name() != tc.att.TransferName {
-				t.Fatalf("downloadAttachments=false lost metadata: %+v", metaOnly.Attachments)
-			}
-
-			msg := convert[*imessage.Text](t, bb, raw)
-			defer imessage.RemoveTempFiles(msg)
-
-			mu.Lock()
-			defer mu.Unlock()
-			if tc.skip {
-				if len(requests) != 0 || msg.Attachments != nil {
-					t.Fatalf("skipped payload generated requests %v or non-nil attachments %#v", requests, msg.Attachments)
-				}
-			} else {
-				if len(requests) != 2 || requests[0] != "/api/v1/attachment/test" || requests[1] != "/api/v1/attachment/test/download" {
-					t.Fatalf("expected info and download requests, got %v", requests)
-				}
-				if len(msg.Attachments) != 1 {
-					t.Fatalf("expected surviving attachment, got %+v", msg.Attachments)
-				}
-				data, err := os.ReadFile(localPath(t, msg.Attachments[0]))
-				if err != nil || string(data) != "abc" {
-					t.Fatalf("download data = %q, err = %v", data, err)
-				}
-			}
-		})
+			continue
+		}
+		if len(msg.Attachments) != 1 || f.count("GET", "/api/v1/attachment/test") != 2 {
+			t.Errorf("%s: expected downloaded, got %+v", tc.name, msg.Attachments)
+			continue
+		}
+		if data, err := os.ReadFile(localPath(t, msg.Attachments[0])); err != nil || string(data) != "abc" {
+			t.Errorf("%s: downloaded %q, %v", tc.name, data, err)
+		}
 	}
-}
 
-func TestEmptyHiddenPluginPayloadJSONTotalBytes(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		rawJSON  string
-		wantSkip bool
-	}{
-		{
-			name:     "explicit zero totalBytes skips",
-			rawJSON:  `{"guid":"att-1","hideAttachment":true,"transferName":"meta.pluginPayloadAttachment","totalBytes":0}`,
-			wantSkip: true,
-		},
-		{
-			name:     "positive totalBytes downloads",
-			rawJSON:  `{"guid":"att-1","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment","totalBytes":12}`,
-			wantSkip: false,
-		},
-		{
-			name:     "missing totalBytes does not skip",
-			rawJSON:  `{"guid":"att-1","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment"}`,
-			wantSkip: false,
-		},
-		{
-			name:     "null totalBytes does not skip",
-			rawJSON:  `{"guid":"att-1","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment","totalBytes":null}`,
-			wantSkip: false,
-		},
+	// Only an explicit zero size counts as empty.
+	for raw, empty := range map[string]bool{
+		`{"guid":"a","hideAttachment":true,"transferName":"meta.pluginPayloadAttachment","totalBytes":0}`:    true,
+		`{"guid":"a","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment","totalBytes":12}`:   false,
+		`{"guid":"a","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment"}`:                   false,
+		`{"guid":"a","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment","totalBytes":null}`: false,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var att Attachment
-			if err := json.Unmarshal([]byte(tc.rawJSON), &att); err != nil {
-				t.Fatalf("json.Unmarshal failed: %v", err)
-			}
-			if got := isEmptyHiddenPluginPayload(att); got != tc.wantSkip {
-				t.Fatalf("isEmptyHiddenPluginPayload(%+v) = %v, want %v", att, got, tc.wantSkip)
-			}
-
-			var mu sync.Mutex
-			var requests []string
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				requests = append(requests, r.URL.Path)
-				mu.Unlock()
-				if strings.HasSuffix(r.URL.Path, "/download") {
-					_, _ = w.Write([]byte("preview-data"))
-				} else {
-					_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{Status: 200, Data: att})
-				}
-			}))
-			defer srv.Close()
-
-			bb, _ := newTestConnector(t, srv.URL)
-			msg := convert[*imessage.Text](t, bb, Message{
-				Chats:       []Chat{{GUID: "iMessage;-;+15551234567"}},
-				Attachments: []Attachment{att},
-			})
-			defer imessage.RemoveTempFiles(msg)
-
-			mu.Lock()
-			gotReqs := len(requests)
-			mu.Unlock()
-			if tc.wantSkip {
-				if gotReqs != 0 || msg.Attachments != nil {
-					t.Fatalf("expected skipped attachment with 0 requests and nil attachments, got reqs=%d atts=%#v", gotReqs, msg.Attachments)
-				}
-			} else if gotReqs != 2 || len(msg.Attachments) != 1 || msg.Attachments[0].Name() != att.TransferName {
-				t.Fatalf("expected attachment to be downloaded, got reqs=%d atts=%+v", gotReqs, msg.Attachments)
-			}
-		})
+		var att Attachment
+		if err := json.Unmarshal([]byte(raw), &att); err != nil {
+			t.Fatal(err)
+		}
+		if got := isEmptyHiddenPluginPayload(att); got != empty {
+			t.Errorf("isEmptyHiddenPluginPayload(%s) = %v", raw, got)
+		}
 	}
 }
 
@@ -198,40 +110,11 @@ func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.
 
 	for _, layout := range layouts {
 		t.Run(layout.name, func(t *testing.T) {
-			var mu sync.Mutex
-			requestedEmpty := false
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				for _, att := range layout.attachments {
-					if r.URL.Path == "/api/v1/attachment/"+att.GUID {
-						if att.GUID == "empty" {
-							mu.Lock()
-							requestedEmpty = true
-							mu.Unlock()
-						}
-						_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{Status: 200, Data: att})
-						return
-					}
-					if r.URL.Path == "/api/v1/attachment/"+att.GUID+"/download" {
-						switch att.GUID {
-						case "empty":
-							mu.Lock()
-							requestedEmpty = true
-							mu.Unlock()
-						case "icon":
-							_, _ = w.Write(icon)
-						case "hero":
-							_, _ = w.Write(hero)
-						case "real":
-							_, _ = w.Write([]byte("real file"))
-						}
-						return
-					}
-				}
-				http.NotFound(w, r)
-			}))
-			defer srv.Close()
-
-			bb, _ := newTestConnector(t, srv.URL)
+			f := newFakeBB(t)
+			f.addAttachment(iconAtt, icon)
+			f.addAttachment(heroAtt, hero)
+			f.addAttachment(realAtt, []byte("real file"))
+			bb, _ := f.connector()
 			for _, richLink := range []bool{false, true} {
 				t.Run(fmt.Sprintf("richLink=%v", richLink), func(t *testing.T) {
 					raw := Message{
@@ -281,10 +164,8 @@ func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.
 				})
 			}
 
-			mu.Lock()
-			defer mu.Unlock()
-			if requestedEmpty {
-				t.Fatal("empty payload generated an HTTP request")
+			if n := f.count("", "/api/v1/attachment/empty"); n != 0 {
+				t.Fatalf("expected no request for the empty payload, got %d", n)
 			}
 		})
 	}
@@ -318,7 +199,7 @@ func TestAttachmentDownloadFailureWarnings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tmpDir := t.TempDir()
 			t.Setenv("TMPDIR", tmpDir)
-			bb, _ := newTestConnector(t, "http://bluebubbles.invalid")
+			bb, _ := newTestConnector(t)
 			var logs bytes.Buffer
 			bb.log = zerolog.New(&logs)
 			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -428,7 +309,7 @@ func TestLegacyDownloadAttachmentDoesNotFalseWarnOnInfoError(t *testing.T) {
 	// source Attachment metadata. When /api/v1/attachment/{guid} fails with an
 	// ordinary non-timeout HTTP error, TransferState is unknown and must not be
 	// reported as an iCloud-only attachment.
-	bb, _ := newTestConnector(t, "http://bluebubbles.invalid")
+	bb, _ := newTestConnector(t)
 	var logs bytes.Buffer
 	bb.log = zerolog.New(&logs)
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -461,15 +342,6 @@ func TestLegacyDownloadAttachmentDoesNotFalseWarnOnInfoError(t *testing.T) {
 	}
 }
 
-type captionConfigBridge struct {
-	*fakeBridge
-	captionInMessage bool
-}
-
-func (b *captionConfigBridge) IsCaptionInMessage() bool {
-	return b.captionInMessage
-}
-
 func TestEditAttachmentFilteringConsistency(t *testing.T) {
 	emptyPayload := Attachment{
 		GUID:           "att-empty-plugin",
@@ -488,29 +360,10 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 
 	for _, captionInMessage := range []bool{false, true} {
 		t.Run(fmt.Sprintf("captionInMessage=%v", captionInMessage), func(t *testing.T) {
-			var mu sync.Mutex
-			var requestedPaths []string
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				requestedPaths = append(requestedPaths, r.URL.Path)
-				mu.Unlock()
-				switch r.URL.Path {
-				case "/api/v1/attachment/" + realPhoto.GUID:
-					_ = json.NewEncoder(w).Encode(apiResponse[Attachment]{Status: 200, Data: realPhoto})
-				case "/api/v1/attachment/" + realPhoto.GUID + "/download":
-					_, _ = w.Write([]byte("photo-bin"))
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
-
-			fb := &captionConfigBridge{
-				fakeBridge:       newFakeBridge(srv.URL, "secret-pw"),
-				captionInMessage: captionInMessage,
-			}
-			api := New(fb)
-			bb := api.(*blueBubbles)
+			f := newFakeBB(t)
+			f.addAttachment(realPhoto, []byte("photo-bin"))
+			bb, fb := f.connector()
+			fb.captionInMessage = captionInMessage
 
 			baseMs := time.Now().Add(-time.Minute).UnixMilli()
 			editMsg := Message{
@@ -533,9 +386,7 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 			if len(delivered.Attachments) != 1 || delivered.Attachments[0].Name() != realPhoto.TransferName {
 				t.Fatalf("expected 1 filtered attachment (%s) on delivery, got %+v", realPhoto.GUID, delivered.Attachments)
 			}
-			mu.Lock()
-			requestedPaths = nil
-			mu.Unlock()
+			before := f.count("", "/api/v1/attachment/")
 
 			if err := bb.handleEvent(MessageUpdated, rawJSON); err != nil {
 				t.Fatalf("handleMessageUpdated failed: %v", err)
@@ -548,21 +399,17 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 				t.Fatalf("expected 1 filtered attachment (%s) on edit, got %+v", realPhoto.GUID, forwarded.Attachments)
 			}
 
-			mu.Lock()
-			paths := append([]string(nil), requestedPaths...)
-			mu.Unlock()
-			for _, p := range paths {
-				if strings.Contains(p, emptyPayload.GUID) {
-					t.Fatalf("empty hidden plugin payload must never be requested: %v", paths)
-				}
+			if n := f.count("", "/api/v1/attachment/"+emptyPayload.GUID); n != 0 {
+				t.Fatalf("expected no request for the empty payload, got %d", n)
 			}
+			paths := f.count("", "/api/v1/attachment/") - before
 			_, downloaded := forwarded.Attachments[0].(*imessage.LocalFile)
 			if captionInMessage {
-				if len(paths) != 2 || !downloaded {
+				if paths != 2 || !downloaded {
 					t.Fatalf("captionInMessage=true edit with 1 effective attachment must download it; paths=%v att=%+v", paths, forwarded.Attachments[0])
 				}
 			} else {
-				if len(paths) != 0 || downloaded {
+				if paths != 0 || downloaded {
 					t.Fatalf("captionInMessage=false edit must stay metadata-only; paths=%v att=%+v", paths, forwarded.Attachments[0])
 				}
 			}

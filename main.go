@@ -19,6 +19,7 @@ package main
 import (
 	_ "embed"
 	"errors"
+	"regexp"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -77,6 +78,12 @@ type IMBridge struct {
 	puppets       map[string]*Puppet
 	puppetsLock   sync.Mutex
 	latestState   atomic.Pointer[imessage.BridgeStatus]
+	// background tracks puppet profile updates spreading to portals, so Stop
+	// can wait for them before the database closes.
+	background sync.WaitGroup
+
+	userIDRegex     *regexp.Regexp
+	userIDRegexOnce sync.Once
 
 	SendStatusStartTS    int64
 	sendStatusUpdateInfo bool
@@ -449,6 +456,7 @@ func (br *IMBridge) Stop() {
 	br.stopOnce.Do(func() { close(br.stop) })
 	br.IM.Stop()
 	br.IMHandler.Stop()
+	br.background.Wait()
 }
 
 func main() {

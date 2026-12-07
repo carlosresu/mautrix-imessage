@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -38,13 +37,9 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-var userIDRegex *regexp.Regexp
-
 func (br *IMBridge) ParsePuppetMXID(mxid id.UserID) (string, bool) {
-	if userIDRegex == nil {
-		userIDRegex = br.Config.MakeUserIDRegex("(.+)")
-	}
-	match := userIDRegex.FindStringSubmatch(string(mxid))
+	br.userIDRegexOnce.Do(func() { br.userIDRegex = br.Config.MakeUserIDRegex("(.+)") })
+	match := br.userIDRegex.FindStringSubmatch(string(mxid))
 	if match == nil || len(match) != 2 {
 		return "", false
 	}
@@ -192,7 +187,7 @@ func (puppet *Puppet) UpdateNameDirect(name string) bool {
 			return false
 		}
 		puppet.Displayname = newName
-		go puppet.updatePortalNameValue(newName)
+		puppet.bridge.background.Go(func() { puppet.updatePortalNameValue(newName) })
 		return true
 	}
 	return false
@@ -232,7 +227,8 @@ func (puppet *Puppet) UpdateAvatarFromMXC(mxc id.ContentURI) bool {
 		return false
 	}
 	puppet.AvatarURL = mxc
-	go puppet.updatePortalAvatarValue(mxc, copyAvatarHash(puppet.AvatarHash))
+	avatarHash := copyAvatarHash(puppet.AvatarHash)
+	puppet.bridge.background.Go(func() { puppet.updatePortalAvatarValue(mxc, avatarHash) })
 	return true
 }
 
@@ -351,7 +347,7 @@ func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
 	mxc, err := id.ParseContentURI(rawURL)
 	if err != nil {
-		go puppet.backgroundAvatarUpdate(rawURL)
+		puppet.bridge.background.Go(func() { puppet.backgroundAvatarUpdate(rawURL) })
 		return
 	}
 	puppet.UpdateAvatarFromMXC(mxc)

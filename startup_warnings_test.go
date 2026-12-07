@@ -15,6 +15,7 @@ import (
 )
 
 func TestLogStartupConfigWarnings(t *testing.T) {
+	t.Parallel()
 	const (
 		hungry   = bridgeconfig.SoftwareHungry
 		standard = bridgeconfig.SoftwareStandard
@@ -63,6 +64,7 @@ func TestLogStartupConfigWarnings(t *testing.T) {
 }
 
 func TestDaysToDurationKeepsFractions(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		days float64
 		want time.Duration

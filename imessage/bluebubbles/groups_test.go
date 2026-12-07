@@ -1,0 +1,123 @@
+package bluebubbles
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"go.mau.fi/mautrix-imessage/imessage"
+)
+
+const group = "iMessage;+;chat123"
+
+func TestGroupAdmin(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.on("PUT /api/v1/chat/"+group, reply(nil))
+	f.on("POST /api/v1/chat/"+group+"/*", reply(nil))
+	f.on("DELETE /api/v1/chat/"+group+"/icon", reply(nil))
+	bb, _ := f.connector()
+
+	bb.usingPrivateAPI.Store(false)
+	if err := bb.SetGroupName(group, "New Name"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported without the Private API, got %v", err)
+	}
+	bb.usingPrivateAPI.Store(true)
+	for _, chat := range []string{dm, "SMS;+;chat123"} {
+		if err := bb.SetGroupName(chat, "Nope"); err == nil {
+			t.Errorf("expected renaming %s to fail", chat)
+		}
+	}
+
+	steps := []error{
+		bb.AddGroupParticipant(group, "(555) 222-3333"),
+		bb.RemoveGroupParticipant(group, "iMessage;-;alice@example.com"),
+		bb.SetGroupAvatar(group, "group.png", []byte("png-data")),
+		bb.RemoveGroupAvatar(group),
+		bb.LeaveGroup(group),
+	}
+	if err := errors.Join(steps...); err != nil {
+		t.Fatal(err)
+	}
+	var added, removed ChatParticipantRequest
+	f.log("POST", "/api/v1/chat/"+group+"/participant/add")[0].decode(t, &added)
+	f.log("POST", "/api/v1/chat/"+group+"/participant/remove")[0].decode(t, &removed)
+	if added.Address != "+5552223333" || removed.Address != "alice@example.com" {
+		t.Fatalf("participants: added %+v, removed %+v", added, removed)
+	}
+	icon := f.log("POST", "/api/v1/chat/"+group+"/icon")
+	if len(icon) != 1 || icon[0].Form.File["icon"][0].Filename != "group.png" {
+		t.Fatalf("unexpected icon upload %+v", icon)
+	}
+	if f.count("DELETE", "/api/v1/chat/"+group+"/icon") != 1 || f.count("POST", "/api/v1/chat/"+group+"/leave") != 1 {
+		t.Fatal("expected the icon removed and the group left")
+	}
+}
+
+// The echo of a rename made from Matrix is dropped; other renames go through.
+func TestRenameEchoSuppression(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.on("PUT /api/v1/chat/"+group, reply(nil))
+	bb, _ := f.connector()
+	bb.usingPrivateAPI.Store(true)
+	if err := bb.SetGroupName(group, "Weekend Trip"); err != nil {
+		t.Fatal(err)
+	}
+	var rename UpdateChatRequest
+	f.log("PUT", "/api/v1/chat/"+group)[0].decode(t, &rename)
+	if rename.DisplayName != "Weekend Trip" {
+		t.Fatalf("unexpected rename %+v", rename)
+	}
+	// A rename rejected locally doesn't displace the pending echo.
+	bb.usingPrivateAPI.Store(false)
+	if err := bb.SetGroupName(group, "Rejected"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported, got %v", err)
+	}
+	renameEvent := func(guid, title string) json.RawMessage {
+		return json.RawMessage(`{"guid":"` + guid + `","itemType":2,"groupTitle":"` + title + `","dateCreated":1700000000000,"chats":[{"guid":"` + group + `"}]}`)
+	}
+	if err := bb.handleEvent(NewMessage, renameEvent("rn-1", "Weekend Trip")); err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := recvMessage(bb, nil); ok {
+		t.Fatalf("expected the echo dropped, got %+v", msg)
+	}
+	if err := bb.handleEvent(NewMessage, renameEvent("rn-2", "Beach Trip")); err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := recvMessage(bb, nil); !ok {
+		t.Fatal("expected the remote rename")
+	} else if r, isRename := msg.(*imessage.Rename); !isRename || r.NewName != "Beach Trip" {
+		t.Fatalf("unexpected message %+v", msg)
+	}
+}
+
+func TestResolveIdentifier(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.on("GET /api/v1/handle/+15551112222", reply(Handle{Address: "+15551112222", Service: "SMS"}))
+	f.on("GET /api/v1/handle/+15559998888", fail(http.StatusNotFound, "Handle does not exist!"))
+	f.on("GET /api/v1/handle/+15550000000", fail(http.StatusInternalServerError, "db locked"))
+	// macOS Sequoia's unified chats are reused when they exist.
+	f.on("GET /api/v1/handle/+15554445555", reply(Handle{Address: "+15554445555", Service: "iMessage"}))
+	f.on("GET /api/v1/chat/any;-;+15554445555", reply(&Chat{GUID: "any;-;+15554445555"}))
+	f.on("GET /api/v1/handle/+15553334444", reply(Handle{Address: "+15553334444", Service: "RCS"}))
+	bb, _ := f.connector()
+	cases := map[string]string{
+		"+1 (555) 111-2222": "SMS;-;+15551112222",
+		"+15559998888":      "iMessage;-;+15559998888", // first contact
+		"+15554445555":      "any;-;+15554445555",
+		"+15553334444":      "RCS;-;+15553334444",
+	}
+	for in, want := range cases {
+		if got, err := bb.ResolveIdentifier(in); err != nil || got != want {
+			t.Errorf("ResolveIdentifier(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	if _, err := bb.ResolveIdentifier("+15550000000"); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected the HTTP 500 to propagate, got %v", err)
+	}
+}

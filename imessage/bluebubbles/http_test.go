@@ -24,7 +24,7 @@ func serveBodies(bb *blueBubbles, bodies map[string]string) {
 }
 
 func TestEmptyResponseBodyIsAnError(t *testing.T) {
-	bb, _ := newTestConnector(t, "http://bb.local:1234")
+	bb, _ := newTestConnector(t)
 	serveBodies(bb, map[string]string{})
 
 	// An empty /server/info must not switch off a working Private API.
@@ -63,7 +63,7 @@ func TestReadReceiptResponseBodies(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			bb, _ := newTestConnector(t, "http://bb.local:1234")
+			bb, _ := newTestConnector(t)
 			serveBodies(bb, map[string]string{"/api/v1/chat/" + chatID + "/read": tc.body})
 			err := bb.sendReadReceiptNow(context.Background(), chatID, time.Time{})
 			if (err != nil) != tc.wantErr {
@@ -76,7 +76,7 @@ func TestReadReceiptResponseBodies(t *testing.T) {
 func TestEnvelopeErrorsAreRedacted(t *testing.T) {
 	const secret = "super-secret-bb-pw"
 	const chatID = "iMessage;-;+15551234567"
-	bb, fb := newTestConnector(t, "http://bb.local:1234")
+	bb, fb := newTestConnector(t)
 	fb.cfg.BlueBubblesPassword = secret
 	bb.usingPrivateAPI.Store(true)
 	failure := `{"status":500,"message":"bad password ` + secret + `"}`
@@ -100,7 +100,7 @@ func TestEnvelopeErrorsAreRedacted(t *testing.T) {
 }
 
 func TestEditMessageRejectsEmptyTargetGUID(t *testing.T) {
-	bb, _ := newTestConnector(t, "http://bb.local:1234")
+	bb, _ := newTestConnector(t)
 	bb.usingPrivateAPI.Store(true)
 	called := false
 	bb.sendHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {

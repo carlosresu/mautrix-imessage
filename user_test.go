@@ -1,359 +1,553 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"go.mau.fi/util/dbutil"
-	log "maunium.net/go/maulogger/v2"
 	"maunium.net/go/mautrix"
-	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
-	"go.mau.fi/mautrix-imessage/database"
-	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-func newTestUserDB(t *testing.T, name string) *database.Database {
-	t.Helper()
-	rawDB, err := dbutil.NewWithDialect("file:"+name+"?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
-	if err != nil {
-		t.Fatalf("failed to open sqlite db: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = rawDB.Close()
-	})
-
-	db := database.New(rawDB, log.DefaultLogger)
-	if err := db.Upgrade(); err != nil {
-		t.Fatalf("database upgrade failed: %v", err)
-	}
-	return db
+func withSharedSecret(cfg *config.Config) {
+	cfg.Bridge.LoginSharedSecret = "shared-secret"
+	cfg.Bridge.SyncDirectChatList = true
 }
 
-func TestGetIUserLazyInitBeforeStartAndConcurrent(t *testing.T) {
-	db := newTestUserDB(t, "user_lazy_init_test")
-	br := &IMBridge{
-		DB: db,
-		Config: &config.Config{
-			Bridge: config.BridgeConfig{
-				User: "@alice:example.com",
-			},
-		},
-		userCache: make(map[id.UserID]*User),
+// setDoublePuppetToken gives the user a double puppet token without checking
+// it, as a stored token that may have expired since.
+func setDoublePuppetToken(t *testing.T, br *IMBridge, token string) *User {
+	t.Helper()
+	user := br.ensureUser()
+	intent, err := user.newDoublePuppetIntent(token)
+	if err != nil {
+		t.Fatal(err)
 	}
-	br.Log = log.DefaultLogger
+	user.AccessToken, user.DoublePuppetIntent = token, intent
+	user.Update()
+	return user
+}
 
-	// Simulate early Matrix events arriving after DB.Upgrade() and EventProcessor.Start()
-	// but before IMBridge.Start() runs.
+func loginsOf(hs *fakeHS) int { return hs.count(on("login"), succeeded) }
+
+// Matrix events can arrive before Start has loaded the user (PR #36 stage 1
+// hangs). GetIUser must load the user once, from any goroutine.
+func TestPrimaryUserLoadsOnceUnderConcurrentLookups(t *testing.T) {
+	t.Parallel()
+	br, _, _ := newUnstartedTestBridge(t)
+	br.markReady()
 	const workers = 16
-	results := make([]*User, workers)
-	extResults := make([]*User, workers)
+	primary, external := make([]bridge.User, workers), make([]bridge.User, workers)
 	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		i := i
+	for i := range workers {
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = br.GetIUser("@alice:example.com", true).(*User)
-			extResults[i] = br.GetIUser("@bob:example.com", true).(*User)
+			primary[i] = br.GetIUser(testUser, true)
+			external[i] = br.GetIUser("@bob:example.com", true)
 		}()
 	}
 	wg.Wait()
-
-	primary := br.ensureUser()
-	if primary == nil || primary.MXID != "@alice:example.com" {
-		t.Fatalf("expected primary user @alice:example.com, got %+v", primary)
-	}
-	for i, got := range results {
-		if got != primary {
-			t.Fatalf("worker %d got different primary user pointer: %p != %p", i, got, primary)
+	user := br.ensureUser()
+	for i := range workers {
+		if primary[i] != user || external[i] != external[0] {
+			t.Fatalf("worker %d got a different user object", i)
 		}
 	}
-	if !primary.IsLoggedIn() {
-		t.Fatal("expected primary user to report IsLoggedIn() == true")
+	if !user.IsLoggedIn() || external[0].IsLoggedIn() || external[0].GetMXID() != "@bob:example.com" {
+		t.Fatalf("unexpected users: primary logged in %v, external %+v", user.IsLoggedIn(), external[0])
 	}
-
-	// Verify the user row was actually persisted in the upgraded database.
-	dbUser := db.User.GetByMXID("@alice:example.com")
-	if dbUser == nil || dbUser.MXID != "@alice:example.com" {
-		t.Fatalf("expected primary user to be persisted in db, got %+v", dbUser)
-	}
-
-	// Verify external user caching and create=false behavior.
-	firstExt := extResults[0]
-	if firstExt == nil || firstExt.MXID != "@bob:example.com" || firstExt.IsLoggedIn() {
-		t.Fatalf("unexpected external user: %+v", firstExt)
-	}
-	for i, got := range extResults {
-		if got != firstExt {
-			t.Fatalf("worker %d got different external user pointer: %p != %p", i, got, firstExt)
-		}
+	if row := br.DB.User.GetByMXID(testUser); row == nil {
+		t.Fatal("expected the primary user to be stored")
 	}
 	if got := br.GetIUser("@nobody:example.com", false); got != nil {
-		t.Fatalf("expected nil for unknown user with create=false, got %+v", got)
+		t.Fatalf("expected no user for an unknown ID without create, got %+v", got)
 	}
 }
 
-func TestHandleMatrixTypingBeforeStartDoesNotPanic(t *testing.T) {
-	db := newTestUserDB(t, "typing_lazy_init_test")
-	br := &IMBridge{
-		DB: db,
-		Config: &config.Config{
-			Bridge: config.BridgeConfig{
-				User: "@alice:example.com",
-			},
-		},
-	}
-	br.Log = log.DefaultLogger
+// Matrix handlers that arrive before Start finishes wait for it, and are
+// dropped (seeing a blocked user) if the bridge stops first.
+func TestReadyGate(t *testing.T) {
+	t.Parallel()
+	for _, stop := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ready", true: "stopped"}[stop], func(t *testing.T) {
+			br, im, _ := newUnstartedTestBridge(t)
+			portal := br.GetPortalByGUID("iMessage;-;+15551234567")
+			users := make(chan bridge.User, 1)
+			typed := make(chan struct{})
+			go func() { users <- br.GetIUser(testUser, true) }()
+			go func() {
+				portal.HandleMatrixTyping([]id.UserID{testUser})
+				close(typed)
+			}()
+			select {
+			case <-users:
+				t.Fatal("GetIUser returned before the bridge was ready")
+			case <-typed:
+				t.Fatal("HandleMatrixTyping returned before the bridge was ready")
+			default:
+			}
 
-	portal := &Portal{
-		Portal: &database.Portal{
-			GUID: "iMessage;-;+15551234567",
-		},
-		Identifier: imessage.ParseIdentifier("iMessage;-;+15551234567"),
-		bridge:     br,
-		log:        log.DefaultLogger,
-	}
-
-	// Should lazily load br.user instead of panicking on nil br.user.
-	portal.HandleMatrixTyping([]id.UserID{"@other:example.com"})
-	if br.user == nil || br.user.MXID != "@alice:example.com" {
-		t.Fatalf("expected HandleMatrixTyping to initialize br.user, got %+v", br.user)
+			if stop {
+				br.Stop()
+			} else {
+				startTestBridge(br)
+			}
+			br.markReady() // idempotent, and must not undo a stop
+			var got bridge.User
+			select {
+			case got = <-users:
+			case <-time.After(2 * time.Second):
+				t.Fatal("GetIUser didn't return")
+			}
+			waitClosed(t, typed, "HandleMatrixTyping")
+			if stop {
+				if got.GetPermissionLevel() != bridgeconfig.PermissionLevelBlock || got.IsLoggedIn() || br.user != nil {
+					t.Fatalf("expected a blocked user and no loaded user after stop, got %+v", got)
+				}
+				if br.GetIUser(testUser, false) != nil {
+					t.Fatal("expected no user without create after stop")
+				}
+				return
+			}
+			if got != br.user {
+				t.Fatalf("expected the primary user, got %+v", got)
+			}
+			if typing := sentOf[SentTyping](im); len(typing) != 1 || !typing[0].Typing {
+				t.Fatalf("expected the typing notification to reach iMessage, got %+v", typing)
+			}
+		})
 	}
 }
 
-func TestReadyGateDelaysEarlyHandlersUntilStartupCompletes(t *testing.T) {
-	db := newTestUserDB(t, "ready_gate_test")
-	br := &IMBridge{
-		DB:    db,
-		ready: make(chan struct{}),
-		Config: &config.Config{
-			Bridge: config.BridgeConfig{
-				User: "@alice:example.com",
-			},
-		},
-	}
-	br.Log = log.DefaultLogger
-
-	portal := &Portal{
-		Portal: &database.Portal{
-			GUID: "iMessage;-;+15551234567",
-		},
-		Identifier: imessage.ParseIdentifier("iMessage;-;+15551234567"),
-		bridge:     br,
-		log:        log.DefaultLogger,
-	}
-
-	userDone := make(chan *User, 1)
-	go func() {
-		userDone <- br.GetIUser("@alice:example.com", true).(*User)
-	}()
-
-	typingDone := make(chan struct{}, 1)
-	go func() {
-		portal.HandleMatrixTyping([]id.UserID{"@other:example.com"})
-		typingDone <- struct{}{}
-	}()
-
-	// Neither handler should proceed before markReady().
-	select {
-	case u := <-userDone:
-		t.Fatalf("GetIUser returned before markReady(): %+v", u)
-	case <-typingDone:
-		t.Fatal("HandleMatrixTyping returned before markReady()")
-	case <-time.After(30 * time.Millisecond):
-	}
-
-	// Simulate Start() loading the user and populating double-puppet state before markReady().
+func TestGetSpaceRoomCreatesOneSpace(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t, withBridge(func(c *config.BridgeConfig) { c.PersonalFilteringSpaces = true }))
+	entered, release := hs.gate(on("createRoom"))
 	user := br.ensureUser()
-	dpIntent := &appservice.IntentAPI{}
-	user.AccessToken = "double-puppet-token"
-	user.DoublePuppetIntent = dpIntent
-	user.Update()
-	br.markReady()
-	// Calling markReady() again (e.g. via defer/Stop) must be idempotent.
-	br.markReady()
-
-	select {
-	case got := <-userDone:
-		if got != user {
-			t.Fatalf("expected primary user %p, got %p", user, got)
-		}
-		if got.AccessToken != "double-puppet-token" || got.DoublePuppetIntent != dpIntent {
-			t.Fatalf("expected double-puppet fields initialized before GetIUser returned, got token=%q intent=%v", got.AccessToken, got.DoublePuppetIntent)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for GetIUser after markReady()")
-	}
-
-	select {
-	case <-typingDone:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for HandleMatrixTyping after markReady()")
-	}
-}
-
-func TestReadyGateDropsEarlyHandlersOnStop(t *testing.T) {
-	br := &IMBridge{
-		ready: make(chan struct{}),
-		stop:  make(chan struct{}),
-		Config: &config.Config{
-			Bridge: config.BridgeConfig{
-				User: "@alice:example.com",
-			},
-		},
-	}
-	br.Log = log.DefaultLogger
-
-	portal := &Portal{
-		Portal: &database.Portal{
-			GUID: "iMessage;-;+15551234567",
-		},
-		Identifier: imessage.ParseIdentifier("iMessage;-;+15551234567"),
-		bridge:     br,
-		log:        log.DefaultLogger,
-	}
-
-	userDone := make(chan bridge.User, 1)
-	go func() {
-		userDone <- br.GetIUser("@alice:example.com", true)
-	}()
-
-	typingDone := make(chan struct{}, 1)
-	go func() {
-		portal.HandleMatrixTyping([]id.UserID{"@alice:example.com"})
-		typingDone <- struct{}{}
-	}()
-
-	select {
-	case u := <-userDone:
-		t.Fatalf("GetIUser returned before markStopped(): %+v", u)
-	case <-typingDone:
-		t.Fatal("HandleMatrixTyping returned before markStopped()")
-	case <-time.After(30 * time.Millisecond):
-	}
-
-	br.stopOnce.Do(func() { close(br.stop) })
-	// Calling markStopped() again must be idempotent.
-	br.stopOnce.Do(func() { close(br.stop) })
-
-	select {
-	case got := <-userDone:
-		if got == nil {
-			t.Fatal("expected non-nil blocked user from GetIUser(..., true) after markStopped()")
-		}
-		if got.GetPermissionLevel() != bridgeconfig.PermissionLevelBlock || got.IsLoggedIn() || got.GetMXID() != "@alice:example.com" {
-			t.Fatalf("expected blocked user for @alice:example.com, got perm=%v loggedIn=%v mxid=%s",
-				got.GetPermissionLevel(), got.IsLoggedIn(), got.GetMXID())
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for GetIUser after markStopped()")
-	}
-
-	select {
-	case <-typingDone:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for HandleMatrixTyping after markStopped()")
-	}
-
-	// Even if ready is later closed (e.g. deferred markReady()), stopped stays sticky.
-	br.markReady()
-	if got := br.GetIUser("@alice:example.com", false); got != nil {
-		t.Fatalf("expected nil from GetIUser(..., false) once stopped, got %+v", got)
-	}
-	if got := br.GetIUser("@alice:example.com", true); got == nil || got.GetPermissionLevel() != bridgeconfig.PermissionLevelBlock {
-		t.Fatalf("expected blocked user from GetIUser(..., true) once stopped, got %+v", got)
-	}
-	if br.user != nil {
-		t.Fatalf("expected dropped handlers not to load br.user during shutdown, got %+v", br.user)
-	}
-}
-
-func TestGetSpaceRoomConcurrentCreatesSingleSpace(t *testing.T) {
-	db := newTestUserDB(t, "user_space_room_concurrent_test")
-
-	var createCount atomic.Int32
-	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/createRoom") {
-			n := createCount.Add(1)
-			// Widen the window for concurrent callers to observe an empty SpaceRoom.
-			time.Sleep(20 * time.Millisecond)
-			_, _ = fmt.Fprintf(w, `{"room_id":"!space-%d:example.com"}`, n)
-			return
-		}
-		_, _ = w.Write([]byte(`{}`))
-	}))
-	defer mxSrv.Close()
-
-	as := appservice.Create()
-	as.HomeserverDomain = "example.com"
-	as.Registration = &appservice.Registration{
-		SenderLocalpart: "imessagebot",
-		AppToken:        "app-token",
-	}
-	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
-		t.Fatalf("SetHomeserverURL failed: %v", err)
-	}
-	client, err := mautrix.NewClient(mxSrv.URL, "@bot:example.com", "tok")
-	if err != nil {
-		t.Fatalf("NewClient failed: %v", err)
-	}
-	bot := as.NewIntentAPI("bot")
-	bot.Client = client
-	bot.UserID = "@bot:example.com"
-	as.StateStore.MarkRegistered(bot.UserID)
-
-	br := &IMBridge{
-		DB: db,
-		Config: &config.Config{
-			BaseConfig: &bridgeconfig.BaseConfig{},
-			Bridge: config.BridgeConfig{
-				User:                    "@alice:example.com",
-				PersonalFilteringSpaces: true,
-			},
-		},
-	}
-	br.Log = log.DefaultLogger
-	br.AS = as
-	br.Bot = bot
-	user := br.ensureUser()
-
-	const workers = 16
+	const workers = 8
 	results := make([]id.RoomID, workers)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		i := i
+	var started, done sync.WaitGroup
+	for i := range workers {
+		started.Add(1)
+		done.Add(1)
 		go func() {
-			defer wg.Done()
-			<-start
+			defer done.Done()
+			started.Done()
 			results[i] = user.GetSpaceRoom()
 		}()
 	}
-	close(start)
-	wg.Wait()
-
-	if got := createCount.Load(); got != 1 {
-		t.Fatalf("expected exactly one space room creation, got %d", got)
+	started.Wait()
+	<-entered
+	release()
+	done.Wait()
+	if n := hs.count(on("createRoom")); n != 1 {
+		t.Fatalf("expected one space to be created, got %d", n)
 	}
-	for i, roomID := range results {
-		if roomID != "!space-1:example.com" {
-			t.Fatalf("worker %d got space room %q, expected !space-1:example.com", i, roomID)
+	for i, room := range results {
+		if room == "" || room != results[0] {
+			t.Fatalf("worker %d got space %q, want %q", i, room, results[0])
 		}
 	}
-	if dbUser := db.User.GetByMXID("@alice:example.com"); dbUser == nil || dbUser.SpaceRoom != "!space-1:example.com" {
-		t.Fatalf("expected space room persisted, got %+v", dbUser)
+	if row := br.DB.User.GetByMXID(testUser); row.SpaceRoom != results[0] {
+		t.Fatalf("expected the space to be stored, got %q", row.SpaceRoom)
+	}
+}
+
+func TestDoublePuppetLoginAndLogout(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t, withSharedSecret)
+	user := loginDoublePuppet(t, br, hs, "good-token")
+
+	if err := user.SwitchCustomMXID("other-token", "@bob:example.com"); err == nil {
+		t.Fatal("expected a token for another user to be rejected")
+	}
+	// A mistyped token fails without losing the working one.
+	if err := user.SwitchCustomMXID("mistyped-token", testUser); err == nil {
+		t.Fatal("expected an invalid token to be rejected")
+	}
+	if intent := user.CustomIntent(); intent == nil || intent.AccessToken != "good-token" {
+		t.Fatalf("expected the working token to stay, got %+v", intent)
+	}
+	if row := br.DB.User.GetByMXID(testUser); row.AccessToken != "good-token" {
+		t.Fatalf("expected the stored token to stay, got %q", row.AccessToken)
+	}
+
+	// Concurrent writes to the user row keep it consistent (run with -race).
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			user.SetManagementRoom("!mgmt:example.com")
+		}
+	}()
+	for range 10 {
+		if err := user.SwitchCustomMXID("good-token", testUser); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+	if row := br.DB.User.GetByMXID(testUser); row.AccessToken != "good-token" || row.ManagementRoom != "!mgmt:example.com" {
+		t.Fatalf("inconsistent user row: %+v", row)
+	}
+
+	// logout-matrix clears the token, and a restart doesn't log back in with
+	// the shared secret.
+	if err := user.SwitchCustomMXID("", ""); err != nil {
+		t.Fatal(err)
+	}
+	if user.CustomIntent() != nil || br.DB.User.GetByMXID(testUser).AccessToken != "" {
+		t.Fatal("expected logout to clear the double puppet")
+	}
+	restarted := restartBridge(t, br, hs, withSharedSecret)
+	restarted.ensureUser().initDoublePuppet()
+	if restarted.ensureUser().CustomIntent() != nil || loginsOf(hs) != 0 {
+		t.Fatalf("expected the logout to survive a restart, got %d logins", loginsOf(hs))
+	}
+}
+
+func TestDoublePuppetRelogin(t *testing.T) {
+	t.Parallel()
+	t.Run("replaces the token and intent", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret)
+		user := setDoublePuppetToken(t, br, "dead-token")
+		if !user.tryRelogin("dead-token", mautrix.MUnknownToken, "test") {
+			t.Fatal("expected the relogin to succeed")
+		}
+		token := user.CustomIntent().AccessToken
+		if token == "dead-token" || br.DB.User.GetByMXID(testUser).AccessToken != token {
+			t.Fatalf("expected the new token %q to be used and stored", token)
+		}
+		if loginsOf(hs) != 1 {
+			t.Fatalf("expected one login, got %d", loginsOf(hs))
+		}
+	})
+	t.Run("concurrent failures log in once", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret)
+		user := setDoublePuppetToken(t, br, "dead-token")
+		var wg sync.WaitGroup
+		results := make([]bool, 8)
+		for i := range results {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				results[i] = user.tryRelogin("dead-token", mautrix.MUnknownToken, "test")
+			}()
+		}
+		wg.Wait()
+		for i, ok := range results {
+			if !ok {
+				t.Fatalf("caller %d didn't get a usable token", i)
+			}
+		}
+		if loginsOf(hs) != 1 {
+			t.Fatalf("expected one login, got %d", loginsOf(hs))
+		}
+	})
+	t.Run("not after logout", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret)
+		user := setDoublePuppetToken(t, br, "dead-token")
+		if err := user.SwitchCustomMXID("", ""); err != nil {
+			t.Fatal(err)
+		}
+		if user.tryRelogin("dead-token", mautrix.MUnknownToken, "test") || hs.count(on("login")) != 0 {
+			t.Fatal("expected no relogin after a manual logout")
+		}
+	})
+	t.Run("cooldown after a failed login", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret)
+		hs.fail(on("login"), http.StatusForbidden, "M_FORBIDDEN")
+		user := setDoublePuppetToken(t, br, "dead-token")
+		for range 5 {
+			if user.tryRelogin("dead-token", mautrix.MUnknownToken, "test") {
+				t.Fatal("expected the relogin to fail")
+			}
+		}
+		if n := hs.count(on("login")); n != 1 {
+			t.Fatalf("expected one login attempt during the cooldown, got %d", n)
+		}
+		user.doublePuppetSwitchLock.Lock()
+		user.reloginFailedAt = user.reloginFailedAt.Add(-reloginFailureCooldown)
+		user.doublePuppetSwitchLock.Unlock()
+		user.tryRelogin("dead-token", mautrix.MUnknownToken, "test")
+		if n := hs.count(on("login")); n != 2 {
+			t.Fatalf("expected another attempt after the cooldown, got %d", n)
+		}
+	})
+	t.Run("only for unknown tokens on the double puppet", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret)
+		user := setDoublePuppetToken(t, br, "dead-token")
+		intent := user.CustomIntent()
+		if user.refreshedDoublePuppetIntent(intent, mautrix.MForbidden, "test") != nil ||
+			user.refreshedDoublePuppetIntent(br.Bot, mautrix.MUnknownToken, "test") != nil || hs.count(on("login")) != 0 {
+			t.Fatal("expected no relogin for other errors or other intents")
+		}
+		got := user.refreshedDoublePuppetIntent(intent, fmt.Errorf("upload: %w", mautrix.MUnknownToken), "test")
+		if got == nil || got.AccessToken == "dead-token" {
+			t.Fatalf("expected a refreshed intent, got %+v", got)
+		}
+	})
+}
+
+// Sends and uploads made as the double puppet log in again and retry once
+// when the token was invalidated.
+func TestDoublePuppetRequestsRetryAfterRelogin(t *testing.T) {
+	t.Parallel()
+	sentWithNewToken := func(hs *fakeHS, route string) int {
+		return hs.count(on(route), succeeded, func(r hsRequest) bool {
+			return r.Actor == testUser && strings.HasPrefix(r.Token, "login-token-")
+		})
+	}
+	t.Run("message", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret)
+		user := setDoublePuppetToken(t, br, "dead-token")
+		portal := seedPortal(t, br, "iMessage;-;+15550001", "!room:example.com")
+		if _, err := portal.sendMessage(user.CustomIntent(), event.EventMessage, &event.MessageEventContent{MsgType: event.MsgText, Body: "hi"}, nil, 1234); err != nil {
+			t.Fatal(err)
+		}
+		if n := sentWithNewToken(hs, "send"); n != 1 {
+			t.Fatalf("expected one send with the new token, got %d", n)
+		}
+	})
+	t.Run("upload", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret)
+		user := setDoublePuppetToken(t, br, "dead-token")
+		portal := seedPortal(t, br, "iMessage;-;+15550001", "!room:example.com")
+		if _, err := portal.uploadMedia(user.CustomIntent(), mautrix.ReqUploadMedia{ContentBytes: []byte("data"), ContentType: "text/plain"}, "msg1"); err != nil {
+			t.Fatal(err)
+		}
+		if n := sentWithNewToken(hs, "upload"); n != 1 {
+			t.Fatalf("expected one upload with the new token, got %d", n)
+		}
+	})
+	t.Run("async upload into the allocated MXC", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret, func(cfg *config.Config) { cfg.Homeserver.AsyncMedia = true })
+		hs.addToken("good-token", testUser)
+		user := setDoublePuppetToken(t, br, "good-token")
+		// The token expires right after the MXC is allocated.
+		hs.afterOnce(on("create_mxc"), func(r hsRequest) { hs.revokeToken(r.Token) })
+		portal := seedPortal(t, br, "iMessage;-;+15550001", "!room:example.com")
+		mxc, err := portal.uploadMedia(user.CustomIntent(), mautrix.ReqUploadMedia{ContentBytes: []byte("data"), ContentType: "text/plain"}, "msg1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, func() bool {
+			return hs.count(on("upload"), succeeded, func(r hsRequest) bool { return r.Key == mxc.FileID && strings.HasPrefix(r.Token, "login-token-") }) == 1
+		}, "the background upload into the allocated MXC with the new token")
+	})
+}
+
+// dmap is an m.direct map keyed by handle, or by MXID for non-ghost users.
+type dmap map[string][]id.RoomID
+
+func (d dmap) resolve(br *IMBridge) map[id.UserID][]id.RoomID {
+	if d == nil {
+		return nil
+	}
+	out := make(map[id.UserID][]id.RoomID, len(d))
+	for key, rooms := range d {
+		if strings.HasPrefix(key, "@") {
+			out[id.UserID(key)] = rooms
+		} else {
+			out[br.FormatPuppetMXID(key)] = rooms
+		}
+	}
+	return out
+}
+
+func TestUpdateDirectChats(t *testing.T) {
+	t.Parallel()
+	isGet := func(r hsRequest) bool { return r.Method == http.MethodGet }
+	isPut := func(r hsRequest) bool { return r.Method == http.MethodPut }
+	cases := []struct {
+		name     string
+		token    string // "good-token" is valid; others are expired
+		portals  map[string]id.RoomID
+		existing dmap // nil means no m.direct yet
+		setup    func(hs *fakeHS)
+		updates  []dmap // nil entries are full resyncs from the portal table
+		want     dmap   // nil means unchanged
+		puts     int
+		logins   int
+	}{{
+		name:  "full sync repairs the list from contact ghosts",
+		token: "good-token",
+		portals: map[string]id.RoomID{
+			"iMessage;-;+15550001": "!imsg:example.com", "SMS;-;+15550001": "!sms:example.com",
+			"iMessage;-;bob@example.com": "!bob:example.com", "iMessage;-;+15550002": "",
+			"iMessage;+;chat123": "!group:example.com",
+		},
+		existing: dmap{"@friend:example.com": {"!human:example.com"}, "+15550001": {"!imsg:example.com"}, "+15559999": {"!old:example.com"}},
+		updates:  []dmap{nil, nil},
+		want: dmap{"@friend:example.com": {"!human:example.com"}, "+15550001": {"!imsg:example.com", "!sms:example.com"},
+			"bob@example.com": {"!bob:example.com"}},
+		puts: 1,
+	}, {
+		name:     "full sync with no portals writes nothing",
+		token:    "good-token",
+		existing: dmap{"+15550001": {"!dm1:example.com"}},
+		updates:  []dmap{nil},
+	}, {
+		name:    "missing account data is created",
+		token:   "good-token",
+		updates: []dmap{{"+15550001": {"!dm1:example.com"}}},
+		want:    dmap{"+15550001": {"!dm1:example.com"}},
+		puts:    1,
+	}, {
+		name:     "an expired token is replaced and the update retried",
+		token:    "dead-token",
+		existing: dmap{},
+		updates:  []dmap{{"+15550001": {"!dm1:example.com"}}},
+		want:     dmap{"+15550001": {"!dm1:example.com"}},
+		puts:     1,
+		logins:   1,
+	}, {
+		name:     "hungryserv rejecting the PUT doesn't cause a relogin",
+		token:    "good-token",
+		existing: dmap{},
+		setup: func(hs *fakeHS) {
+			hs.fail(func(r hsRequest) bool { return on("account_data")(r) && isPut(r) }, http.StatusUnauthorized, "M_UNKNOWN_TOKEN")
+		},
+		updates: []dmap{{"+15550001": {"!dm1:example.com"}}},
+	}, {
+		name:     "a token that expires between GET and PUT is replaced",
+		token:    "good-token",
+		existing: dmap{},
+		setup: func(hs *fakeHS) {
+			hs.afterOnce(func(r hsRequest) bool { return on("account_data")(r) && isGet(r) }, func(r hsRequest) { hs.revokeToken(r.Token) })
+		},
+		updates: []dmap{{"+15550001": {"!dm1:example.com"}}},
+		want:    dmap{"+15550001": {"!dm1:example.com"}},
+		puts:    1,
+		logins:  1,
+	}, {
+		name:    "incremental updates keep listed rooms",
+		token:   "good-token",
+		portals: map[string]id.RoomID{"iMessage;-;+15550001": "!imsg:example.com", "SMS;-;+15550001": "!sms:example.com"},
+		updates: []dmap{nil, {"+15550001": {"!sms:example.com"}}, {"+15550001": {"!new:example.com"}}},
+		want:    dmap{"+15550001": {"!imsg:example.com", "!sms:example.com", "!new:example.com"}},
+		puts:    2,
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			br, _, hs := newTestBridge(t, withSharedSecret)
+			hs.addToken("good-token", testUser)
+			user := setDoublePuppetToken(t, br, tc.token)
+			for guid, room := range tc.portals {
+				row := br.DB.Portal.New()
+				row.GUID, row.MXID = guid, room
+				row.Insert(nil)
+			}
+			if tc.existing != nil {
+				hs.setAccountData(testUser, "m.direct", tc.existing.resolve(br))
+			}
+			if tc.setup != nil {
+				tc.setup(hs)
+			}
+			for _, update := range tc.updates {
+				user.UpdateDirectChats(update.resolve(br))
+			}
+
+			if n := hs.count(on("account_data"), isPut, succeeded); n != tc.puts {
+				t.Fatalf("expected %d m.direct writes, got %d", tc.puts, n)
+			}
+			if n := loginsOf(hs); n != tc.logins {
+				t.Fatalf("expected %d logins, got %d", tc.logins, n)
+			}
+			if tc.want != nil {
+				var got map[id.UserID][]id.RoomID
+				if err := json.Unmarshal(hs.accountDataOf(testUser, "m.direct"), &got); err != nil {
+					t.Fatal(err)
+				}
+				if !directChatsEqual(got, tc.want.resolve(br)) {
+					t.Fatalf("m.direct = %v, want %v", got, tc.want.resolve(br))
+				}
+			}
+			if tc.logins > 0 {
+				token := user.CustomIntent().AccessToken
+				if !strings.HasPrefix(token, "login-token-") || br.DB.User.GetByMXID(testUser).AccessToken != token {
+					t.Fatalf("expected the new token to be used and stored, got %q", token)
+				}
+			}
+		})
+	}
+	t.Run("the rejected PUT is rechecked once", func(t *testing.T) {
+		br, _, hs := newTestBridge(t, withSharedSecret)
+		hs.addToken("good-token", testUser)
+		user := setDoublePuppetToken(t, br, "good-token")
+		hs.setAccountData(testUser, "m.direct", map[string]any{})
+		hs.fail(func(r hsRequest) bool { return on("account_data")(r) && isPut(r) }, http.StatusUnauthorized, "M_UNKNOWN_TOKEN")
+		user.UpdateDirectChats(dmap{"+15550001": {"!dm1:example.com"}}.resolve(br))
+		if gets := hs.count(on("account_data"), isGet); gets != 2 || user.CustomIntent().AccessToken != "good-token" {
+			t.Fatalf("expected one recheck GET and the token kept, got %d GETs", gets)
+		}
+	})
+}
+
+// logout-matrix waits for an in-progress m.direct update, so no write uses
+// the old token after logout returns.
+func TestUpdateDirectChatsFinishesBeforeLogout(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t, withSharedSecret)
+	user := loginDoublePuppet(t, br, hs, "good-token")
+	hs.setAccountData(testUser, "m.direct", map[string][]id.RoomID{"@other:example.com": {"!other:example.com"}})
+	entered, release := hs.gate(func(r hsRequest) bool { return on("account_data")(r) && r.Method == http.MethodGet })
+
+	updated := make(chan struct{})
+	go func() {
+		defer close(updated)
+		user.UpdateDirectChats(map[id.UserID][]id.RoomID{"@imessage_1:example.com": {"!dm1:example.com"}})
+	}()
+	<-entered
+	loggedOut := make(chan error, 1)
+	go func() { loggedOut <- user.SwitchCustomMXID("", "") }()
+	release()
+	waitClosed(t, updated, "the m.direct update")
+	if err := <-loggedOut; err != nil {
+		t.Fatal(err)
+	}
+	if n := hs.count(on("account_data"), func(r hsRequest) bool { return r.Method == http.MethodPut }); n != 1 {
+		t.Fatalf("expected the in-progress update to finish its write, got %d writes", n)
+	}
+	before := len(hs.log())
+	user.UpdateDirectChats(map[id.UserID][]id.RoomID{"@imessage_2:example.com": {"!dm2:example.com"}})
+	if after := len(hs.log()); after != before {
+		t.Fatalf("expected no requests after logout, got %d", after-before)
+	}
+}
+
+func TestParseCreateGroupArgs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in    string
+		addrs []string
+		msg   string
+	}{
+		{"+15551111111 alice@example.com -- Hello   everyone!", []string{"+15551111111", "alice@example.com"}, "Hello   everyone!"},
+		{"+15551111111 +15552222222", []string{"+15551111111", "+15552222222"}, ""},
+		{"+15551111111 +15552222222 --", []string{"+15551111111", "+15552222222"}, ""},
+	} {
+		addrs, msg := parseCreateGroupArgs(tc.in)
+		if strings.Join(addrs, ",") != strings.Join(tc.addrs, ",") || msg != tc.msg {
+			t.Errorf("parseCreateGroupArgs(%q) = %v, %q", tc.in, addrs, msg)
+		}
+	}
+}
+
+func TestEditGhostTargetRequiresUserOrRoom(t *testing.T) {
+	t.Parallel()
+	br, _, _ := newTestBridge(t)
+	if _, err := br.WebsocketHandler.handleEditGhost("edit_ghost", EditGhostRequest{}); err == nil {
+		t.Fatal("expected an error when neither user_id nor room_id is set")
 	}
 }
