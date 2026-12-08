@@ -727,6 +727,18 @@ func (portal *Portal) syncWithInfo(chatInfo *imessage.ChatInfo, members joinedMe
 	}
 }
 
+// userJoined reports whether the bridge user is known to be in the room. With
+// a snapshot, only the members it fetched count: the state store may hold a
+// join from before a restart that a failed fetch didn't refresh. Without
+// one, the state store counts, which live member events keep current.
+func (portal *Portal) userJoined(members joinedMembersSnapshot) bool {
+	if members != nil {
+		_, ok := members[portal.MXID][portal.bridge.user.MXID]
+		return ok
+	}
+	return portal.bridge.StateStore.IsInRoom(portal.MXID, portal.bridge.user.MXID)
+}
+
 func (portal *Portal) ensureUserInvited(user *User) {
 	user.ensureInvited(portal.MainIntent(), portal.MXID, portal.IsPrivateChat())
 }
@@ -746,11 +758,9 @@ func (portal *Portal) sync(backfill bool, members joinedMembersSnapshot) {
 		return
 	}
 
-	// The state store knows the user is joined from StartupSync's joined
-	// members refresh (CleanupIfEmpty) or from live member events, so only
-	// invite when it doesn't: hungryserv rejects inviting a joined user with a
-	// 403 that costs a round trip per room.
-	if !portal.bridge.StateStore.IsInRoom(portal.MXID, portal.bridge.user.MXID) {
+	// hungryserv rejects inviting a joined user with a 403 that costs a round
+	// trip per room, so skip the invite when the user is known to be joined.
+	if !portal.userJoined(members) {
 		portal.ensureUserInvited(portal.bridge.user)
 	}
 	portal.addToSpace(portal.bridge.user)

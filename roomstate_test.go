@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridge/commands"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -566,6 +567,9 @@ func TestStartupSyncCleanupErrors(t *testing.T) {
 		t.Run(tc.errcode, func(t *testing.T) {
 			f := newSyncFixture(t)
 			roomID := f.groups[0]
+			// A join cached by an earlier run, but the user left meanwhile.
+			f.br.StateStore.SetMembership(roomID, testUser, event.MembershipJoin)
+			f.hs.setState(roomID, "m.room.member", string(testUser), map[string]any{"membership": "leave"})
 			f.hs.failOnce(func(r hsRequest) bool { return on("joined_members")(r) && r.Room == roomID }, tc.status, tc.errcode)
 			f.br.StartupSync()
 			deleted := f.br.DB.Portal.GetByMXID(roomID) == nil
@@ -574,6 +578,10 @@ func TestStartupSyncCleanupErrors(t *testing.T) {
 			}
 			if n := f.br.DB.Portal.Count(); n != len(f.portals)-boolToInt(tc.wantDeleted) {
 				t.Fatalf("expected only %s affected, %d portals left", roomID, n)
+			}
+			// A kept portal can't trust the stale cached join.
+			if n := f.invites(roomID); n != 1-boolToInt(tc.wantDeleted) {
+				t.Fatalf("expected %d invites to %s, got %d", 1-boolToInt(tc.wantDeleted), roomID, n)
 			}
 		})
 	}
@@ -584,4 +592,28 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// The sync command ignores cached memberships, so it re-invites a user who
+// left a room while the bridge wasn't watching.
+func TestSyncCommandIgnoresCachedJoin(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	f.br.StartupSync()
+	roomID := f.dms[0]
+	// The leave never reached the bridge, so the cache still says joined.
+	f.hs.setState(roomID, "m.room.member", string(testUser), map[string]any{"membership": "leave"})
+	f.br.periodicSyncOnce()
+	if n := f.invites(""); n != 0 {
+		t.Fatalf("expected periodic sync to trust the cache, got %d invites", n)
+	}
+	ce := &WrappedCommandEvent{
+		Event:  &commands.Event{Bot: f.br.Bot, Bridge: &f.br.Bridge, RoomID: "!mgmt:example.com", ZLog: f.br.ZLog, Log: f.br.Log},
+		Bridge: f.br,
+	}
+	fnSync(ce)
+	waitUntil(t, func() bool { return !f.br.syncInProgress.Load() }, "the sync command")
+	if n := f.invites(roomID); n != 1 {
+		t.Fatalf("expected the sync command to re-invite the user, got %d invites", n)
+	}
 }
