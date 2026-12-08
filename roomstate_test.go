@@ -124,25 +124,27 @@ func TestFunctionalMembers(t *testing.T) {
 // room that missed its markers is retried on the next start.
 func TestUpdateBridgeInfoReportsFailedStateWrites(t *testing.T) {
 	t.Parallel()
-	for _, typ := range []string{"m.bridge", "uk.half-shot.bridge", "io.element.functional_members"} {
-		br, _, hs := newTestBridge(t)
-		unfail := hs.fail(on("state", typ), http.StatusInternalServerError, "M_UNKNOWN")
-		// A group, so Sync doesn't rename the room from a DM puppet in the
-		// background while StartupSync reads it.
-		if seedPortal(t, br, "iMessage;+;chat1", room).updateBridgeInfo() {
-			t.Fatalf("expected a failed %s write to be reported", typ)
-		}
-		// The version is only recorded once every room succeeded (0fd3aed,
-		// PR #30 review).
-		setJoined(hs, room, testUser, map[string]any{"membership": "join"})
-		br.StartupSync()
-		if v := br.DB.KV.Get(database.KVBridgeInfoVersion); v == database.ExpectedBridgeInfoVersion {
-			t.Fatalf("%s: expected the bridge info version left for a retry, got %q", typ, v)
-		}
-		unfail()
-		br.StartupSync()
-		if v := br.DB.KV.Get(database.KVBridgeInfoVersion); v != database.ExpectedBridgeInfoVersion {
-			t.Fatalf("%s: expected the bridge info version recorded after a clean retry, got %q", typ, v)
+	// The DM's Sync renames the room from its puppet in the background while
+	// StartupSync reads the name for the bridge info (#42).
+	for _, guid := range []string{"iMessage;+;chat1", "iMessage;-;+15550001"} {
+		for _, typ := range []string{"m.bridge", "uk.half-shot.bridge", "io.element.functional_members"} {
+			br, _, hs := newTestBridge(t)
+			unfail := hs.fail(on("state", typ), http.StatusInternalServerError, "M_UNKNOWN")
+			if seedPortal(t, br, guid, room).updateBridgeInfo() {
+				t.Fatalf("%s: expected a failed %s write to be reported", guid, typ)
+			}
+			// The version is only recorded once every room succeeded (0fd3aed,
+			// PR #30 review).
+			setJoined(hs, room, testUser, map[string]any{"membership": "join"})
+			br.StartupSync()
+			if v := br.DB.KV.Get(database.KVBridgeInfoVersion); v == database.ExpectedBridgeInfoVersion {
+				t.Fatalf("%s: %s: expected the bridge info version left for a retry, got %q", guid, typ, v)
+			}
+			unfail()
+			br.StartupSync()
+			if v := br.DB.KV.Get(database.KVBridgeInfoVersion); v != database.ExpectedBridgeInfoVersion {
+				t.Fatalf("%s: %s: expected the bridge info version recorded after a clean retry, got %q", guid, typ, v)
+			}
 		}
 	}
 }

@@ -334,8 +334,15 @@ func (br *IMBridge) StartupSync() {
 		}
 		portal.Sync(true)
 		alreadySynced[portal.GUID] = true
-		if forceUpdateBridgeInfo && !portal.updateBridgeInfo() {
-			bridgeInfoUpdated = false
+		if forceUpdateBridgeInfo {
+			// Sync may rename the room in the background (applyMeta), which
+			// holds roomCreateLock while it writes the name (#42).
+			portal.roomCreateLock.Lock()
+			ok := portal.updateBridgeInfo()
+			portal.roomCreateLock.Unlock()
+			if !ok {
+				bridgeInfoUpdated = false
+			}
 		}
 	}
 	if forceUpdateBridgeInfo {
