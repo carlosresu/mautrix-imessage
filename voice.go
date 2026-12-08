@@ -7,8 +7,41 @@ import (
 	"fmt"
 	"math"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"time"
 )
+
+// convertVoiceMemoToCAF converts an audio file to Opus in a CAF container, the
+// format iMessage uses for audio messages, and returns the new file's path.
+//
+// It uses macOS's afconvert rather than ffmpeg: FFmpeg 8.1 and newer refuse to
+// mux Opus into CAF, and Core Audio reads the formats Matrix clients send voice
+// messages in (Ogg/Opus, M4A/AAC).
+func convertVoiceMemoToCAF(ctx context.Context, inputPath string) (string, error) {
+	// The input's name comes from Matrix and may already end in .caf. Compare
+	// case-insensitively: macOS volumes usually are, so "voice.CAF" and
+	// "voice.caf" are the same file.
+	ext := filepath.Ext(inputPath)
+	cafPath := strings.TrimSuffix(inputPath, ext) + ".caf"
+	if strings.EqualFold(ext, ".caf") {
+		cafPath = strings.TrimSuffix(inputPath, ext) + "-opus.caf"
+	}
+	// Bound the conversion so a malformed file that wedges afconvert can't
+	// block the portal's message handling indefinitely.
+	ctx, cancel := context.WithTimeout(ctx, voiceConvertTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", inputPath, cafPath)
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("afconvert error: %w (output: %s)", err, strings.TrimSpace(string(out)))
+	}
+	return cafPath, nil
+}
+
+// voiceConvertTimeout bounds convertVoiceMemoToCAF. Real voice messages convert
+// in well under a second; tests shorten it.
+var voiceConvertTimeout = time.Minute
 
 const (
 	voiceAnalysisSampleRate = 8000
