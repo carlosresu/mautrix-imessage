@@ -205,7 +205,9 @@ func fnSync(ce *WrappedCommandEvent) {
 		attempted := 0
 		for _, portal := range ce.Bridge.GetAllPortals() {
 			if portal.MXID != "" {
-				portal.Sync(false)
+				// An empty snapshot ignores cached memberships, so the
+				// command repairs a room the user left unnoticed.
+				portal.sync(false, joinedMembersSnapshot{})
 				attempted++
 			}
 		}

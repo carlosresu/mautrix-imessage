@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridge/commands"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -415,5 +418,202 @@ func TestRoomFeaturesWritesEveryKeyAndRetriesFailures(t *testing.T) {
 	portal.UpdateRoomFeatures()
 	if keys, _ := writes.take(); len(keys) != 0 {
 		t.Fatalf("expected a cached no-op once both writes succeeded, got %q", keys)
+	}
+}
+
+// syncFixture seeds DM and group portals whose rooms already hold the user,
+// the bot and the chats' puppets, as a previous run left them.
+type syncFixture struct {
+	br      *IMBridge
+	im      *fakeIM
+	hs      *fakeHS
+	dms     []id.RoomID
+	groups  []id.RoomID
+	portals []*Portal
+}
+
+func newSyncFixture(t *testing.T, opts ...func(*config.Config)) *syncFixture {
+	t.Helper()
+	br, im, hs := newTestBridge(t, opts...)
+	f := &syncFixture{br: br, im: im, hs: hs}
+	joined := map[string]any{"membership": "join"}
+	for i, handle := range []string{"+15550000001", "+15550000002"} {
+		roomID := id.RoomID(fmt.Sprintf("!dm%d:example.com", i))
+		f.portals = append(f.portals, seedPortal(t, br, "iMessage;-;"+handle, roomID))
+		setJoined(hs, roomID, br.FormatPuppetMXID(handle), joined)
+		setJoined(hs, roomID, testUser, joined)
+		f.dms = append(f.dms, roomID)
+	}
+	for i, members := range [][]string{{"+15550000011", "+15550000012"}, {"+15550000021", "+15550000022"}} {
+		roomID := id.RoomID(fmt.Sprintf("!group%d:example.com", i))
+		guid := fmt.Sprintf("iMessage;+;chat%d", i)
+		f.portals = append(f.portals, seedPortal(t, br, guid, roomID))
+		im.mu.Lock()
+		im.chatInfo[guid] = &imessage.ChatInfo{Identifier: imessage.ParseIdentifier(guid), Members: members}
+		im.mu.Unlock()
+		setJoined(hs, roomID, hsBot, joined)
+		setJoined(hs, roomID, testUser, joined)
+		for _, member := range members {
+			setJoined(hs, roomID, br.FormatPuppetMXID(member), joined)
+		}
+		f.groups = append(f.groups, roomID)
+	}
+	return f
+}
+
+// invites returns the invites of the user sent to roomID (any room if empty).
+func (f *syncFixture) invites(roomID id.RoomID) int {
+	return f.hs.count(func(r hsRequest) bool {
+		if roomID != "" && r.Room != roomID {
+			return false
+		}
+		if r.Route == "invite" {
+			return r.JSON()["user_id"] == string(testUser)
+		}
+		return on("state", "m.room.member")(r) && isPut(r) && r.Key == string(testUser) && r.JSON()["membership"] == "invite"
+	})
+}
+
+// liveMembership feeds a member event through the same state store update
+// the appservice transaction handler applies.
+func (f *syncFixture) liveMembership(roomID id.RoomID, user id.UserID, membership event.Membership) {
+	f.hs.setState(roomID, "m.room.member", string(user), map[string]any{"membership": membership})
+	key := string(user)
+	mautrix.UpdateStateStore(f.br.AS.StateStore, &event.Event{
+		Type: event.StateMember, RoomID: roomID, StateKey: &key,
+		Content: event.Content{Parsed: &event.MemberEventContent{Membership: membership}},
+	})
+}
+
+// Rooms the user is already in get no invite on startup or periodic sync:
+// hungryserv answers each one with a 403.
+func TestSyncSkipsInviteWhenJoined(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	f.br.StartupSync()
+	if n := f.invites(""); n != 0 {
+		t.Fatalf("expected no invites on startup, got %d", n)
+	}
+	f.br.periodicSyncOnce()
+	if n := f.invites(""); n != 0 {
+		t.Fatalf("expected no invites on periodic sync, got %d", n)
+	}
+	if n := f.br.DB.Portal.Count(); n != len(f.portals) {
+		t.Fatalf("expected every portal kept, got %d", n)
+	}
+}
+
+// A user who was invited but hasn't joined is invited again and joined by
+// the double puppet.
+func TestSyncInvitesAndJoinsInvitedUser(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	loginDoublePuppet(t, f.br, f.hs, "dp-token")
+	roomID := f.groups[0]
+	f.liveMembership(roomID, testUser, event.MembershipInvite)
+	f.br.GetPortalByMXID(roomID).Sync(false)
+	if n := f.invites(roomID); n != 1 {
+		t.Fatalf("expected the invited user invited again, got %d invites", n)
+	}
+	if got := f.hs.state(roomID, "m.room.member", string(testUser))["membership"]; got != "join" {
+		t.Fatalf("expected the double puppet to join, got membership %v", got)
+	}
+}
+
+// Another real user in the room keeps the portal, and the missing primary
+// user is still invited.
+func TestStartupSyncInvitesMissingUserBesideOtherUser(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	roomID := f.groups[1]
+	setJoined(f.hs, roomID, "@other:example.com", map[string]any{"membership": "join"})
+	f.hs.setState(roomID, "m.room.member", string(testUser), map[string]any{"membership": "leave"})
+	f.br.StartupSync()
+	if n, total := f.invites(roomID), f.invites(""); n != 1 || total != 1 {
+		t.Fatalf("expected one invite to %s only, got %d of %d", roomID, n, total)
+	}
+	if f.br.GetPortalByMXID(roomID) == nil {
+		t.Fatal("expected the portal kept")
+	}
+}
+
+// A leave the bridge saw live clears the state store, so the next periodic
+// sync invites the user back.
+func TestPeriodicSyncReinvitesAfterLeave(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	f.br.StartupSync()
+	roomID := f.dms[1]
+	f.liveMembership(roomID, testUser, event.MembershipLeave)
+	f.br.periodicSyncOnce()
+	if n, total := f.invites(roomID), f.invites(""); n != 1 || total != 1 {
+		t.Fatalf("expected one re-invite to %s only, got %d of %d", roomID, n, total)
+	}
+}
+
+// CleanupIfEmpty keeps a portal on an ordinary error and deletes it when the
+// homeserver says the bridge can't see the room any more.
+func TestStartupSyncCleanupErrors(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		status      int
+		errcode     string
+		wantDeleted bool
+	}{
+		{http.StatusInternalServerError, "M_UNKNOWN", false},
+		{http.StatusForbidden, "M_FORBIDDEN", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.errcode, func(t *testing.T) {
+			f := newSyncFixture(t)
+			roomID := f.groups[0]
+			// A join cached by an earlier run, but the user left meanwhile.
+			f.br.StateStore.SetMembership(roomID, testUser, event.MembershipJoin)
+			f.hs.setState(roomID, "m.room.member", string(testUser), map[string]any{"membership": "leave"})
+			f.hs.failOnce(func(r hsRequest) bool { return on("joined_members")(r) && r.Room == roomID }, tc.status, tc.errcode)
+			f.br.StartupSync()
+			deleted := f.br.DB.Portal.GetByMXID(roomID) == nil
+			if deleted != tc.wantDeleted {
+				t.Fatalf("deleted = %v, want %v", deleted, tc.wantDeleted)
+			}
+			if n := f.br.DB.Portal.Count(); n != len(f.portals)-boolToInt(tc.wantDeleted) {
+				t.Fatalf("expected only %s affected, %d portals left", roomID, n)
+			}
+			// A kept portal can't trust the stale cached join.
+			if n := f.invites(roomID); n != 1-boolToInt(tc.wantDeleted) {
+				t.Fatalf("expected %d invites to %s, got %d", 1-boolToInt(tc.wantDeleted), roomID, n)
+			}
+		})
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// The sync command ignores cached memberships, so it re-invites a user who
+// left a room while the bridge wasn't watching.
+func TestSyncCommandIgnoresCachedJoin(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	f.br.StartupSync()
+	roomID := f.dms[0]
+	// The leave never reached the bridge, so the cache still says joined.
+	f.hs.setState(roomID, "m.room.member", string(testUser), map[string]any{"membership": "leave"})
+	f.br.periodicSyncOnce()
+	if n := f.invites(""); n != 0 {
+		t.Fatalf("expected periodic sync to trust the cache, got %d invites", n)
+	}
+	ce := &WrappedCommandEvent{
+		Event:  &commands.Event{Bot: f.br.Bot, Bridge: &f.br.Bridge, RoomID: "!mgmt:example.com", ZLog: f.br.ZLog, Log: f.br.Log},
+		Bridge: f.br,
+	}
+	fnSync(ce)
+	waitUntil(t, func() bool { return !f.br.syncInProgress.Load() }, "the sync command")
+	if n := f.invites(roomID); n != 1 {
+		t.Fatalf("expected the sync command to re-invite the user, got %d invites", n)
 	}
 }

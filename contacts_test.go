@@ -236,7 +236,7 @@ func TestSyncGroupMemberProfiles(t *testing.T) {
 			if tc.failPut {
 				hs.fail(func(r hsRequest) bool { return on("state", "m.room.member")(r) && isPut(r) }, http.StatusInternalServerError, "M_UNKNOWN")
 			}
-			sync := func() { br.syncGroupMemberProfiles(map[id.UserID]*Puppet{puppet.MXID: puppet}) }
+			sync := func() { br.syncGroupMemberProfiles(map[id.UserID]*Puppet{puppet.MXID: puppet}, nil) }
 			sync()
 			if tc.wantPuts > 0 && !tc.failPut {
 				// The state store caches the merged profile.
@@ -469,5 +469,164 @@ func TestRemovedMemberRejoinsToSend(t *testing.T) {
 	}
 	if evts := hs.events(room, "m.room.message"); len(evts) != 1 || evts[0].Sender != puppet.MXID {
 		t.Fatalf("expected the message from the member, got %d events", len(evts))
+	}
+}
+
+// withContacts gives every group member in the fixture a contact name, and
+// leaves the name in each group room stale so profile sync has work to do.
+func (f *syncFixture) withContacts(extra ...string) {
+	for _, guid := range []string{"iMessage;+;chat0", "iMessage;+;chat1"} {
+		f.im.mu.Lock()
+		members := f.im.chatInfo[guid].Members
+		f.im.mu.Unlock()
+		for _, handle := range members {
+			f.im.setContact(handle, &imessage.Contact{FirstName: "Name " + handle})
+		}
+	}
+	for _, handle := range extra {
+		f.im.setContact(handle, &imessage.Contact{FirstName: "Name " + handle})
+	}
+	for _, roomID := range f.groups {
+		for key, content := range f.memberStates(roomID) {
+			if _, isPuppet := f.br.ParsePuppetMXID(id.UserID(key)); isPuppet && content["membership"] == "join" {
+				setJoined(f.hs, roomID, id.UserID(key), map[string]any{"membership": "join", "displayname": "stale"})
+			}
+		}
+	}
+}
+
+func (f *syncFixture) memberStates(roomID id.RoomID) map[string]map[string]any {
+	f.hs.mu.Lock()
+	defer f.hs.mu.Unlock()
+	out := make(map[string]map[string]any)
+	for key, raw := range f.hs.room(roomID).state {
+		if key[0] == "m.room.member" {
+			out[key[1]] = decodeJSON(raw)
+		}
+	}
+	return out
+}
+
+// startup runs the startup sync and the contact profile sync after it, as
+// Start does.
+func (f *syncFixture) startup() joinedMembersSnapshot {
+	members := f.br.StartupSync()
+	f.br.syncContactProfiles(members)
+	return members
+}
+
+func (f *syncFixture) joinedMembersGets(roomID id.RoomID) int {
+	return f.hs.count(on("joined_members"), func(r hsRequest) bool { return r.Room == roomID })
+}
+
+func (f *syncFixture) memberName(roomID id.RoomID, handle string) any {
+	return f.hs.state(roomID, "m.room.member", string(f.br.FormatPuppetMXID(handle)))["displayname"]
+}
+
+// Startup fetches each room's joined members once and reuses them for
+// participant and group profile sync.
+func TestStartupSyncFetchesJoinedMembersOnce(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	f.withContacts()
+	members := f.startup()
+	for _, roomID := range append(f.dms, f.groups...) {
+		if n := f.joinedMembersGets(roomID); n != 1 {
+			t.Errorf("%s: expected one joined_members fetch, got %d", roomID, n)
+		}
+	}
+	if name := f.memberName(f.groups[0], "+15550000011"); name != "Name +15550000011" {
+		t.Fatalf("expected the stale group member name rewritten, got %v", name)
+	}
+	// Participant sync must not have trimmed the shared member lists.
+	for _, roomID := range f.groups {
+		if _, ok := members[roomID][hsBot]; !ok {
+			t.Fatalf("%s: expected the bot left in the snapshot, got %v", roomID, members[roomID])
+		}
+		if _, ok := members[roomID][testUser]; !ok {
+			t.Fatalf("%s: expected the user left in the snapshot, got %v", roomID, members[roomID])
+		}
+	}
+}
+
+// A member who left the chat is kicked during startup sync, and the group's
+// members are fetched again for profile sync so the kicked ghost isn't
+// touched.
+func TestStartupSyncKickRefetchesMembers(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	const gone = "+15550000019"
+	roomID := f.groups[0]
+	setJoined(f.hs, roomID, f.br.FormatPuppetMXID(gone), map[string]any{"membership": "join"})
+	f.withContacts(gone)
+	// The ghost has a stored puppet, so profile sync would consider it if the
+	// stale snapshot still listed it as joined.
+	f.br.GetPuppetByLocalID(gone)
+	members := f.startup()
+	goneMXID := f.br.FormatPuppetMXID(gone)
+	if got := f.hs.state(roomID, "m.room.member", string(goneMXID))["membership"]; got != "leave" {
+		t.Fatalf("expected %s kicked, got membership %v", goneMXID, got)
+	}
+	if n := f.hs.count(on("state", "m.room.member"), func(r hsRequest) bool { return r.Key == string(goneMXID) }); n != 0 {
+		t.Fatalf("expected profile sync not to touch the kicked ghost, got %d member state requests", n)
+	}
+	if _, ok := members[roomID]; ok {
+		t.Fatal("expected the changed room dropped from the snapshot")
+	}
+	if n, other := f.joinedMembersGets(roomID), f.joinedMembersGets(f.groups[1]); n != 2 || other != 1 {
+		t.Fatalf("expected a re-fetch only for the changed room, got %d and %d", n, other)
+	}
+	if name := f.memberName(roomID, "+15550000011"); name != "Name +15550000011" {
+		t.Fatalf("expected the remaining member's profile synced, got %v", name)
+	}
+}
+
+// A member added to the chat is joined during startup sync and gets its
+// profile in the room.
+func TestStartupSyncJoinsNewParticipant(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	const added = "+15550000023"
+	roomID := f.groups[1]
+	f.im.mu.Lock()
+	info := f.im.chatInfo["iMessage;+;chat1"]
+	info.Members = append(info.Members, added)
+	f.im.mu.Unlock()
+	// A stale name left from an earlier stay in the room, which the join
+	// keeps, so only profile sync of the re-fetched members fixes it.
+	f.hs.setState(roomID, "m.room.member", string(f.br.FormatPuppetMXID(added)), map[string]any{"membership": "leave", "displayname": "stale"})
+	f.withContacts()
+	members := f.startup()
+	if got := f.hs.state(roomID, "m.room.member", string(f.br.FormatPuppetMXID(added)))["membership"]; got != "join" {
+		t.Fatalf("expected the new participant joined, got membership %v", got)
+	}
+	if _, ok := members[roomID]; ok {
+		t.Fatal("expected the changed room dropped from the snapshot")
+	}
+	if n := f.joinedMembersGets(roomID); n != 2 {
+		t.Fatalf("expected the changed room's members fetched again, got %d fetches", n)
+	}
+	if name := f.memberName(roomID, added); name != "Name "+added {
+		t.Fatalf("expected the new participant's profile in the room, got %v", name)
+	}
+}
+
+// Without a snapshot, contact profile sync fetches each group's members.
+func TestContactProfileSyncWithoutSnapshot(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	f.withContacts()
+	// The contacts' puppets exist after a first sync.
+	for _, handle := range []string{"+15550000011", "+15550000012", "+15550000021", "+15550000022"} {
+		f.br.GetPuppetByLocalID(handle).Sync()
+	}
+	f.br.syncBlueBubblesContactProfiles()
+	for _, roomID := range f.groups {
+		if n := f.joinedMembersGets(roomID); n != 1 {
+			t.Errorf("%s: expected one joined_members fetch, got %d", roomID, n)
+		}
+	}
+	if name := f.memberName(f.groups[1], "+15550000022"); name != "Name +15550000022" {
+		t.Fatalf("expected the stale group member name rewritten, got %v", name)
 	}
 }

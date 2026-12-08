@@ -616,37 +616,55 @@ func (portal *Portal) addSecondaryGUIDs(guids []string) {
 	portal.SecondaryGUIDs = filtered
 }
 
+// joinedMembersSnapshot holds the joined members StartupSync fetched for each
+// room, so the syncs right after it don't fetch them again. The member maps
+// are never modified: a room whose membership the bridge changes is dropped
+// instead, so later readers fetch it fresh.
+type joinedMembersSnapshot map[id.RoomID]map[id.UserID]mautrix.JoinedMember
+
 func (portal *Portal) SyncParticipants(chatInfo *imessage.ChatInfo) (memberIDs []id.UserID) {
-	var members map[id.UserID]mautrix.JoinedMember
+	return portal.syncParticipants(chatInfo, nil)
+}
+
+func (portal *Portal) syncParticipants(chatInfo *imessage.ChatInfo, snapshot joinedMembersSnapshot) (memberIDs []id.UserID) {
+	var joined map[id.UserID]mautrix.JoinedMember
 	if portal.MXID != "" {
-		membersResp, err := portal.MainIntent().JoinedMembers(portal.MXID)
-		if err != nil {
-			portal.log.Warnfln("Failed to get members in room to remove extra members: %v", err)
-		} else {
-			members = membersResp.Joined
-			delete(members, portal.bridge.Bot.UserID)
-			delete(members, portal.bridge.user.MXID)
+		var ok bool
+		if joined, ok = snapshot[portal.MXID]; !ok {
+			membersResp, err := portal.MainIntent().JoinedMembers(portal.MXID)
+			if err != nil {
+				portal.log.Warnfln("Failed to get members in room to remove extra members: %v", err)
+			} else {
+				joined = membersResp.Joined
+			}
 		}
 	}
 	portal.zlog.Debug().
 		Int("chat_info_member_count", len(chatInfo.Members)).
-		Int("room_member_count", len(members)).
+		Int("room_member_count", len(joined)).
 		Msg("Syncing participants")
+	changed := false
+	inChat := make(map[id.UserID]bool, len(chatInfo.Members))
 	for _, member := range chatInfo.Members {
 		puppet := portal.bridge.GetPuppetByLocalID(member)
 		puppet.Sync()
 		memberIDs = append(memberIDs, puppet.MXID)
+		inChat[puppet.MXID] = true
 		if portal.MXID != "" {
+			if _, ok := joined[puppet.MXID]; !ok {
+				changed = true
+			}
 			err := puppet.Intent.EnsureJoined(portal.MXID)
 			if err != nil {
 				portal.log.Warnfln("Failed to make puppet of %s join %s: %v", member, portal.MXID, err)
 			}
 		}
-		if members != nil {
-			delete(members, puppet.MXID)
-		}
 	}
-	for userID := range members {
+	for userID := range joined {
+		if inChat[userID] || userID == portal.bridge.Bot.UserID || userID == portal.bridge.user.MXID {
+			continue
+		}
+		changed = true
 		portal.log.Debugfln("Removing %s as they don't seem to be in the group anymore", userID)
 		_, err := portal.MainIntent().KickUser(portal.MXID, &mautrix.ReqKickUser{
 			Reason: "user is no longer in group",
@@ -655,6 +673,9 @@ func (portal *Portal) SyncParticipants(chatInfo *imessage.ChatInfo) (memberIDs [
 		if err != nil {
 			portal.log.Errorfln("Failed to remove %s: %v", userID, err)
 		}
+	}
+	if changed {
+		delete(snapshot, portal.MXID)
 	}
 	return memberIDs
 }
@@ -680,6 +701,10 @@ func (portal *Portal) UpdateName(name string, intent *appservice.IntentAPI) *id.
 }
 
 func (portal *Portal) SyncWithInfo(chatInfo *imessage.ChatInfo) {
+	portal.syncWithInfo(chatInfo, nil)
+}
+
+func (portal *Portal) syncWithInfo(chatInfo *imessage.ChatInfo, members joinedMembersSnapshot) {
 	portal.zlog.Debug().Interface("chat_info", chatInfo).Msg("Syncing with chat info")
 	if chatInfo.Service != "" {
 		portal.noteMessageService(chatInfo.Service)
@@ -694,7 +719,7 @@ func (portal *Portal) SyncWithInfo(chatInfo *imessage.ChatInfo) {
 		update = portal.UpdateName(chatInfo.DisplayName, nil) != nil || update
 	}
 	if !portal.IsPrivateChat() && chatInfo.Members != nil {
-		portal.SyncParticipants(chatInfo)
+		portal.syncParticipants(chatInfo, members)
 	}
 	if update {
 		portal.Update(nil)
@@ -702,11 +727,30 @@ func (portal *Portal) SyncWithInfo(chatInfo *imessage.ChatInfo) {
 	}
 }
 
+// userJoined reports whether the bridge user is known to be in the room. With
+// a snapshot, only the members it fetched count: the state store may hold a
+// join from before a restart that a failed fetch didn't refresh. Without
+// one, the state store counts, which live member events keep current.
+func (portal *Portal) userJoined(members joinedMembersSnapshot) bool {
+	if members != nil {
+		_, ok := members[portal.MXID][portal.bridge.user.MXID]
+		return ok
+	}
+	return portal.bridge.StateStore.IsInRoom(portal.MXID, portal.bridge.user.MXID)
+}
+
 func (portal *Portal) ensureUserInvited(user *User) {
 	user.ensureInvited(portal.MainIntent(), portal.MXID, portal.IsPrivateChat())
 }
 
 func (portal *Portal) Sync(backfill bool) {
+	portal.sync(backfill, nil)
+}
+
+// sync is Sync reusing the room's joined members from members if it has them.
+// A nil members trusts the state store for whether the user is joined; a
+// non-nil one, even empty, trusts only its own entries (see userJoined).
+func (portal *Portal) sync(backfill bool, members joinedMembersSnapshot) {
 	if len(portal.MXID) == 0 {
 		portal.log.Infoln("Creating Matrix room due to sync")
 		err := portal.CreateMatrixRoom(nil, nil)
@@ -716,7 +760,11 @@ func (portal *Portal) Sync(backfill bool) {
 		return
 	}
 
-	portal.ensureUserInvited(portal.bridge.user)
+	// hungryserv rejects inviting a joined user with a 403 that costs a round
+	// trip per room, so skip the invite when the user is known to be joined.
+	if !portal.userJoined(members) {
+		portal.ensureUserInvited(portal.bridge.user)
+	}
 	portal.addToSpace(portal.bridge.user)
 	portal.syncPowerLevels()
 
@@ -726,7 +774,7 @@ func (portal *Portal) Sync(backfill bool) {
 			portal.log.Errorln("Failed to get chat info:", err)
 		}
 		if chatInfo != nil {
-			portal.SyncWithInfo(chatInfo)
+			portal.syncWithInfo(chatInfo, members)
 		} else {
 			portal.log.Warnln("Didn't get any chat info")
 		}
@@ -2953,44 +3001,35 @@ func (portal *Portal) unlockedRemoveFromCacheAndStop() {
 	portal.stopLoop()
 }
 
-func (portal *Portal) GetMatrixUsers() ([]id.UserID, error) {
+// CleanupIfEmpty deletes the portal if no real user is left in its room. If
+// it keeps the portal, it also returns the room's joined members when it
+// could fetch them.
+func (portal *Portal) CleanupIfEmpty(deleteIfForbidden bool) (deleted bool, joined map[id.UserID]mautrix.JoinedMember) {
+	if len(portal.MXID) == 0 {
+		return false, nil
+	}
+
 	members, err := portal.MainIntent().JoinedMembers(portal.MXID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get member list: %w", err)
-	}
-	var users []id.UserID
-	for userID := range members.Joined {
-		_, isPuppet := portal.bridge.ParsePuppetMXID(userID)
-		if !isPuppet && userID != portal.bridge.Bot.UserID {
-			users = append(users, userID)
-		}
-	}
-	return users, nil
-}
-
-func (portal *Portal) CleanupIfEmpty(deleteIfForbidden bool) bool {
-	if len(portal.MXID) == 0 {
-		return false
-	}
-
-	users, err := portal.GetMatrixUsers()
-	if err != nil {
+		err = fmt.Errorf("failed to get member list: %w", err)
 		if deleteIfForbidden && errors.Is(err, mautrix.MForbidden) {
 			portal.log.Errorfln("Got %v while checking if portal is empty, assuming it's gone", err)
 			portal.Delete()
-			return true
+			return true, nil
 		}
 		portal.log.Errorfln("Failed to get Matrix user list to determine if portal needs to be cleaned up: %v", err)
-		return false
+		return false, nil
 	}
 
-	if len(users) == 0 {
-		portal.log.Infoln("Room seems to be empty, cleaning up...")
-		portal.Delete()
-		portal.Cleanup(false)
-		return true
+	for userID := range members.Joined {
+		if _, isPuppet := portal.bridge.ParsePuppetMXID(userID); !isPuppet && userID != portal.bridge.Bot.UserID {
+			return false, members.Joined
+		}
 	}
-	return false
+	portal.log.Infoln("Room seems to be empty, cleaning up...")
+	portal.Delete()
+	portal.Cleanup(false)
+	return true, nil
 }
 
 func (portal *Portal) Cleanup(puppetsOnly bool) {
