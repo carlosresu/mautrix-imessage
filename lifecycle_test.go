@@ -13,10 +13,10 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-// reIDPortal moves the portal at oldGUID to newGUID without merging.
+// reIDPortal moves the portal at oldGUID to newGUID.
 func reIDPortal(br *IMBridge, oldGUID, newGUID string) bool {
 	portal := br.GetPortalByGUIDIfExists(oldGUID)
-	return portal != nil && portal.reIDInto(newGUID, nil, true, false)
+	return portal != nil && portal.reID(newGUID)
 }
 
 func incomingText(chat, guid, from, body string) *imessage.Text {
@@ -89,7 +89,7 @@ func TestOverlappingDMMigrationsKeepRoom(t *testing.T) {
 		}
 	}
 	// Re-IDing the migrated portal to its own GUID is a no-op.
-	if !br.GetPortalByGUID(anyGUID).reIDInto(anyGUID, nil, true, false) {
+	if !br.GetPortalByGUID(anyGUID).reID(anyGUID) {
 		t.Fatal("expected a re-ID to the same GUID to succeed")
 	}
 	for _, guid := range []string{anyGUID, "iMessage;-;+15559990000"} {
@@ -100,7 +100,7 @@ func TestOverlappingDMMigrationsKeepRoom(t *testing.T) {
 }
 
 // Only the Sequoia any;-; migration keeps the old GUID as an alias; other
-// re-IDs (such as toggling disable_sms_portals) move the portal outright.
+// re-IDs move the portal outright.
 func TestReIDAliasesOnlyForSequoiaAny(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -300,36 +300,84 @@ func TestReIDDatabaseFailureKeepsPortals(t *testing.T) {
 	}
 }
 
-// Messages queued on a portal that is merged away or dropped by a re-ID are
-// forwarded to the surviving room.
+// Messages queued on a portal that a re-ID drops are forwarded to the
+// surviving room.
 func TestRetiredPortalForwardsQueuedMessages(t *testing.T) {
 	t.Parallel()
 	const survivorRoom, retiredRoom = id.RoomID("!survivor:example.com"), id.RoomID("!retired:example.com")
-	for _, how := range []string{"merge", "re-ID"} {
-		t.Run(how, func(t *testing.T) {
-			br, _, hs := newTestBridge(t)
-			survivor := seedPortal(t, br, "iMessage;-;+15556000001", survivorRoom)
-			retired := seedPortal(t, br, "iMessage;-;alice@example.com", retiredRoom)
-			resume := pausePortalLoop(t, retired)
-			if ok, _ := retired.enqueue(imessage.MessageEvent{Message: incomingText(retired.GUID, "queued-1", "+15556000001", "arrived meanwhile")}, time.Second); !ok {
-				t.Fatal("failed to queue the message")
-			}
-			if how == "merge" {
-				survivor.Merge([]*Portal{retired})
-			} else if reIDPortal(br, retired.GUID, survivor.GUID) {
-				t.Fatal("expected the re-ID to drop the old portal")
-			}
-			resume()
-			waitClosed(t, retired.loopDone, "the retired portal's loop")
-			if how == "merge" {
-				if br.GetPortalByMXID(survivorRoom) != survivor || br.GetPortalByMXID(retiredRoom) != nil || br.GetPortalByGUID(retired.GUID) != survivor {
-					t.Fatal("expected the retired room and GUID to resolve to the survivor only")
-				}
-			}
-			waitUntil(t, func() bool { return len(hs.events(survivorRoom, "m.room.message")) == 1 }, "the queued message in the survivor room")
-			if n := len(hs.events(retiredRoom, "m.room.message")); n != 0 {
-				t.Fatalf("expected nothing sent to the retired room, got %d", n)
-			}
-		})
+	br, _, hs := newTestBridge(t)
+	survivor := seedPortal(t, br, "iMessage;-;+15556000001", survivorRoom)
+	retired := seedPortal(t, br, "iMessage;-;alice@example.com", retiredRoom)
+	resume := pausePortalLoop(t, retired)
+	if ok, _ := retired.enqueue(imessage.MessageEvent{Message: incomingText(retired.GUID, "queued-1", "+15556000001", "arrived meanwhile")}, time.Second); !ok {
+		t.Fatal("failed to queue the message")
+	}
+	if reIDPortal(br, retired.GUID, survivor.GUID) {
+		t.Fatal("expected the re-ID to drop the old portal")
+	}
+	resume()
+	waitClosed(t, retired.loopDone, "the retired portal's loop")
+	waitUntil(t, func() bool { return len(hs.events(survivorRoom, "m.room.message")) == 1 }, "the queued message in the survivor room")
+	if n := len(hs.events(retiredRoom, "m.room.message")); n != 0 {
+		t.Fatalf("expected nothing sent to the retired room, got %d", n)
+	}
+}
+
+// A group chat whose GUID changes keeps its ThreadID. A message under the new
+// GUID must land in the existing room, and the portal must move to that GUID
+// so replies go to the chat BlueBubbles now uses.
+func TestGroupGUIDChangeKeepsRoomByThreadID(t *testing.T) {
+	t.Parallel()
+	const oldGUID, newGUID, threadID, room = "iMessage;+;chat-old", "iMessage;+;chat-new", "thread-1", id.RoomID("!group:example.com")
+	br, im, hs := newTestBridge(t)
+	portal := seedPortal(t, br, oldGUID, room)
+	portal.ThreadID = threadID
+	portal.Update(nil)
+
+	msg := incomingText(newGUID, "in-1", "+15557000001", "after the GUID change")
+	msg.ThreadID = threadID
+	br.IMHandler.handleMessage(msg, false)
+	flushPortalLoop(t, portal)
+
+	if hs.count(on("createRoom")) != 0 || im.callCount("GetChatInfo") != 0 {
+		t.Fatal("expected no new room for the changed GUID")
+	}
+	if evts := hs.events(room, "m.room.message"); len(evts) != 1 || evts[0].JSON()["body"] != "after the GUID change" {
+		t.Fatalf("expected the message in the existing room, got %d events", len(evts))
+	}
+	if portal.GUID != newGUID || br.GetPortalByGUID(newGUID) != portal || br.GetPortalByMXID(room) != portal {
+		t.Fatalf("expected the portal moved to %s, got %q", newGUID, portal.GUID)
+	}
+	if row := br.DB.Portal.GetByGUID(oldGUID); row != nil {
+		t.Fatalf("expected the old GUID gone from the database, got %+v", row)
+	}
+	br = restartBridge(t, br, hs)
+	br.GetPortalByMXID(room).HandleMatrixMessage(matrixText("$out-1", room, "reply"))
+	if sent := sentOf[SentText](im); len(sent) != 1 || sent[0].Chat != newGUID {
+		t.Fatalf("expected the reply sent to %s, got %+v", newGUID, sent)
+	}
+}
+
+// Receipts, statuses and typing for a chat without a room are dropped without
+// creating a portal (stage 6: each one used to store an empty portal row and
+// start a portal loop).
+func TestChatEventsForUnknownChatCreateNoPortal(t *testing.T) {
+	t.Parallel()
+	const known, unknown = "iMessage;-;+15558000001", "iMessage;-;+15558000002"
+	br, _, hs := newTestBridge(t)
+	seedPortal(t, br, known, room)
+	for _, chat := range []string{unknown, known} {
+		br.IMHandler.routeToPortal(chat, &imessage.ReadReceipt{SenderGUID: chat, ChatGUID: chat, ReadUpTo: "msg-1", ReadAt: time.Now()})
+		br.IMHandler.routeToPortal(chat, &imessage.SendMessageStatus{GUID: "msg-1", ChatGUID: chat, Status: "sent"})
+		br.IMHandler.HandleTypingNotification(&imessage.TypingNotification{ChatGUID: chat, Typing: true})
+	}
+	br.portalsLock.Lock()
+	_, cached := br.portalsByGUID[unknown]
+	br.portalsLock.Unlock()
+	if cached || br.DB.Portal.GetByGUID(unknown) != nil {
+		t.Fatal("expected no portal for the unknown chat")
+	}
+	if n := hs.count(on("typing")); n != 1 {
+		t.Fatalf("expected typing only in the known room, got %d", n)
 	}
 }

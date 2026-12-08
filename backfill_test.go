@@ -7,8 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridge/bridgeconfig"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/database"
 	"go.mau.fi/mautrix-imessage/imessage"
 )
@@ -26,8 +29,8 @@ type tapbackRoom struct {
 	start  time.Time
 }
 
-func newTapbackRoom(t *testing.T) *tapbackRoom {
-	br, im, hs := newTestBridge(t)
+func newTapbackRoom(t *testing.T, opts ...func(*config.Config)) *tapbackRoom {
+	br, im, hs := newTestBridge(t, opts...)
 	r := &tapbackRoom{br: br, im: im, hs: hs, start: time.Now().Add(-5 * time.Minute)}
 	r.portal = seedPortal(t, br, "iMessage;-;"+friend, room)
 	r.target("target-1")
@@ -326,22 +329,114 @@ func TestConvertBackfillIndexesAndPendingReplies(t *testing.T) {
 	}
 }
 
-// A batch send that returns fewer event IDs than messages saves nothing and
-// leaves no transaction open (stage 1 review).
-func TestShortBatchResponseSavesNothing(t *testing.T) {
-	t.Parallel()
-	br, _, _ := newTestBridge(t)
-	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
-	br.DB.RawDB.SetMaxOpenConns(1)
-	metas := []messageWithIndex{
-		{MessageHeader: &imessage.MessageHeader{GUID: "short-1", ChatGUID: portal.GUID, Time: time.Now()}},
-		{MessageHeader: &imessage.MessageHeader{GUID: "short-2", ChatGUID: portal.GUID, Time: time.Now()}},
-	}
-	portal.addBackfillToDB(metas, []id.EventID{"$only-one"})
-	// A leaked transaction would hold the only connection and block here.
-	for _, guid := range []string{"short-1", "short-2"} {
-		if row := br.DB.Message.GetByGUID(portal.GUID, guid, 0); row != nil {
-			t.Fatalf("expected %s not saved, got %+v", guid, row)
+var withHungryBatchSend = func(cfg *config.Config) { cfg.Homeserver.Software = bridgeconfig.SoftwareHungry }
+
+func enableBatchSend(br *IMBridge) {
+	br.SpecVersions = mautrix.RespVersions{UnstableFeatures: map[string]bool{mautrix.BeeperFeatureBatchSending.UnstableFlag: true}}
+}
+
+// timelineCount returns how many events the room holds under evtID.
+func (r *tapbackRoom) timelineCount(evtID id.EventID) int {
+	n := 0
+	for _, evt := range r.hs.events(room) {
+		if evt.ID == evtID {
+			n++
 		}
+	}
+	return n
+}
+
+// On hungryserv, backfill goes through batch_send with deterministic event
+// IDs. A response missing an event ID (too short, or null in its slot) saves
+// nothing and redacts nothing, so replaying the batch bridges it cleanly.
+// Before stage 6 such a response to a replacement reaction redacted the old
+// reaction and then dropped (or stored without an ID) the new one.
+func TestBatchSendBackfill(t *testing.T) {
+	t.Parallel()
+	for name, fault := range map[string]batchFault{"short": batchShort, "null ID": batchNullID} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newTapbackRoom(t, withHungryBatchSend)
+			enableBatchSend(r.br)
+
+			text := &imessage.Text{
+				MessageHeader:  imessage.MessageHeader{GUID: "text-1", ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second)},
+				MessageContent: imessage.MessageContent{Body: "hello"},
+			}
+			textID := r.portal.deterministicEventID("text-1", 0)
+			r.hs.faultNextBatch(fault)
+			r.backfill(text)
+			if row := r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0); row != nil {
+				t.Fatalf("expected nothing saved from a faulty batch, got %+v", row)
+			}
+			r.backfill(text)
+			if row := r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0); row == nil || row.MXID != textID {
+				t.Fatalf("expected the replay saved under its deterministic ID, got %+v", row)
+			}
+
+			r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+			loveID := r.stored("target-1").MXID
+			likeBatch := r.tapback("like-1", "target-1", 20*time.Second, imessage.TapbackLike, false)
+			likeID := r.portal.deterministicEventID("like-1", 0)
+			r.hs.faultNextBatch(fault)
+			r.backfill(likeBatch)
+			if tb := r.stored("target-1"); len(r.redactions()) != 0 || tb.GUID != "love-1" {
+				t.Fatalf("expected a faulty batch to keep the old reaction, got redactions %v and %+v", r.redactions(), tb)
+			}
+			r.backfill(likeBatch)
+			if tb := r.stored("target-1"); !slices.Equal(r.redactions(), []string{string(loveID)}) || tb.GUID != "like-1" || tb.MXID != likeID {
+				t.Fatalf("expected the replay to replace the reaction, got redactions %v and %+v", r.redactions(), tb)
+			}
+			for _, evtID := range []id.EventID{textID, likeID} {
+				if n := r.timelineCount(evtID); n != 1 {
+					t.Fatalf("expected %s in the timeline once, got %d", evtID, n)
+				}
+			}
+			batches := r.hs.log(on("batch_send"), succeeded)
+			if len(batches) != 5 {
+				t.Fatalf("expected every backfill batch sent, got %d", len(batches))
+			}
+			for _, req := range batches {
+				if req.JSON()["forward"] != true {
+					t.Fatalf("expected forward backfill, got %s", req.Body)
+				}
+			}
+		})
+	}
+}
+
+// Backfilled history is marked read for the user only when it counts as read:
+// read on iMessage, or older than unread_hours_threshold (-1 keeps any chat
+// unread).
+func TestBatchSendBackfillReadState(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		threshold int
+		isRead    bool
+		wantMark  bool
+	}{
+		{"read on iMessage", -1, true, true},
+		{"unread", -1, false, false},
+		{"unread but past the threshold", 0, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newTapbackRoom(t, withHungryBatchSend, withBridge(func(cfg *config.BridgeConfig) { cfg.Backfill.UnreadHoursThreshold = tc.threshold }))
+			enableBatchSend(r.br)
+			r.backfill(&imessage.Text{
+				MessageHeader:  imessage.MessageHeader{GUID: "text-1", ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second), IsRead: tc.isRead},
+				MessageContent: imessage.MessageContent{Body: "hello"},
+			})
+			batches := r.hs.log(on("batch_send"), succeeded)
+			if len(batches) != 1 {
+				t.Fatalf("expected one batch, got %d", len(batches))
+			}
+			mark, marked := batches[0].JSON()["mark_read_by"]
+			if marked != tc.wantMark || (marked && mark != string(testUser)) {
+				t.Fatalf("mark_read_by = %v (present %v), want present %v", mark, marked, tc.wantMark)
+			}
+		})
 	}
 }

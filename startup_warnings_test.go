@@ -26,25 +26,21 @@ func TestLogStartupConfigWarnings(t *testing.T) {
 		software    bridgeconfig.HomeserverSoftware
 		meta        config.PrivateChatPortalMetaMode
 		customEmoji bool
-		directList  bool
 		want        []string
 	}{
-		{hungry, never, false, false, nil},
-		{standard, dflt, false, true, nil},
-		{standard, never, true, false, []string{"imessage.bluebubbles_custom_emoji_reactions"}},
-		{hungry, dflt, false, false, []string{"bridge.private_chat_portal_meta"}},
-		{hungry, "", false, false, []string{"bridge.private_chat_portal_meta"}},
-		{hungry, never, false, true, []string{"bridge.sync_direct_chat_list"}},
-		{hungry, dflt, true, true, []string{
+		{hungry, never, false, nil},
+		{standard, dflt, false, nil},
+		{standard, never, true, []string{"imessage.bluebubbles_custom_emoji_reactions"}},
+		{hungry, dflt, false, []string{"bridge.private_chat_portal_meta"}},
+		{hungry, "", false, []string{"bridge.private_chat_portal_meta"}},
+		{hungry, dflt, true, []string{
 			"imessage.bluebubbles_custom_emoji_reactions",
 			"bridge.private_chat_portal_meta",
-			"bridge.sync_direct_chat_list",
 		}},
 	} {
 		cfg := &config.Config{BaseConfig: &bridgeconfig.BaseConfig{}}
 		cfg.Homeserver.Software = tc.software
 		cfg.Bridge.PrivateChatPortalMeta = tc.meta
-		cfg.Bridge.SyncDirectChatList = tc.directList
 		cfg.IMessage.BlueBubblesCustomEmojiReactions = tc.customEmoji
 
 		var buf bytes.Buffer

@@ -126,12 +126,14 @@ linters:
       - path: ^database/upgrades/
         linters: [gocognit]
 
-      # Size limits in code that later stages rewrite. Each stage deletes its
-      # own rules here; don't add new ones without naming the stage.
-      # Stage 6 rewrites the portal, backfill and chat merging.
-      - path: ^(portal|historysync|chatmerging)\.go$
+      # Legacy bridge v1 code, kept until the bridge v2 port replaces it
+      # rather than rewritten. New files get the full rule set; don't add
+      # paths here.
+      - path: ^(portal|historysync)\.go$
         linters: [funlen, gocognit, nestif]
 
-      # Stage 6 replaces maulogger/v2 (`br.Log`, `ce.Log`) with zerolog.
+      # Legacy bridge v1 logging: pinned mautrix v1 still requires
+      # maulogger/v2 (`br.Log`, `ce.Log`), so this stays until the bridge v2
+      # port.
       - linters: [staticcheck]
         text: "SA1019: .*\\.Log is deprecated"

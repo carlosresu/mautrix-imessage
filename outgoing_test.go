@@ -133,3 +133,68 @@ func TestTimedOutSendDedupIsOneShot(t *testing.T) {
 		t.Fatalf("expected the independent message bridged, got %d bridged and %+v", bridged(), row)
 	}
 }
+
+// Message status events: a send reports success with an empty delivered list,
+// and BlueBubbles' later "delivered" adds the recipient. Only private-API
+// iMessage and RCS DMs carry the list. Encrypted rooms get statuses from the
+// bridge bot; unencrypted ones from the room's ghost, since the bot isn't in
+// them.
+func TestDeliveryStatus(t *testing.T) {
+	t.Parallel()
+	const handle = "+15554440000"
+	cases := []struct {
+		name       string
+		service    string
+		privateAPI bool
+		encrypted  bool
+		listed     bool
+	}{
+		{"iMessage", "iMessage", true, false, true},
+		{"iMessage encrypted", "iMessage", true, true, true},
+		{"RCS", "RCS", true, false, true},
+		{"SMS", "SMS", true, false, false},
+		{"no private API", "iMessage", false, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			br, im, hs := newTestBridge(t, withStatusEvents)
+			im.setCaps(imessage.Capabilities{Known: true, PrivateAPI: tc.privateAPI})
+			portal := seedPortal(t, br, tc.service+";-;"+handle, room)
+			portal.Encrypted = tc.encrypted
+			ghost := br.GetPuppetByLocalID(handle).MXID
+			wantSender := ghost
+			if tc.encrypted {
+				wantSender = hsBot
+			}
+
+			portal.HandleMatrixMessage(matrixText("$out-1", room, "hi"))
+			sent := sentOf[SentText](im)
+			if len(sent) != 1 {
+				t.Fatalf("expected one send, got %+v", sent)
+			}
+			guid := br.DB.Message.GetByMXID("$out-1").GUID
+			br.IMHandler.routeToPortal(portal.GUID, &imessage.SendMessageStatus{GUID: guid, ChatGUID: portal.GUID, Status: "delivered"})
+			flushPortalLoop(t, portal)
+			var statuses []*hsEvent
+			waitUntil(t, func() bool {
+				statuses = hs.events(room, "com.beeper.message_send_status")
+				return len(statuses) == 2
+			}, "the sent and delivered statuses")
+
+			for i, want := range [][]any{{}, {string(ghost)}} {
+				content := statuses[i].JSON()
+				if statuses[i].Sender != wantSender || content["status"] != "SUCCESS" {
+					t.Fatalf("status %d: sent by %s with %v, want %s", i, statuses[i].Sender, content, wantSender)
+				}
+				if rel, _ := content["m.relates_to"].(map[string]any); rel["event_id"] != "$out-1" {
+					t.Fatalf("status %d relates to %v", i, rel)
+				}
+				got, listed := content["delivered_to_users"]
+				if listed != tc.listed || (listed && fmt.Sprint(got) != fmt.Sprint(want)) {
+					t.Fatalf("status %d: delivered_to_users = %v (present %v), want %v (present %v)", i, got, listed, want, tc.listed)
+				}
+			}
+		})
+	}
+}

@@ -421,7 +421,6 @@ func buildTestBridge(t *testing.T, db *database.Database, im *fakeIM, hs *fakeHS
 		portalsByMXID: make(map[id.RoomID]*Portal),
 		portalsByGUID: make(map[string]*Portal),
 		puppets:       make(map[string]*Puppet),
-		userCache:     make(map[id.UserID]*User),
 		ready:         make(chan struct{}),
 		stop:          make(chan struct{}),
 	}
@@ -613,13 +612,6 @@ func writeTemp(t *testing.T, name string, data []byte) string {
 func fileGone(path string) bool {
 	_, err := os.Stat(path)
 	return os.IsNotExist(err)
-}
-
-// waitingForLock reports whether a goroutine is blocked acquiring a mutex
-// directly in a function whose name ends with fn, from a goroutine dump. It
-// lets a test release a gate only once a caller is provably queued on a lock.
-func waitingForLock(fn string) bool {
-	return blockedIn(fn, "sync.(*RWMutex).Lock(", "sync.(*Mutex).Lock(")
 }
 
 // blockedIn reports whether a goroutine is blocked in one of the calls named

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -376,20 +377,10 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Tapback) ([]*event.Ev
 	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
 	var isRead bool
 
-	// If the same sender reacted multiple times to the same target within one
-	// batch, keep only their final reaction so we don't emit superseded reactions
-	// or collide on the DB unique key.
-	lastIdxByKey := make(map[tapbackBatchKey]int, len(messages))
-	for i, msg := range messages {
-		lastIdxByKey[tapbackKey(msg)] = i
-	}
-
-	for i, msg := range messages {
+	// selectBackfill already kept only the final tapback per (target, sender)
+	// and applied removals, so each key appears once here.
+	for _, msg := range messages {
 		key := tapbackKey(msg)
-		if lastIdxByKey[key] != i || msg.Remove {
-			continue
-		}
-
 		intent := portal.getIntentForMessage(&msg.MessageHeader)
 		if intent == nil {
 			continue
@@ -445,13 +436,11 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Tapback) ([]*event.Ev
 }
 
 func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.Tapback) {
-	const forward, forwardIfNoMessages, markAsRead = true, false, false
 	defer func() {
 		for _, msg := range texts {
 			imessage.RemoveTempFiles(msg)
 		}
 	}()
-	batchSending := portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending)
 
 	events, metas, metaIndexes, isRead, err := portal.convertBackfill(texts)
 	if err != nil {
@@ -460,7 +449,7 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 	}
 	portal.log.Debugfln("Converted %d messages into %d message events to backfill", len(texts), len(events))
 	if len(events) > 0 {
-		eventIDs, sendErr := portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
+		eventIDs, sendErr := portal.sendBackfillToMatrixServer(isRead, events, metas, metaIndexes)
 		if sendErr != nil {
 			return
 		}
@@ -475,7 +464,8 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 	}
 	portal.log.Debugfln("Converted %d tapbacks into %d events to backfill", len(tapbacks), len(events))
 	if len(events) > 0 {
-		eventIDs, sendErr := portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
+		// Redact replaced reactions only once the new ones are confirmed sent.
+		eventIDs, sendErr := portal.sendBackfillToMatrixServer(isRead, events, metas, metaIndexes)
 		if sendErr != nil {
 			return
 		}
@@ -501,10 +491,6 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 }
 
 func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.EventID) {
-	if len(eventIDs) < len(metas) {
-		portal.log.Errorfln("Homeserver returned %d event IDs for %d backfilled events, not saving batch", len(eventIDs), len(metas))
-		return
-	}
 	txn, err := portal.bridge.DB.Begin()
 	if err != nil {
 		portal.log.Errorln("Failed to start transaction to save batch messages:", err)
@@ -531,20 +517,28 @@ func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.Ev
 	}
 }
 
-func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead bool, events []*event.Event, metas []messageWithIndex,
+// sendBackfillToMatrixServer sends a backfill batch and returns one event ID
+// per event, or an error if the homeserver didn't confirm every event. Nothing
+// may be redacted or stored before it returns successfully.
+func (portal *Portal) sendBackfillToMatrixServer(isRead bool, events []*event.Event, metas []messageWithIndex,
 	metaIndexes map[messageIndex]int) (eventIDs []id.EventID, err error) {
-	if batchSending {
-		req := &mautrix.ReqBeeperBatchSend{
-			Events:              events,
-			Forward:             forward,
-			ForwardIfNoMessages: forwardIfNoMessages,
-		}
-		if isRead || markAsRead {
+	if portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending) {
+		req := &mautrix.ReqBeeperBatchSend{Events: events, Forward: true}
+		if isRead {
 			req.MarkReadBy = portal.bridge.user.MXID
 		}
 		resp, err := portal.MainIntent().BeeperBatchSend(portal.MXID, req)
 		if err != nil {
 			portal.log.Errorln("Failed to batch send history:", err)
+			return nil, err
+		}
+		if len(resp.EventIDs) != len(events) {
+			err = fmt.Errorf("homeserver returned %d event IDs for %d backfilled events", len(resp.EventIDs), len(events))
+		} else if i := slices.Index(resp.EventIDs, ""); i >= 0 {
+			err = fmt.Errorf("homeserver returned no event ID for backfilled event #%d", i)
+		}
+		if err != nil {
+			portal.log.Errorln("Not saving batch:", err)
 			return nil, err
 		}
 		eventIDs = resp.EventIDs
@@ -570,7 +564,7 @@ func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardI
 			}
 			eventIDs[i] = resp.EventID
 		}
-		if dpIntent := portal.bridge.user.getDoublePuppetIntent(); (isRead || markAsRead) && dpIntent != nil {
+		if dpIntent := portal.bridge.user.getDoublePuppetIntent(); isRead && dpIntent != nil {
 			lastReadEvent := eventIDs[len(eventIDs)-1]
 			err := portal.markRead(dpIntent, lastReadEvent, time.Time{})
 			if err != nil {

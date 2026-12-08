@@ -74,8 +74,6 @@ type IMBridge struct {
 	portalsByGUID map[string]*Portal
 	portalsLock   sync.Mutex
 	dmBindLock    sync.Mutex
-	userCache     map[id.UserID]*User
-	userCacheLock sync.Mutex
 	puppets       map[string]*Puppet
 	puppetsLock   sync.Mutex
 	latestState   atomic.Pointer[imessage.BridgeStatus]
@@ -177,21 +175,10 @@ func (br *IMBridge) GetIUser(userID id.UserID, create bool) bridge.User {
 	if userID == user.MXID {
 		return user
 	}
-	br.userCacheLock.Lock()
-	defer br.userCacheLock.Unlock()
-	cached, ok := br.userCache[userID]
-	if !ok {
-		if !create {
-			return nil
-		}
-		cached = &User{
-			User:   &database.User{MXID: userID},
-			bridge: br,
-			log:    br.Log.Sub("ExtUser").Sub(userID.String()),
-		}
-		br.userCache[userID] = cached
+	if !create {
+		return nil
 	}
-	return cached
+	return blockedUser(userID)
 }
 
 func (br *IMBridge) IsGhost(userID id.UserID) bool {
@@ -222,11 +209,6 @@ func logStartupConfigWarnings(zlog *zerolog.Logger, cfg *config.Config) {
 			Str("option", "bridge.private_chat_portal_meta").
 			Str("value", string(cfg.Bridge.PrivateChatPortalMeta)).
 			Msg("private_chat_portal_meta is not set to never on hungryserv; setting m.room.name or m.room.avatar on DM rooms causes Beeper to display them as group chats")
-	}
-	if cfg.Bridge.SyncDirectChatList {
-		zlog.Warn().
-			Str("option", "bridge.sync_direct_chat_list").
-			Msg("sync_direct_chat_list is enabled on hungryserv; hungryserv rejects double-puppet m.direct PUT requests with M_UNKNOWN_TOKEN")
 	}
 }
 
@@ -334,9 +316,6 @@ func (br *IMBridge) Start() {
 
 	go func() {
 		br.StartupSync()
-		// Rebuild the bridge's m.direct entries after the startup sync has created
-		// any missing portals, so DMs whose earlier update failed get repaired.
-		user.UpdateDirectChats(nil)
 		br.syncBlueBubblesContactProfiles()
 	}()
 	br.ZLog.Info().Msg("Initialization complete")
@@ -351,9 +330,6 @@ func (br *IMBridge) StartupSync() {
 	alreadySynced := make(map[string]bool)
 	for _, portal := range br.GetAllPortals() {
 		if portal.CleanupIfEmpty(true) || portal.MXID == "" {
-			continue
-		}
-		if !portal.reIDForSMSPreference() {
 			continue
 		}
 		portal.Sync(true)
@@ -389,26 +365,6 @@ func (br *IMBridge) StartupSync() {
 		portal.Sync(true)
 	}
 	br.ZLog.Info().Msg("Startup sync complete")
-}
-
-// reIDForSMSPreference moves a DM portal between its SMS and iMessage GUIDs to
-// match disable_sms_portals, and reports whether the portal still exists.
-func (portal *Portal) reIDForSMSPreference() bool {
-	id := portal.Identifier
-	if id.IsGroup {
-		return true
-	}
-	if portal.bridge.Config.Bridge.DisableSMSPortals && id.Service == "SMS" {
-		id.Service = "iMessage"
-		return portal.reIDInto(id.String(), nil, true, true)
-	}
-	if !portal.bridge.Config.Bridge.DisableSMSPortals && id.Service == "iMessage" && portal.LastSeenHandle != "" {
-		lastSeen := imessage.ParseIdentifier(portal.LastSeenHandle)
-		if lastSeen.Service == "SMS" && lastSeen.LocalID == id.LocalID {
-			return portal.reIDInto(portal.LastSeenHandle, nil, true, true)
-		}
-	}
-	return true
 }
 
 func (br *IMBridge) PeriodicSync() {
@@ -502,7 +458,6 @@ func main() {
 		portalsByMXID: make(map[id.RoomID]*Portal),
 		portalsByGUID: make(map[string]*Portal),
 		puppets:       make(map[string]*Puppet),
-		userCache:     make(map[id.UserID]*User),
 	}
 	br.Bridge = bridge.Bridge{
 		Name:            "mautrix-imessage",

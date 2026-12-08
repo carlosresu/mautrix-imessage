@@ -78,13 +78,6 @@ func (br *IMBridge) GetPortalByGUIDIfExists(guid string) *Portal {
 }
 
 func (br *IMBridge) maybeGetPortalByGUID(txn dbutil.Execable, guid string, createIfNotExist bool) *Portal {
-	if br.Config.Bridge.DisableSMSPortals && strings.HasPrefix(guid, "SMS;-;") {
-		parsed := imessage.ParseIdentifier(guid)
-		if !parsed.IsGroup && parsed.Service == "SMS" {
-			parsed.Service = "iMessage"
-			guid = parsed.String()
-		}
-	}
 	fallbackGUID := guid
 	if !createIfNotExist {
 		fallbackGUID = ""
@@ -100,28 +93,22 @@ func (br *IMBridge) GetMessagesSince(chatGUID string, since time.Time) (out []st
 	return br.DB.Message.GetIDsSince(chatGUID, since)
 }
 
-func (portal *Portal) reIDInto(newGUID string, newPortal *Portal, lock, mergeExisting bool) bool {
+// reID moves the portal to newGUID and reports whether it still exists under
+// it. If a portal with a room already holds newGUID, this one is deleted
+// instead and its queued messages are forwarded there.
+func (portal *Portal) reID(newGUID string) bool {
 	br := portal.bridge
-	if lock {
-		br.portalsLock.Lock()
-		defer br.portalsLock.Unlock()
-	}
+	br.portalsLock.Lock()
+	defer br.portalsLock.Unlock()
 	if portal.GUID == newGUID {
 		return true
 	}
-	if newPortal == nil {
-		newPortal = br.maybeGetPortalByGUID(nil, newGUID, false)
-	}
+	newPortal := br.maybeGetPortalByGUID(nil, newGUID, false)
 	if newPortal == portal {
 		return true
 	}
 	var replaceEmptyPortal *Portal
 	if newPortal != nil {
-		if mergeExisting && portal.MXID != "" && newPortal.MXID != "" && br.Config.Homeserver.Software == bridgeconfig.SoftwareHungry {
-			br.Log.Infofln("Got chat ID change %s->%s, but portal with new ID already exists. Merging portals in background", portal.GUID, newGUID)
-			go newPortal.Merge([]*Portal{portal})
-			return false
-		}
 		if newPortal.MXID != "" || portal.MXID == "" {
 			br.Log.Warnfln("Got chat ID change %s->%s, but portal with new ID already exists. Nuking old portal and not changing ID", portal.GUID, newGUID)
 			portal.stopLoopInto(newPortal)
@@ -173,7 +160,7 @@ func (portal *Portal) reIDInto(newGUID string, newPortal *Portal, lock, mergeExi
 	br.portalsByGUID[portal.GUID] = portal
 	if portal.IsPrivateChat() {
 		// Scope old-GUID aliasing to Sequoia "any;-;" migrations so other re-IDs
-		// (such as DisableSMSPortals toggles) don't leave stale aliases behind,
+		// don't leave stale aliases behind,
 		// while still maintaining the new GUID's self-mapping row in merged_chat.
 		keepOldAlias := portal.Identifier.Service == "any"
 		if br.DB != nil && br.DB.MergedChat != nil {
@@ -254,7 +241,7 @@ func (br *IMBridge) bindExistingDMPortal(targetGUID, preferredService string) *P
 		// Migrate the existing concrete-service portal to the current "any;-;" GUID
 		// so outbound sends target the active BlueBubbles chat while keeping the old
 		// GUID aliased in merged_chat.
-		if candPortal.reIDInto(targetGUID, nil, true, false) {
+		if candPortal.reID(targetGUID) {
 			return candPortal
 		}
 		if rebound := br.GetPortalByGUIDIfExists(targetGUID); rebound != nil && len(rebound.MXID) > 0 {
@@ -1357,13 +1344,9 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	}
 	portal.addToSpace(portal.bridge.user)
 
-	if !portal.IsPrivateChat() {
-		if !req.BeeperAutoJoinInvites {
-			portal.log.Debugln("New portal is group chat, syncing participants")
-			portal.SyncParticipants(chatInfo)
-		}
-	} else {
-		portal.bridge.user.UpdateDirectChats(map[id.UserID][]id.RoomID{portal.GetDMPuppet().MXID: {portal.MXID}})
+	if !portal.IsPrivateChat() && !req.BeeperAutoJoinInvites {
+		portal.log.Debugln("New portal is group chat, syncing participants")
+		portal.SyncParticipants(chatInfo)
 	}
 	if portal.bridge.Config.Homeserver.Software != bridgeconfig.SoftwareHungry {
 		firstEventResp, err := portal.MainIntent().SendMessageEvent(portal.MXID, PortalCreationDummyEvent, struct{}{})
@@ -2296,7 +2279,7 @@ func (portal *Portal) setMembership(inviter *appservice.IntentAPI, puppet *Puppe
 		}
 		return nil
 	}
-	portal.bridge.AS.StateStore.SetMembership(portal.MXID, puppet.MXID, "join")
+	portal.bridge.AS.StateStore.SetMembership(portal.MXID, puppet.MXID, membership)
 	return &resp.EventID
 }
 

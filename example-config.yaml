@@ -96,10 +96,6 @@ bridge:
     # homeserver which could cause confusion in the chat history on the remote
     # network. Set to 0 to disable.
     max_handle_seconds: 0
-    # Whether or not to update the m.direct account data event when double puppeting is enabled.
-    # Note that updating the m.direct event is not atomic (except with mautrix-asmux)
-    # and is therefore prone to race conditions.
-    sync_direct_chat_list: false
     # Shared secret for https://github.com/devture/matrix-synapse-shared-secret-auth
     #
     # If set, double puppeting will be enabled automatically instead of the user
@@ -146,8 +142,6 @@ bridge:
     # This is helpful when the sender ID shifts depending on the device they use, since
     # the bridge is unable to add participants to the chat post-creation.
     force_uniform_dm_senders: true
-    # Should SMS chats always be in the same room as iMessage chats with the same phone number?
-    disable_sms_portals: false
     # Whether or not created rooms should have federation enabled.
     # If false, created portal rooms will never be federated.
     federate_rooms: true
