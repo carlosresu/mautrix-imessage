@@ -4,51 +4,30 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
-
-	log "maunium.net/go/maulogger/v2"
 )
 
 // convertVoiceMemoToCAF converts an audio file to Opus in a CAF container, the
 // format iMessage uses for audio messages, and returns the new file's path.
 //
-// FFmpeg 8.1 and newer refuse to mux Opus into CAF, so ffmpeg only decodes to
-// WAV and macOS's afconvert writes the CAF.
+// It uses macOS's afconvert rather than ffmpeg: FFmpeg 8.1 and newer refuse to
+// mux Opus into CAF, and Core Audio reads the formats Matrix clients send voice
+// messages in (Ogg/Opus, M4A/AAC).
 func convertVoiceMemoToCAF(ctx context.Context, inputPath string) (string, error) {
-	// The input's name comes from Matrix, so neither intermediate path may be
-	// derived from it: "voice.wav" would map onto itself, and "voice.caf"
-	// would be overwritten by the output.
-	wavFile, err := os.CreateTemp(filepath.Dir(inputPath), "voice-*.wav")
-	if err != nil {
-		return "", err
-	}
-	wavPath := wavFile.Name()
-	defer func() {
-		if err := os.Remove(wavPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.DefaultLogger.Warnfln("Failed to remove intermediate voice memo WAV %s: %v", wavPath, err)
-		}
-	}()
-	if err := wavFile.Close(); err != nil {
-		return "", err
-	}
-	if out, err := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", inputPath, "-f", "wav", wavPath).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("ffmpeg error: %w (output: %s)", err, strings.TrimSpace(string(out)))
-	}
-	// Compare case-insensitively: macOS volumes usually are, so "voice.CAF"
-	// and "voice.caf" are the same file.
+	// The input's name comes from Matrix and may already end in .caf. Compare
+	// case-insensitively: macOS volumes usually are, so "voice.CAF" and
+	// "voice.caf" are the same file.
 	ext := filepath.Ext(inputPath)
 	cafPath := strings.TrimSuffix(inputPath, ext) + ".caf"
 	if strings.EqualFold(ext, ".caf") {
 		cafPath = strings.TrimSuffix(inputPath, ext) + "-opus.caf"
 	}
-	if out, err := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", wavPath, cafPath).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", inputPath, cafPath).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("afconvert error: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
 	return cafPath, nil

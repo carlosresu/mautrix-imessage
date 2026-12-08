@@ -11,58 +11,34 @@ import (
 	"testing"
 )
 
-// TestConvertVoiceMemoToCAFWritesOpusCAF runs the real ffmpeg + afconvert
-// conversion. CI runs on Linux, where afconvert doesn't exist.
-func TestConvertVoiceMemoToCAFWritesOpusCAF(t *testing.T) {
-	for _, tool := range []string{"ffmpeg", "afconvert"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s not installed", tool)
-		}
-	}
-	input := filepath.Join(t.TempDir(), "voice.ogg")
-	gen := exec.CommandContext(context.Background(), "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=1", "-c:a", "libopus", input)
-	if out, err := gen.CombinedOutput(); err != nil {
-		t.Fatalf("failed to generate test input: %v: %s", err, out)
-	}
-
-	output, err := convertVoiceMemoToCAF(context.Background(), input)
-	if err != nil {
-		t.Fatalf("convertVoiceMemoToCAF failed: %v", err)
-	}
-	if filepath.Ext(output) != ".caf" {
-		t.Fatalf("output path %q doesn't end in .caf", output)
-	}
-	assertOpusCAF(t, output)
-}
-
-// TestConvertVoiceMemoToCAFNameCollisions covers inputs whose Matrix filename
-// matches an intermediate or output path. ffmpeg is stubbed with a script that
-// copies a WAV input through (and, like ffmpeg, refuses to write onto its
-// input), so only afconvert has to be real.
-func TestConvertVoiceMemoToCAFNameCollisions(t *testing.T) {
+// TestConvertVoiceMemoToCAF converts the formats Matrix clients send voice
+// messages in, plus inputs whose name collides with the output path. It needs
+// afconvert, so it skips on Linux CI.
+func TestConvertVoiceMemoToCAF(t *testing.T) {
 	if _, err := exec.LookPath("afconvert"); err != nil {
 		t.Skip("afconvert not available")
 	}
-	binDir := t.TempDir()
-	stub := `#!/bin/sh
-while [ $# -gt 1 ]; do
-	[ "$1" = "-i" ] && in="$2"
-	shift
-done
-[ "$in" = "$1" ] && { echo "output same as input" >&2; exit 1; }
-cp "$in" "$1"
-`
-	if err := os.WriteFile(filepath.Join(binDir, "ffmpeg"), []byte(stub), 0o755); err != nil {
+	ogg, err := os.ReadFile(filepath.Join("testdata", "voice.ogg"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	wav := testSineWAV()
+	m4a := afconvertBytes(t, wav, "-f", "m4af", "-d", "aac")
 
-	for _, name := range []string{"voice.wav", "voice.caf", "voice.CAF"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"voice.ogg", ogg},
+		{"voice.m4a", m4a},
+		{"voice.wav", wav},
+		{"voice.caf", wav},
+		{"voice.CAF", wav},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			input := filepath.Join(dir, name)
-			wav := testSineWAV()
-			if err := os.WriteFile(input, wav, 0o600); err != nil {
+			input := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(input, tc.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
 
@@ -74,7 +50,7 @@ cp "$in" "$1"
 				t.Fatalf("output path %q, input %q", output, input)
 			}
 			assertOpusCAF(t, output)
-			if got, err := os.ReadFile(input); err != nil || !bytes.Equal(got, wav) {
+			if got, err := os.ReadFile(input); err != nil || !bytes.Equal(got, tc.data) {
 				t.Fatalf("input was modified or removed (err %v)", err)
 			}
 			entries, err := os.ReadDir(dir)
@@ -86,6 +62,25 @@ cp "$in" "$1"
 			}
 		})
 	}
+}
+
+// afconvertBytes converts WAV data with afconvert and the given format args.
+func afconvertBytes(t *testing.T, wav []byte, args ...string) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in.wav"), filepath.Join(dir, "out")
+	if err := os.WriteFile(in, wav, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(context.Background(), "afconvert", append(args, in, out)...)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("afconvert %v failed: %v: %s", args, err, output)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 // testSineWAV returns one second of a 440 Hz tone as 16-bit mono 8 kHz PCM.
