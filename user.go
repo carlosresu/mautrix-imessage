@@ -44,10 +44,10 @@ type User struct {
 
 	DoublePuppetIntent     *appservice.IntentAPI
 	doublePuppetMu         sync.RWMutex
-	doublePuppetSwitchLock sync.RWMutex
+	doublePuppetSwitchLock sync.Mutex
 	dbUpdateMu             sync.Mutex
 	// reloginFailedToken and reloginFailedAt record the last failed relogin for
-	// tryRelogin's cooldown. Guarded by doublePuppetSwitchLock (write lock).
+	// tryRelogin's cooldown. Guarded by doublePuppetSwitchLock.
 	reloginFailedToken string
 	reloginFailedAt    time.Time
 
@@ -59,8 +59,9 @@ type User struct {
 
 var _ bridge.User = (*User)(nil)
 
-// blockedUser is returned by GetIUser(..., true) when the bridge is stopping so
-// callers that assume create=true returns a non-nil bridge.User (such as
+// blockedUser is what GetIUser(..., true) returns for anyone but the bridge's
+// one user, and for everyone while the bridge isn't ready or is stopping.
+// Callers that assume create=true returns a non-nil bridge.User (such as
 // mautrix-go's crypto allowKeyShare) never panic and cleanly reject the request
 // without reading br.user or relay config.
 type blockedUser id.UserID
