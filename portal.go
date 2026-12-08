@@ -1479,9 +1479,6 @@ func (portal *Portal) sendMessage(intent *appservice.IntentAPI, eventType event.
 		return nil, err
 	}
 
-	if _, err = intent.UserTyping(portal.MXID, false, 0); err != nil {
-		portal.log.Debugfln("Failed to clear typing status of %s: %v", intent.UserID, err)
-	}
 	var resp *mautrix.RespSendEvent
 	err = portal.bridge.user.retryAsDoublePuppet(intent, "sending message", func(intent *appservice.IntentAPI) (err error) {
 		if timestamp == 0 {
