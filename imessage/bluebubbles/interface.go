@@ -56,28 +56,35 @@ const (
 	MessageQuerySortDesc MessageQuerySort = "DESC"
 )
 
+// MessageQueryRequest is the body of POST /api/v1/message/query.
 type MessageQueryRequest struct {
 	ChatGUID string             `json:"chatGuid"`
 	Limit    int                `json:"limit"`
-	Max      *int               `json:"max"`
 	Offset   int                `json:"offset"`
 	With     []MessageQueryWith `json:"with"`
 	Sort     MessageQuerySort   `json:"sort"`
 	Before   *int64             `json:"before,omitempty"`
 	After    *int64             `json:"after,omitempty"`
+	// ConvertAttachments is always false: converting (e.g. HEIC to JPEG)
+	// every listed attachment can take BlueBubbles minutes, and the bridge
+	// only needs the listing. Downloads still get converted files.
+	ConvertAttachments bool `json:"convertAttachments"`
+	// Max caps the total across pages (0: no cap). The bridge only.
+	Max int `json:"-"`
 }
 
+// MessageQueryWith names related data for POST /api/v1/message/query. Its
+// names differ from GET /api/v1/chat/:guid/message's (no "message." prefix).
+// Leave out "chat.participants": the bridge doesn't use them, and loading
+// them can make BlueBubbles 1.9.12 loop forever on group chats.
 type MessageQueryWith string
 
 const (
-	MessageQueryWithChat             MessageQueryWith = "chat"
-	MessageQueryWithChatParticipants MessageQueryWith = "chat.participants"
-	MessageQueryWithAttachment       MessageQueryWith = "attachment"
-	MessageQueryWithHandle           MessageQueryWith = "handle"
-	MessageQueryWithSMS              MessageQueryWith = "sms"
-	MessageQueryWithAttributeBody    MessageQueryWith = "message.attributedBody"
-	MessageQueryWithMessageSummary   MessageQueryWith = "message.messageSummaryInfo"
-	MessageQueryWithPayloadData      MessageQueryWith = "message.payloadData"
+	MessageQueryWithChat           MessageQueryWith = "chat"
+	MessageQueryWithAttachment     MessageQueryWith = "attachment"
+	MessageQueryWithAttributedBody MessageQueryWith = "attributedBody"
+	MessageQueryWithMessageSummary MessageQueryWith = "messageSummaryInfo"
+	MessageQueryWithPayloadData    MessageQueryWith = "payloadData"
 )
 
 type ChatQuerySort string

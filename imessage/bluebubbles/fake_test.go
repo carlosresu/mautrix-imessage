@@ -209,11 +209,30 @@ func newFakeBB(t *testing.T) *fakeBB {
 	f.on("GET /api/v1/server/info", reply(ServerInfo{PrivateAPI: true}))
 	f.on("GET /api/v1/contact", reply([]Contact{}))
 	f.on("POST /api/v1/chat/query", reply([]Chat{}))
-	f.on("POST /api/v1/message/query", reply([]Message{}))
+	f.on("POST /api/v1/message/query", f.serveMessageQuery)
 	f.on("GET /api/v1/attachment/*", f.serveAttachment)
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// onChatMessages answers message queries for chat with h.
+func (f *fakeBB) onChatMessages(chat string, h bbRoute) {
+	f.on("MESSAGES "+chat, h)
+}
+
+// serveMessageQuery dispatches POST /api/v1/message/query by its chatGuid to
+// the route set with onChatMessages. Other chats have no messages.
+func (f *fakeBB) serveMessageQuery(req *bbRequest) (int, any) {
+	var query MessageQueryRequest
+	req.decode(f.t, &query)
+	f.mu.Lock()
+	h, ok := f.routes["MESSAGES "+query.ChatGUID]
+	f.mu.Unlock()
+	if !ok {
+		return http.StatusOK, []Message{}
+	}
+	return h(req)
 }
 
 // connector returns a connector for this server, not yet started.

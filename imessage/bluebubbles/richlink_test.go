@@ -544,6 +544,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 	f := newFakeBB(t)
 	f.addAttachment(Attachment{GUID: "att-icon", TransferName: "icon.pluginPayloadAttachment"}, iconBytes)
 	f.addAttachment(Attachment{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment"}, heroBytes)
+	f.addAttachment(Attachment{GUID: "att-hero-sized", TransferName: "hero.pluginPayloadAttachment", Width: 800, Height: 450}, heroBytes)
 	f.addAttachment(Attachment{GUID: "att-plist", TransferName: "meta.pluginPayloadAttachment", MimeType: "application/octet-stream"}, []byte("bplist00not-an-image"))
 	f.addAttachment(Attachment{GUID: "att-visible", TransferName: "notes.txt", MimeType: "text/plain"}, regularBytes)
 	f.on("GET /api/v1/attachment/att-fail", fail(http.StatusInternalServerError, "failed"))
@@ -620,6 +621,24 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			if strings.HasPrefix(e.Name(), "bb-attachment-") {
 				t.Fatalf("leaked temp attachment file on disk: %s", e.Name())
 			}
+		}
+	})
+
+	t.Run("image size comes from the attachment info when the listing has none", func(t *testing.T) {
+		bbMsg := Message{
+			GUID:            "rich-msg-sized",
+			DateCreated:     1700000000000,
+			Text:            "https://example.com/sized",
+			BalloonBundleID: urlBalloonBundleID,
+			PayloadData:     jsonPayload(t, map[string]any{"URL": "https://example.com/sized", "title": "Sized"}),
+			Chats:           []Chat{{GUID: "iMessage;-;+15551234567"}},
+			// As POST /api/v1/message/query lists it: no width or height.
+			Attachments: []Attachment{{GUID: "att-hero-sized", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(heroBytes))}},
+		}
+		msg := convert[*imessage.Text](t, bb, bbMsg)
+		if msg.RichLink == nil || msg.RichLink.Image == nil || msg.RichLink.Image.Size == nil ||
+			msg.RichLink.Image.Size.Width != 800 || msg.RichLink.Image.Size.Height != 450 {
+			t.Fatalf("expected Image.Size=800x450 from attachment info, got %+v", msg.RichLink)
 		}
 	})
 

@@ -4,8 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-imessage/imessage"
@@ -21,9 +19,9 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 	for {
 		bb.log.Debug().Interface("query", query).Msg("Querying chat messages")
 		res, err := call[[]Message](bb, apiRequest{
-			method: http.MethodGet,
-			path:   "/api/v1/chat/" + query.ChatGUID + "/message",
-			query:  query.params(),
+			method: http.MethodPost,
+			path:   "/api/v1/message/query",
+			body:   query,
 		})
 		if err != nil {
 			return nil, err
@@ -36,43 +34,21 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 			return all, nil
 		}
 		limit := int64(maxQueryPage)
-		if query.Max != nil && *query.Max > 0 {
-			limit = min(int64(*query.Max), maxQueryPage)
+		if query.Max > 0 {
+			limit = min(int64(query.Max), maxQueryPage)
 		}
 		query.Offset = int(next)
 		query.Limit = int(min(limit, page.Total-next))
 	}
 }
 
-func (q *MessageQueryRequest) params() map[string]string {
-	m := map[string]string{
-		"limit":  strconv.Itoa(q.Limit),
-		"offset": strconv.Itoa(q.Offset),
-		"sort":   string(q.Sort),
-	}
-	if q.Before != nil {
-		m["before"] = strconv.FormatInt(*q.Before, 10)
-	}
-	if q.After != nil {
-		m["after"] = strconv.FormatInt(*q.After, 10)
-	}
-	if len(q.With) > 0 {
-		with := make([]string, len(q.With))
-		for i, w := range q.With {
-			with[i] = string(w)
-		}
-		m["with"] = strings.Join(with, ",")
-	}
-	return m
-}
-
-func defaultMessageQueryWith() []MessageQueryWith {
+// historyQueryWith is the related data needed to bridge history. The handle
+// is always included.
+func historyQueryWith() []MessageQueryWith {
 	return []MessageQueryWith{
 		MessageQueryWithChat,
-		MessageQueryWithChatParticipants,
 		MessageQueryWithAttachment,
-		MessageQueryWithHandle,
-		MessageQueryWithAttributeBody,
+		MessageQueryWithAttributedBody,
 		MessageQueryWithMessageSummary,
 		MessageQueryWithPayloadData,
 	}
@@ -104,7 +80,7 @@ func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([
 	messages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    100,
-		With:     defaultMessageQueryWith(),
+		With:     historyQueryWith(),
 		After:    &after,
 		Sort:     MessageQuerySortDesc,
 	}, true)
@@ -118,8 +94,8 @@ func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessag
 	messages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    min(limit, maxQueryPage),
-		Max:      &limit,
-		With:     defaultMessageQueryWith(),
+		Max:      limit,
+		With:     historyQueryWith(),
 		Sort:     MessageQuerySortDesc,
 	}, false)
 	if err != nil {

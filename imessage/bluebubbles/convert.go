@@ -264,15 +264,16 @@ func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download b
 		return nil
 	}
 	out := make([]imessage.Attachment, len(bbAttachments))
-	for i, bbAttachment := range bbAttachments {
-		if isEmptyHiddenPluginPayload(bbAttachment) {
+	for i := range bbAttachments {
+		bbAttachment := &bbAttachments[i]
+		if isEmptyHiddenPluginPayload(*bbAttachment) {
 			continue
 		}
 		if !download {
 			out[i] = &imessage.AttachmentStub{FileName: bbAttachment.TransferName, MimeType: bbAttachment.MimeType}
 			continue
 		}
-		downloaded, err := bb.downloadAttachment(bbAttachment.GUID, &bbAttachment)
+		downloaded, err := bb.downloadAttachment(bbAttachment.GUID, bbAttachment)
 		if err != nil {
 			bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
 			out[i] = &imessage.FailedDownload{FileName: bbAttachment.TransferName, Err: err.Error()}
@@ -366,11 +367,15 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) *imessage.ChatIn
 
 // downloadAttachment saves attachment guid to a temp file. metadata is the
 // attachment as listed on its message, if known; it improves the log when the
-// download fails.
+// download fails, and gets the image size from the attachment info if it has
+// none (history listings don't load it).
 func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*imessage.LocalFile, error) {
 	info, err := call[Attachment](bb, apiRequest{method: http.MethodGet, path: "/api/v1/attachment/" + guid, quiet: true})
 	if err != nil {
 		return nil, bb.downloadFailed(guid, metadata, nil, err, "Failed to get attachment from BlueBubbles")
+	}
+	if metadata != nil && (metadata.Width == 0 || metadata.Height == 0) {
+		metadata.Width, metadata.Height = info.Data.Width, info.Data.Height
 	}
 	// The download skips bbRequestLock: a large file mustn't hold up sends.
 	resp, err := bb.open(apiRequest{
