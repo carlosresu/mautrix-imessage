@@ -37,6 +37,24 @@ const (
 	defaultCatchUpChatScanWindow  = 24 * time.Hour
 )
 
+// BlueBubbles Server (Node) closes idle keep-alive sockets after ~5s. Drop
+// pooled connections sooner so a send never goes out on a socket the server
+// is closing: net/http won't retry a POST that fails that way, and the bridge
+// must not either, since the message may already have been delivered.
+const httpIdleConnTimeout = 3 * time.Second
+
+// newHTTPTransport returns the connection pool every BlueBubbles HTTP client
+// shares: Go's default transport with idle connections expiring before the
+// server's keep-alive does.
+func newHTTPTransport() *http.Transport {
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if def, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = def.Clone()
+	}
+	transport.IdleConnTimeout = httpIdleConnTimeout
+	return transport
+}
+
 var _ imessage.API = (*blueBubbles)(nil)
 
 type blueBubbles struct {
@@ -103,6 +121,7 @@ type blueBubbles struct {
 
 func New(bridge imessage.Bridge) imessage.API {
 	ctx, cancel := context.WithCancel(context.Background())
+	transport := newHTTPTransport()
 	bb := &blueBubbles{
 		bridge: bridge,
 		log:    bridge.GetZLog().With().Str("component", "bluebubbles").Logger(),
@@ -113,10 +132,10 @@ func New(bridge imessage.Bridge) imessage.API {
 
 		contactRefreshInterval: defaultContactRefreshInterval,
 
-		httpClient:      &http.Client{Timeout: defaultHTTPTimeout},
-		probeHTTPClient: &http.Client{Timeout: defaultProbeHTTPTimeout},
-		sendHTTPClient:  &http.Client{Timeout: defaultSendHTTPTimeout},
-		mediaHTTPClient: &http.Client{Timeout: defaultMediaHTTPTimeout},
+		httpClient:      &http.Client{Timeout: defaultHTTPTimeout, Transport: transport},
+		probeHTTPClient: &http.Client{Timeout: defaultProbeHTTPTimeout, Transport: transport},
+		sendHTTPClient:  &http.Client{Timeout: defaultSendHTTPTimeout, Transport: transport},
+		mediaHTTPClient: &http.Client{Timeout: defaultMediaHTTPTimeout, Transport: transport},
 
 		readReceiptTimeout:     defaultReadReceiptTimeout,
 		readReceiptMaxQueueAge: defaultReadReceiptMaxQueueAge,
@@ -296,6 +315,8 @@ func (bb *blueBubbles) Stop() {
 	}
 	bb.clearPendingReadReceipts()
 	bb.stopListening()
+	// All clients share one transport, so this closes every pooled socket.
+	bb.httpClient.CloseIdleConnections()
 }
 
 func (bb *blueBubbles) Events() <-chan imessage.Event {

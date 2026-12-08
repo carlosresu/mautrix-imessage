@@ -117,3 +117,28 @@ func TestEditMessageRejectsEmptyTargetGUID(t *testing.T) {
 		t.Fatal("EditMessage registered an echo for an empty target GUID")
 	}
 }
+
+// BlueBubbles closes idle keep-alive connections after ~5s, and a POST that
+// reuses one as it closes fails with "connection reset by peer" (#35). Every
+// client must share one pool whose idle connections expire before that.
+func TestHTTPClientsExpireIdleConnsBeforeServerKeepAlive(t *testing.T) {
+	bb, _ := newTestConnector(t)
+	var shared *http.Transport
+	for _, kind := range []httpClientKind{clientDefault, clientProbe, clientSend, clientMedia} {
+		tr, ok := bb.client(kind).Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("client %d: Transport is %T, want *http.Transport", kind, bb.client(kind).Transport)
+		}
+		if tr == http.DefaultTransport {
+			t.Fatalf("client %d uses http.DefaultTransport", kind)
+		}
+		if tr.IdleConnTimeout <= 0 || tr.IdleConnTimeout >= 5*time.Second {
+			t.Errorf("client %d: IdleConnTimeout = %v, want > 0 and < 5s", kind, tr.IdleConnTimeout)
+		}
+		if shared == nil {
+			shared = tr
+		} else if tr != shared {
+			t.Errorf("client %d has its own transport; want one shared pool", kind)
+		}
+	}
+}
