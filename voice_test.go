@@ -11,9 +11,14 @@ import (
 	"testing"
 )
 
+// TestConvertVoiceMemoToCAFWritesOpusCAF runs the real ffmpeg + afconvert
+// path. It needs afconvert too: without it the helper falls back to ffmpeg's
+// own CAF muxer, which refuses Opus from FFmpeg 8.1 on.
 func TestConvertVoiceMemoToCAFWritesOpusCAF(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not installed")
+	for _, tool := range []string{"ffmpeg", "afconvert"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
 	}
 	input := filepath.Join(t.TempDir(), "voice.ogg")
 	gen := exec.CommandContext(context.Background(), "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=1", "-c:a", "libopus", input)
@@ -53,7 +58,7 @@ cp "$in" "$1"
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	for _, name := range []string{"voice.wav", "voice.caf"} {
+	for _, name := range []string{"voice.wav", "voice.caf", "voice.CAF"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			input := filepath.Join(dir, name)

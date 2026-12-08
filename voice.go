@@ -45,9 +45,12 @@ func convertVoiceMemoToCAF(ctx context.Context, inputPath string) (string, error
 	if out, err := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", inputPath, "-f", "wav", wavPath).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("ffmpeg error: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
-	cafPath := strings.TrimSuffix(inputPath, filepath.Ext(inputPath)) + ".caf"
-	if cafPath == inputPath {
-		cafPath = strings.TrimSuffix(inputPath, ".caf") + "-opus.caf"
+	// Compare case-insensitively: macOS volumes usually are, so "voice.CAF"
+	// and "voice.caf" are the same file.
+	ext := filepath.Ext(inputPath)
+	cafPath := strings.TrimSuffix(inputPath, ext) + ".caf"
+	if strings.EqualFold(ext, ".caf") {
+		cafPath = strings.TrimSuffix(inputPath, ext) + "-opus.caf"
 	}
 	if out, err := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", wavPath, cafPath).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("afconvert error: %w (output: %s)", err, strings.TrimSpace(string(out)))
