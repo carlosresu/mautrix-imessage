@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
@@ -202,6 +204,20 @@ func TestErrorsDoNotLeakPassword(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), url.QueryEscape(secret)) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// A WebSocket dial error that quotes the URL doesn't leak the password.
+func TestWebSocketDialErrorIsRedacted(t *testing.T) {
+	// Not parallel: it swaps the package-global default dialer.
+	orig := websocket.DefaultDialer
+	t.Cleanup(func() { websocket.DefaultDialer = orig })
+	dialer := *orig
+	dialer.Proxy = func(req *http.Request) (*url.URL, error) { return nil, fmt.Errorf("no proxy for %s", req.URL) }
+	websocket.DefaultDialer = &dialer
+	bb, _ := newTestConnector(t)
+	if _, err := bb.connectToWebSocket(); err == nil || strings.Contains(err.Error(), "secret-pw") {
+		t.Fatalf("expected a redacted dial error, got %v", err)
 	}
 }
 
