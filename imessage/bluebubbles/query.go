@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-imessage/imessage"
@@ -16,13 +18,19 @@ const maxQueryPage = 1000
 // set, every later page too.
 func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate bool) ([]Message, error) {
 	var all []Message
+	chatRoute := false
 	for {
-		bb.log.Debug().Interface("query", query).Msg("Querying chat messages")
-		res, err := call[[]Message](bb, apiRequest{
-			method: http.MethodPost,
-			path:   "/api/v1/message/query",
-			body:   query,
-		})
+		bb.log.Debug().Interface("query", query).Bool("chatRoute", chatRoute).Msg("Querying chat messages")
+		res, err := bb.queryMessagePage(query, chatRoute)
+		var statusErr *HTTPStatusError
+		if !chatRoute && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+			// The query route only finds chats with participant rows
+			// (chat_handle_join). The chat route finds the rest, but converts
+			// every listed attachment.
+			bb.log.Debug().Str("chatGUID", query.ChatGUID).Msg("Message query didn't find the chat, retrying with the chat's message route")
+			chatRoute = true
+			res, err = bb.queryMessagePage(query, chatRoute)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -40,6 +48,40 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 		query.Offset = int(next)
 		query.Limit = int(min(limit, page.Total-next))
 	}
+}
+
+// queryMessagePage fetches one page of query, from POST /api/v1/message/query
+// or, with chatRoute, from GET /api/v1/chat/:guid/message.
+func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute bool) (apiResponse[[]Message], error) {
+	if !chatRoute {
+		// Quiet: a 404 falls back to the chat route, and callers log other errors.
+		return call[[]Message](bb, apiRequest{method: http.MethodPost, path: "/api/v1/message/query", body: query, quiet: true})
+	}
+	params := map[string]string{
+		"limit":  strconv.Itoa(query.Limit),
+		"offset": strconv.Itoa(query.Offset),
+		"sort":   string(query.Sort),
+	}
+	if query.Before != nil {
+		params["before"] = strconv.FormatInt(*query.Before, 10)
+	}
+	if query.After != nil {
+		params["after"] = strconv.FormatInt(*query.After, 10)
+	}
+	with := make([]string, len(query.With))
+	for i, w := range query.With {
+		with[i] = string(w)
+		if w != MessageQueryWithChat && w != MessageQueryWithAttachment {
+			// The chat route's names for message fields have a "message." prefix.
+			with[i] = "message." + with[i]
+		}
+	}
+	params["with"] = strings.Join(with, ",")
+	return call[[]Message](bb, apiRequest{
+		method: http.MethodGet,
+		path:   "/api/v1/chat/" + query.ChatGUID + "/message",
+		query:  params,
+	})
 }
 
 // historyQueryWith is the related data needed to bridge history. The handle

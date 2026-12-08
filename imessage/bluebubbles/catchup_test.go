@@ -285,3 +285,38 @@ func TestBackfillQueries(t *testing.T) {
 		t.Errorf("GetMessagesSinceDate query: after %v", second["after"])
 	}
 }
+
+// The message query route 404s for chats without participant rows in
+// chat.db. Backfill then retries with the chat's message route, using
+// its "message."-prefixed names, so the history isn't lost.
+func TestBackfillFallsBackToChatRoute(t *testing.T) {
+	t.Parallel()
+	const left = "iMessage;+;chat-left"
+	f := newFakeBB(t)
+	f.onChatMessages(left, fail(http.StatusNotFound, "Not Found"))
+	f.on("GET /api/v1/chat/"+left+"/message", reply(page([]Message{
+		{GUID: "m-kept", DateCreated: 1700000001000, Text: "still in chat.db", Handle: Handle{Address: "+15551234567", Service: "iMessage"}},
+	}, 1, 1, 100, 0)))
+	bb, _ := f.connector()
+	msgs, err := bb.GetMessagesSinceDate(left, time.UnixMilli(1700000000000))
+	if err != nil || len(msgs) != 1 || msgs[0].Header().GUID != "m-kept" {
+		t.Fatalf("GetMessagesSinceDate: %+v, %v", msgs, err)
+	}
+	if n := f.count("POST", "/api/v1/message/query"); n != 1 {
+		t.Fatalf("expected one message query before the fallback, got %d", n)
+	}
+	gets := f.log("GET", "/api/v1/chat/"+left+"/message")
+	if len(gets) != 1 {
+		t.Fatalf("expected one chat route request, got %d", len(gets))
+	}
+	q := gets[0].Query
+	with := strings.Split(q.Get("with"), ",")
+	for _, want := range []string{"chat", "attachment", "message.attributedBody", "message.messageSummaryInfo", "message.payloadData"} {
+		if !slices.Contains(with, want) {
+			t.Errorf("chat route with %q lacks %q", with, want)
+		}
+	}
+	if q.Get("after") != "1700000000000" || q.Get("sort") != "DESC" || q.Get("limit") != "100" {
+		t.Errorf("chat route query %v", q)
+	}
+}
