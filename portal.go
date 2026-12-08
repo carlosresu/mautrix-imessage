@@ -748,6 +748,8 @@ func (portal *Portal) Sync(backfill bool) {
 }
 
 // sync is Sync reusing the room's joined members from members if it has them.
+// A nil members trusts the state store for whether the user is joined; a
+// non-nil one, even empty, trusts only its own entries (see userJoined).
 func (portal *Portal) sync(backfill bool, members joinedMembersSnapshot) {
 	if len(portal.MXID) == 0 {
 		portal.log.Infoln("Creating Matrix room due to sync")

@@ -479,9 +479,12 @@ func (f *syncFixture) withContacts(extra ...string) {
 		f.im.mu.Lock()
 		members := f.im.chatInfo[guid].Members
 		f.im.mu.Unlock()
-		for _, handle := range append(members, extra...) {
+		for _, handle := range members {
 			f.im.setContact(handle, &imessage.Contact{FirstName: "Name " + handle})
 		}
+	}
+	for _, handle := range extra {
+		f.im.setContact(handle, &imessage.Contact{FirstName: "Name " + handle})
 	}
 	for _, roomID := range f.groups {
 		for key, content := range f.memberStates(roomID) {
@@ -556,20 +559,22 @@ func TestStartupSyncKickRefetchesMembers(t *testing.T) {
 	roomID := f.groups[0]
 	setJoined(f.hs, roomID, f.br.FormatPuppetMXID(gone), map[string]any{"membership": "join"})
 	f.withContacts(gone)
+	// The ghost has a stored puppet, so profile sync would consider it if the
+	// stale snapshot still listed it as joined.
+	f.br.GetPuppetByLocalID(gone)
 	members := f.startup()
 	goneMXID := f.br.FormatPuppetMXID(gone)
 	if got := f.hs.state(roomID, "m.room.member", string(goneMXID))["membership"]; got != "leave" {
 		t.Fatalf("expected %s kicked, got membership %v", goneMXID, got)
+	}
+	if n := f.hs.count(on("state", "m.room.member"), func(r hsRequest) bool { return r.Key == string(goneMXID) }); n != 0 {
+		t.Fatalf("expected profile sync not to touch the kicked ghost, got %d member state requests", n)
 	}
 	if _, ok := members[roomID]; ok {
 		t.Fatal("expected the changed room dropped from the snapshot")
 	}
 	if n, other := f.joinedMembersGets(roomID), f.joinedMembersGets(f.groups[1]); n != 2 || other != 1 {
 		t.Fatalf("expected a re-fetch only for the changed room, got %d and %d", n, other)
-	}
-	writes := f.hs.log(on("state", "m.room.member"), isPut, func(r hsRequest) bool { return r.Key == string(goneMXID) && r.JSON()["membership"] == "join" })
-	if len(writes) != 0 {
-		t.Fatalf("expected no profile write for the kicked ghost, got %d", len(writes))
 	}
 	if name := f.memberName(roomID, "+15550000011"); name != "Name +15550000011" {
 		t.Fatalf("expected the remaining member's profile synced, got %v", name)
@@ -587,6 +592,9 @@ func TestStartupSyncJoinsNewParticipant(t *testing.T) {
 	info := f.im.chatInfo["iMessage;+;chat1"]
 	info.Members = append(info.Members, added)
 	f.im.mu.Unlock()
+	// A stale name left from an earlier stay in the room, which the join
+	// keeps, so only profile sync of the re-fetched members fixes it.
+	f.hs.setState(roomID, "m.room.member", string(f.br.FormatPuppetMXID(added)), map[string]any{"membership": "leave", "displayname": "stale"})
 	f.withContacts()
 	members := f.startup()
 	if got := f.hs.state(roomID, "m.room.member", string(f.br.FormatPuppetMXID(added)))["membership"]; got != "join" {
