@@ -12,8 +12,7 @@ import (
 )
 
 // TestConvertVoiceMemoToCAFWritesOpusCAF runs the real ffmpeg + afconvert
-// path. It needs afconvert too: without it the helper falls back to ffmpeg's
-// own CAF muxer, which refuses Opus from FFmpeg 8.1 on.
+// conversion. CI runs on Linux, where afconvert doesn't exist.
 func TestConvertVoiceMemoToCAFWritesOpusCAF(t *testing.T) {
 	for _, tool := range []string{"ffmpeg", "afconvert"} {
 		if _, err := exec.LookPath(tool); err != nil {
