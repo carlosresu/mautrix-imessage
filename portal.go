@@ -716,7 +716,13 @@ func (portal *Portal) Sync(backfill bool) {
 		return
 	}
 
-	portal.ensureUserInvited(portal.bridge.user)
+	// The state store knows the user is joined from StartupSync's joined
+	// members refresh (CleanupIfEmpty) or from live member events, so only
+	// invite when it doesn't: hungryserv rejects inviting a joined user with a
+	// 403 that costs a round trip per room.
+	if !portal.bridge.StateStore.IsInRoom(portal.MXID, portal.bridge.user.MXID) {
+		portal.ensureUserInvited(portal.bridge.user)
+	}
 	portal.addToSpace(portal.bridge.user)
 	portal.syncPowerLevels()
 

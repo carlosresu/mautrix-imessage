@@ -384,17 +384,21 @@ func (br *IMBridge) PeriodicSync() {
 			br.ZLog.Debug().Msg("Skipping periodic sync because another sync is already in progress")
 			continue
 		}
-		br.ZLog.Info().Msg("Executing periodic chat/contact info sync")
-		if err := br.IM.RefreshContactList(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
-			br.ZLog.Warn().Err(err).Msg("Failed to refresh contact list during periodic sync")
-		}
-		br.syncBlueBubblesContactProfiles()
-		for _, portal := range br.GetAllPortals() {
-			if portal.MXID != "" {
-				portal.Sync(false)
-			}
-		}
+		br.periodicSyncOnce()
 		br.syncInProgress.Store(false)
+	}
+}
+
+func (br *IMBridge) periodicSyncOnce() {
+	br.ZLog.Info().Msg("Executing periodic chat/contact info sync")
+	if err := br.IM.RefreshContactList(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		br.ZLog.Warn().Err(err).Msg("Failed to refresh contact list during periodic sync")
+	}
+	br.syncBlueBubblesContactProfiles()
+	for _, portal := range br.GetAllPortals() {
+		if portal.MXID != "" {
+			portal.Sync(false)
+		}
 	}
 }
 
