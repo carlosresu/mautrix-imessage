@@ -1,0 +1,57 @@
+package main
+
+import (
+	"testing"
+	"time"
+
+	"go.mau.fi/mautrix-imessage/imessage"
+)
+
+// Bridging an incoming message sends no typing request: BlueBubbles reports
+// the sender stopping typing on its own, so each part goes straight to send.
+func TestIncomingMessagesSendNoTyping(t *testing.T) {
+	t.Parallel()
+	br, _, hs, portal := newDMRoom(t)
+	hdr := func(guid string) imessage.MessageHeader {
+		return imessage.MessageHeader{GUID: guid, ChatGUID: portal.GUID, Sender: peerID, Time: time.Now()}
+	}
+
+	portal.HandleiMessage(&imessage.Text{MessageHeader: hdr("text"), MessageContent: imessage.MessageContent{Body: "hello"}})
+	portal.HandleiMessage(edit(portal, "text", "hello again", 1000))
+	portal.HandleiMessage(&imessage.Text{MessageHeader: hdr("media"), MessageContent: imessage.MessageContent{Body: "caption", Attachments: []imessage.Attachment{
+		&imessage.LocalFile{FileName: "one.png", MimeType: "image/png", Path: writeTemp(t, "one.png", minimalPNG)},
+		&imessage.LocalFile{FileName: "two.png", MimeType: "image/png", Path: writeTemp(t, "two.png", minimalPNG)},
+	}}})
+
+	if msgs, edits := bridgedMessages(hs); len(msgs) != 4 || len(edits) != 1 {
+		t.Fatalf("expected text, two images and a caption plus one edit, got messages %q and edits %q", msgs, edits)
+	}
+	if parts, err := br.DB.Message.GetAllByGUID(portal.GUID, "media"); err != nil || len(parts) != 3 {
+		t.Fatalf("expected the media message bridged as 3 parts, got %d (%v)", len(parts), err)
+	}
+	if n := hs.count(on("typing")); n != 0 {
+		t.Fatalf("expected no typing requests, got %d", n)
+	}
+}
+
+// Typing notifications from iMessage still reach Matrix as the chat's ghost.
+func TestTypingNotificationReachesMatrix(t *testing.T) {
+	t.Parallel()
+	br, _, hs, portal := newDMRoom(t)
+	for _, typing := range []bool{true, false} {
+		br.IMHandler.HandleTypingNotification(&imessage.TypingNotification{ChatGUID: portal.GUID, Typing: typing})
+	}
+	reqs := hs.log(on("typing"))
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 typing requests, got %d", len(reqs))
+	}
+	for i, want := range []bool{true, false} {
+		req := reqs[i]
+		if req.Method != "PUT" || req.Room != room || req.Actor != portal.MainIntent().UserID || req.Key != string(req.Actor) {
+			t.Errorf("request %d = %s room %s as %s for %s", i, req.Method, req.Room, req.Actor, req.Key)
+		}
+		if got := req.JSON()["typing"]; got != want {
+			t.Errorf("request %d typing = %v, want %v", i, got, want)
+		}
+	}
+}
