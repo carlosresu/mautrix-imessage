@@ -2,8 +2,10 @@ package bluebubbles
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +141,37 @@ func TestHTTPClientsExpireIdleConnsBeforeServerKeepAlive(t *testing.T) {
 			shared = tr
 		} else if tr != shared {
 			t.Errorf("client %d has its own transport; want one shared pool", kind)
+		}
+	}
+}
+
+// An error that quotes the password URL-escaped is redacted too.
+func TestEscapedPasswordIsRedacted(t *testing.T) {
+	const secret = "s3cr3t+pw&123"
+	bb, fb := newTestConnector(t)
+	fb.cfg.BlueBubblesPassword = secret
+	err := bb.sanitizeError(errors.New("GET /api/v1/ping?password=" + url.QueryEscape(secret)))
+	if strings.Contains(err.Error(), url.QueryEscape(secret)) || !strings.Contains(err.Error(), "REDACTED") {
+		t.Fatalf("escaped password not redacted: %v", err)
+	}
+}
+
+// The password, guid and token query values are redacted from a URL error,
+// even when they don't match the configured password.
+func TestURLCredentialKeysAreRedacted(t *testing.T) {
+	bb, _ := newTestConnector(t)
+	err := bb.sanitizeError(&url.Error{Op: "Get", URL: "http://127.0.0.1:1/api?password=old-pw&guid=old-pw&token=tok", Err: errors.New("refused")})
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatalf("expected a *url.Error, got %T", err)
+	}
+	u, parseErr := url.Parse(urlErr.URL)
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	for _, key := range []string{"password", "guid", "token"} {
+		if got := u.Query().Get(key); got != "REDACTED" {
+			t.Errorf("%s = %q, want REDACTED", key, got)
 		}
 	}
 }

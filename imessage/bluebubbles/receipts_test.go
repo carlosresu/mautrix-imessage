@@ -322,3 +322,16 @@ func TestReadReceiptWorkerLifecycle(t *testing.T) {
 	}
 	waitFor(t, restartedDone, "a receipt after restarting")
 }
+
+// A read receipt response that doesn't decode doesn't leak the password, even
+// when the error quotes it.
+func TestReadReceiptDecodeErrorIsRedacted(t *testing.T) {
+	t.Parallel()
+	const secret = "31415.9265"
+	bb, fb := newTestConnector(t)
+	fb.cfg.BlueBubblesPassword = secret
+	serveBodies(bb, map[string]string{"/api/v1/chat/" + dm + "/read": `{"status":` + secret + `}`})
+	if err := bb.sendReadReceiptNow(context.Background(), dm, time.Time{}); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("expected a redacted decode error, got %v", err)
+	}
+}
