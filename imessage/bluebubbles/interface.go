@@ -91,8 +91,9 @@ const (
 // MessageQueryWhere is a SQL condition for POST /api/v1/message/query, with
 // named parameters (":name") bound from Args. Conditions are ANDed.
 type MessageQueryWhere struct {
-	Statement string         `json:"statement"`
-	Args      map[string]any `json:"args,omitempty"`
+	Statement string `json:"statement"`
+	// Args is always sent: BlueBubbles requires it, even without parameters.
+	Args map[string]any `json:"args"`
 }
 
 type ChatQuerySort string

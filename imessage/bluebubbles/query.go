@@ -50,8 +50,10 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 }
 
 // chatNotFound reports whether a message query failed to find its chat.
-// BlueBubbles 1.9.12 answers that with an empty success, told apart from an
-// empty chat by its message; a 404 is accepted too.
+// BlueBubbles 1.9.12 means to answer that with an empty success saying "No
+// chat found", but never sends it, so Koa answers 404. The success is
+// accepted too, in case a release sends it; its message tells it apart
+// from an empty chat.
 func chatNotFound(res apiResponse[[]Message], err error) bool {
 	var statusErr *HTTPStatusError
 	if errors.As(err, &statusErr) {
@@ -119,6 +121,8 @@ func (bb *blueBubbles) chatLastMessageGUID(chatID string) (string, error) {
 		method: http.MethodGet,
 		path:   "/api/v1/chat/" + chatID,
 		query:  map[string]string{"with": "lastMessage"},
+		// Quiet: the caller logs failures with the chat.
+		quiet: true,
 	})
 	if err != nil || res.Data == nil || res.Data.LastMessage == nil {
 		return "", err

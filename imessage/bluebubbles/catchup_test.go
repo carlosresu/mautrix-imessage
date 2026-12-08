@@ -407,8 +407,8 @@ func TestBackfillQueries(t *testing.T) {
 }
 
 // The message query route doesn't find chats without participant rows in
-// chat.db: BlueBubbles 1.9.12 answers with an empty success saying so (a 404
-// is handled too). Backfill then retries with the chat's message route,
+// chat.db: BlueBubbles 1.9.12 answers 404 (it builds an empty success saying
+// so but never sends it, so both are handled). Backfill then retries with the chat's message route,
 // using its "message."-prefixed names, so the history isn't lost.
 func TestBackfillFallsBackToChatRoute(t *testing.T) {
 	t.Parallel()
