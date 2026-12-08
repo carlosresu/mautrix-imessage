@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -125,5 +126,48 @@ func TestResolveIdentifier(t *testing.T) {
 	}
 	if _, err := bb.ResolveIdentifier("+15550000000"); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("expected the HTTP 500 to propagate, got %v", err)
+	}
+}
+
+// Group sync calls GetChatInfo and then GetGroupAvatar for the same chat. The
+// avatar reuses the chat just fetched and downloads the photo without the
+// attachment info request, whose file name and MIME type it never used (#23).
+func TestGroupAvatarReusesChatInfo(t *testing.T) {
+	t.Parallel()
+	photo := "group-photo-1"
+	f := newFakeBB(t)
+	f.on("GET /api/v1/chat/"+group, reply(Chat{GUID: group, Properties: []ChatProperties{{GroupPhotoGUID: &photo}}}))
+	f.on("GET /api/v1/chat/"+dm, reply(Chat{GUID: dm}))
+	f.addAttachment(Attachment{GUID: photo}, []byte("\x89PNG\r\n\x1a\nimage"))
+	bb, _ := f.connector()
+
+	for _, chat := range []string{group, dm} {
+		if _, err := bb.GetChatInfo(chat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	avatar, err := bb.GetGroupAvatar(group)
+	if err != nil || avatar == nil {
+		t.Fatalf("expected the group photo, got %+v, %v", avatar, err)
+	}
+	if data, err := os.ReadFile(avatar.Path); err != nil || string(data) != "\x89PNG\r\n\x1a\nimage" {
+		t.Fatalf("unexpected avatar data %q, %v", data, err)
+	}
+	if avatar, err := bb.GetGroupAvatar(dm); err != nil || avatar != nil {
+		t.Fatalf("expected no avatar, got %+v, %v", avatar, err)
+	}
+	if n := f.count("GET", "/api/v1/chat/"); n != 2 {
+		t.Errorf("expected 2 chat requests, got %d", n)
+	}
+	if n := f.count("GET", "/api/v1/attachment/"+photo); n != 1 {
+		t.Errorf("expected only the photo download, got %d attachment requests", n)
+	}
+
+	// Without a recent GetChatInfo, the avatar fetches the chat itself.
+	if avatar, err := bb.GetGroupAvatar(group); err != nil || avatar == nil {
+		t.Fatalf("expected the group photo, got %+v, %v", avatar, err)
+	}
+	if n := f.count("GET", "/api/v1/chat/"); n != 3 {
+		t.Errorf("expected a fresh chat request, got %d chat requests", n)
 	}
 }
