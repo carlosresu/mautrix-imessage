@@ -18,7 +18,7 @@ func serveChat(f *fakeBB, chat string, msgs ...Message) {
 		Data: []Chat{{GUID: chat, LastMessage: &last}},
 		Meta: PageMetadata{Total: 1, Limit: 1000, Count: 1},
 	}))
-	f.on("GET /api/v1/chat/"+chat+"/message", reply(bbPage{
+	f.onChatMessages(chat, reply(bbPage{
 		Data: msgs,
 		Meta: PageMetadata{Total: int64(len(msgs)), Limit: 100, Count: int64(len(msgs))},
 	}))
@@ -56,12 +56,12 @@ func TestReconnectCatchUp(t *testing.T) {
 		{GUID: anyChat, LastMessage: &Message{GUID: "msg-newchat", DateCreated: now}},
 	}, 2, 2, 1000, 0)))
 	// Newest first, as BlueBubbles returns them.
-	f.on("GET /api/v1/chat/"+chat+"/message", reply(page([]Message{
+	f.onChatMessages(chat, reply(page([]Message{
 		{GUID: "msg-missed", DateCreated: now - 1000, Text: "missed while offline", Handle: from, Attachments: []Attachment{{GUID: "att-missed"}}},
 		{GUID: "msg-seen-edited", DateCreated: now - 2000, DateEdited: now - 500, Text: "edited while offline", Handle: from},
 		{GUID: "msg-already-seen", DateCreated: now - 3000, Text: "already bridged", Handle: from, Attachments: []Attachment{{GUID: "att-seen"}}},
 	}, 3, 3, 100, 0)))
-	f.on("GET /api/v1/chat/"+anyChat+"/message", reply(page([]Message{
+	f.onChatMessages(anyChat, reply(page([]Message{
 		{GUID: "msg-newchat", DateCreated: now - 500, Text: "hello from an RCS chat", Handle: Handle{Address: "+15552222222", Service: "RCS"}},
 	}, 1, 1, 100, 0)))
 	conn.send("41")
@@ -124,9 +124,9 @@ func TestCatchUpFindsOldEditsAndRetractions(t *testing.T) {
 		// A partial last message, edited recently. Limit 0 mustn't paginate forever.
 		{GUID: "iMessage;-;+15554445555", LastMessage: &Message{GUID: "old-edited-last", DateCreated: twoHoursAgo, DateEdited: now.Add(-10 * time.Second).UnixMilli(), Text: "partial"}},
 	}, 3, 50, 0, 0)))
-	f.on("GET /api/v1/chat/iMessage;-;+15551000001/message", reply(page([]Message{}, 0, 0, 100, 0)))
-	f.on("GET /api/v1/chat/iMessage;-;+15554445555/message", reply(page([]Message{}, 0, 0, 100, 0)))
-	f.on("GET /api/v1/chat/iMessage;-;+15551000002/message", reply(page([]Message{
+	f.onChatMessages("iMessage;-;+15551000001", reply(page([]Message{}, 0, 0, 100, 0)))
+	f.onChatMessages("iMessage;-;+15554445555", reply(page([]Message{}, 0, 0, 100, 0)))
+	f.onChatMessages("iMessage;-;+15551000002", reply(page([]Message{
 		{GUID: "recent-normal", DateCreated: tenMinsAgo + 5000, Text: "still here", Handle: handle("+15551000002")},
 		// Before the window, but within the edit lookback.
 		{GUID: "prewindow-retracted", DateCreated: tenMinsAgo, DateRetracted: retracted, Handle: handle("+15551000002")},
@@ -225,13 +225,16 @@ func TestCatchUpAfterLongDisconnect(t *testing.T) {
 	noMessage(t, bb, "expected a month-old edit treated as a status")
 }
 
-// Backfill asks for chat data, falls back to the queried chat when it's
-// missing, returns oldest first, and doesn't paginate forever on limit 0.
+// Backfill queries POST /api/v1/message/query without attachment conversion
+// (which can take BlueBubbles minutes for photo-heavy history) and with the
+// related data the bridge needs. It falls back to the queried chat when chat
+// data is missing, returns oldest first, and doesn't paginate forever on
+// limit 0.
 func TestBackfillQueries(t *testing.T) {
 	t.Parallel()
 	f := newFakeBB(t)
 	from := Handle{Address: "+15551234567", Service: "iMessage"}
-	f.on("GET /api/v1/chat/"+dm+"/message", reply(page([]Message{
+	f.onChatMessages(dm, reply(page([]Message{
 		{GUID: "m-2", DateCreated: 1700000002000, Text: "second", Handle: from},
 		{GUID: "m-1", DateCreated: 1700000001000, Text: "first", Handle: from},
 	}, 2, 10, 0, 0)))
@@ -240,13 +243,80 @@ func TestBackfillQueries(t *testing.T) {
 	if err != nil || len(msgs) != 2 || msgs[0].Header().GUID != "m-1" || msgs[1].Header().GUID != "m-2" || msgs[0].Header().ChatGUID != dm {
 		t.Fatalf("GetMessagesWithLimit: %+v, %v", msgs, err)
 	}
-	if with := f.log("GET", "/api/v1/chat/")[0].Query.Get("with"); !slices.Contains(strings.Split(with, ","), "chat") {
-		t.Fatalf("expected chat in with=%q", with)
-	}
 	if msgs, err := bb.GetMessagesSinceDate(dm, time.UnixMilli(1700000000000)); err != nil || len(msgs) != 2 {
 		t.Fatalf("GetMessagesSinceDate: %d, %v", len(msgs), err)
 	}
-	if n := f.count("GET", "/api/v1/chat/"); n != 2 {
-		t.Fatalf("expected one request per query, got %d", n)
+	reqs := f.log("POST", "/api/v1/message/query")
+	if len(reqs) != 2 || f.count("GET", "/api/v1/chat/") != 0 {
+		t.Fatalf("expected one message query per call and no chat message GETs, got %d", len(reqs))
+	}
+	for i, req := range reqs {
+		var body map[string]any
+		req.decode(t, &body)
+		if convert, ok := body["convertAttachments"]; !ok || convert != false {
+			t.Errorf("query %d: convertAttachments = %v (set: %v), want false", i, convert, ok)
+		}
+		if body["chatGuid"] != dm || body["sort"] != "DESC" {
+			t.Errorf("query %d: chatGuid %v sort %v", i, body["chatGuid"], body["sort"])
+		}
+		if _, ok := body["max"]; ok {
+			t.Errorf("query %d: bridge-only max sent to BlueBubbles", i)
+		}
+		var with []string
+		for _, w := range body["with"].([]any) {
+			with = append(with, w.(string))
+		}
+		for _, want := range []string{"chat", "attachment", "attributedBody", "messageSummaryInfo", "payloadData"} {
+			if !slices.Contains(with, want) {
+				t.Errorf("query %d: with %q lacks %q", i, with, want)
+			}
+		}
+		if slices.ContainsFunc(with, func(w string) bool { return w == "chat.participants" || strings.HasPrefix(w, "message.") }) {
+			t.Errorf("query %d: with %q has participants or GET-style names", i, with)
+		}
+	}
+	var first, second map[string]any
+	reqs[0].decode(t, &first)
+	reqs[1].decode(t, &second)
+	if first["limit"] != float64(50) || first["after"] != nil {
+		t.Errorf("GetMessagesWithLimit query: limit %v after %v", first["limit"], first["after"])
+	}
+	if second["after"] != float64(1700000000000) {
+		t.Errorf("GetMessagesSinceDate query: after %v", second["after"])
+	}
+}
+
+// The message query route 404s for chats without participant rows in
+// chat.db. Backfill then retries with the chat's message route, using
+// its "message."-prefixed names, so the history isn't lost.
+func TestBackfillFallsBackToChatRoute(t *testing.T) {
+	t.Parallel()
+	const left = "iMessage;+;chat-left"
+	f := newFakeBB(t)
+	f.onChatMessages(left, fail(http.StatusNotFound, "Not Found"))
+	f.on("GET /api/v1/chat/"+left+"/message", reply(page([]Message{
+		{GUID: "m-kept", DateCreated: 1700000001000, Text: "still in chat.db", Handle: Handle{Address: "+15551234567", Service: "iMessage"}},
+	}, 1, 1, 100, 0)))
+	bb, _ := f.connector()
+	msgs, err := bb.GetMessagesSinceDate(left, time.UnixMilli(1700000000000))
+	if err != nil || len(msgs) != 1 || msgs[0].Header().GUID != "m-kept" {
+		t.Fatalf("GetMessagesSinceDate: %+v, %v", msgs, err)
+	}
+	if n := f.count("POST", "/api/v1/message/query"); n != 1 {
+		t.Fatalf("expected one message query before the fallback, got %d", n)
+	}
+	gets := f.log("GET", "/api/v1/chat/"+left+"/message")
+	if len(gets) != 1 {
+		t.Fatalf("expected one chat route request, got %d", len(gets))
+	}
+	q := gets[0].Query
+	with := strings.Split(q.Get("with"), ",")
+	for _, want := range []string{"chat", "attachment", "message.attributedBody", "message.messageSummaryInfo", "message.payloadData"} {
+		if !slices.Contains(with, want) {
+			t.Errorf("chat route with %q lacks %q", with, want)
+		}
+	}
+	if q.Get("after") != "1700000000000" || q.Get("sort") != "DESC" || q.Get("limit") != "100" {
+		t.Errorf("chat route query %v", q)
 	}
 }

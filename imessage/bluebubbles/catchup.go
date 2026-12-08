@@ -109,7 +109,7 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 	rawMessages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    100,
-		With:     defaultMessageQueryWith(),
+		With:     historyQueryWith(),
 		After:    &after,
 		Sort:     MessageQuerySortDesc,
 	}, true)
