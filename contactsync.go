@@ -33,6 +33,12 @@ func (br *IMBridge) OnContactsRefreshed() {
 // room metadata, and their joined m.room.member state in existing group portals
 // from the contact cache without creating any new portals or ghosts.
 func (br *IMBridge) syncBlueBubblesContactProfiles() {
+	br.syncContactProfiles(nil)
+}
+
+// syncContactProfiles is syncBlueBubblesContactProfiles reusing the group
+// rooms' joined members from members where it has them.
+func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 	br.contactProfileSyncLock.Lock()
 	defer br.contactProfileSyncLock.Unlock()
 
@@ -58,12 +64,13 @@ func (br *IMBridge) syncBlueBubblesContactProfiles() {
 		}
 	}
 	br.ZLog.Debug().Int("matched", len(matched)).Msg("Synced contact profiles for existing puppets")
-	br.syncGroupMemberProfiles(matched)
+	br.syncGroupMemberProfiles(matched, members)
 }
 
 // syncGroupMemberProfiles rewrites stale per-room member profiles of matched
-// puppets in existing group rooms.
-func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet) {
+// puppets in existing group rooms, fetching the joined members of rooms that
+// members doesn't have.
+func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet, members joinedMembersSnapshot) {
 	if len(puppets) == 0 {
 		return
 	}
@@ -73,12 +80,16 @@ func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet) {
 			continue
 		}
 		seenRooms[portal.MXID] = true
-		joined, err := br.Bot.JoinedMembers(portal.MXID)
-		if err != nil {
-			br.ZLog.Warn().Err(err).Stringer("room_id", portal.MXID).Msg("Failed to fetch joined members for group profile sync")
-			continue
+		joined, ok := members[portal.MXID]
+		if !ok {
+			resp, err := br.Bot.JoinedMembers(portal.MXID)
+			if err != nil {
+				br.ZLog.Warn().Err(err).Stringer("room_id", portal.MXID).Msg("Failed to fetch joined members for group profile sync")
+				continue
+			}
+			joined = resp.Joined
 		}
-		for userID, member := range joined.Joined {
+		for userID, member := range joined {
 			if puppet, ok := puppets[userID]; ok {
 				br.syncGroupMemberProfile(portal.MXID, puppet, member.DisplayName, member.AvatarURL)
 			}

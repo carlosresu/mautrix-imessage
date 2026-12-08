@@ -315,24 +315,31 @@ func (br *IMBridge) Start() {
 	br.WaitWebsocketConnected()
 
 	go func() {
-		br.StartupSync()
-		br.syncBlueBubblesContactProfiles()
+		members := br.StartupSync()
+		br.syncContactProfiles(members)
 	}()
 	br.ZLog.Info().Msg("Initialization complete")
 	go br.PeriodicSync()
 	go br.pendingTapbackRedactionSweepLoop()
 }
 
-func (br *IMBridge) StartupSync() {
+// StartupSync syncs every portal and returns the joined members it fetched
+// for the rooms it kept, for the contact profile sync that follows it.
+func (br *IMBridge) StartupSync() joinedMembersSnapshot {
+	members := make(joinedMembersSnapshot)
 	forceUpdateBridgeInfo := br.sendStatusUpdateInfo ||
 		br.DB.KV.Get(database.KVBridgeInfoVersion) != database.ExpectedBridgeInfoVersion
 	bridgeInfoUpdated := true
 	alreadySynced := make(map[string]bool)
 	for _, portal := range br.GetAllPortals() {
-		if portal.CleanupIfEmpty(true) || portal.MXID == "" {
+		deleted, joined := portal.CleanupIfEmpty(true)
+		if deleted || portal.MXID == "" {
 			continue
 		}
-		portal.Sync(true)
+		if joined != nil {
+			members[portal.MXID] = joined
+		}
+		portal.sync(true, members)
 		alreadySynced[portal.GUID] = true
 		if forceUpdateBridgeInfo {
 			// Sync may rename the room in the background (applyMeta), which
@@ -357,7 +364,7 @@ func (br *IMBridge) StartupSync() {
 	chats, err := br.IM.GetChatsWithMessagesAfter(time.Now().Add(-daysToDuration(br.Config.Bridge.Backfill.InitialSyncMaxAge)))
 	if err != nil {
 		br.ZLog.Error().Err(err).Msg("Failed to get chat list to backfill")
-		return
+		return members
 	}
 	for _, chat := range chats {
 		if alreadySynced[chat.ChatGUID] {
@@ -369,9 +376,10 @@ func (br *IMBridge) StartupSync() {
 			portal.ThreadID = chat.ThreadID
 		}
 		portal.log.Infoln("Syncing portal (startup sync, new portal)")
-		portal.Sync(true)
+		portal.sync(true, members)
 	}
 	br.ZLog.Info().Msg("Startup sync complete")
+	return members
 }
 
 func (br *IMBridge) PeriodicSync() {
