@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"go.mau.fi/util/ffmpeg"
+	log "maunium.net/go/maulogger/v2"
 )
 
 // convertVoiceMemoToCAF converts an audio file to Opus in a CAF container, the
@@ -23,12 +26,29 @@ func convertVoiceMemoToCAF(ctx context.Context, inputPath string) (string, error
 	if _, err := exec.LookPath("afconvert"); err != nil {
 		return ffmpeg.ConvertPath(ctx, inputPath, ".caf", []string{}, []string{"-c:a", "libopus"}, false)
 	}
-	wavPath, err := ffmpeg.ConvertPath(ctx, inputPath, ".wav", []string{}, []string{}, false)
+	// The input's name comes from Matrix, so neither intermediate path may be
+	// derived from it: "voice.wav" would map onto itself, and "voice.caf"
+	// would be overwritten by the output.
+	wavFile, err := os.CreateTemp(filepath.Dir(inputPath), "voice-*.wav")
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(wavPath)
-	cafPath := strings.TrimSuffix(wavPath, ".wav") + ".caf"
+	wavPath := wavFile.Name()
+	defer func() {
+		if err := os.Remove(wavPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.DefaultLogger.Warnfln("Failed to remove intermediate voice memo WAV %s: %v", wavPath, err)
+		}
+	}()
+	if err := wavFile.Close(); err != nil {
+		return "", err
+	}
+	if out, err := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", inputPath, "-f", "wav", wavPath).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("ffmpeg error: %w (output: %s)", err, strings.TrimSpace(string(out)))
+	}
+	cafPath := strings.TrimSuffix(inputPath, filepath.Ext(inputPath)) + ".caf"
+	if cafPath == inputPath {
+		cafPath = strings.TrimSuffix(inputPath, ".caf") + "-opus.caf"
+	}
 	if out, err := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", wavPath, cafPath).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("afconvert error: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
