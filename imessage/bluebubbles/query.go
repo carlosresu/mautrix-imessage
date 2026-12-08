@@ -22,8 +22,7 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 	for {
 		bb.log.Debug().Interface("query", query).Bool("chatRoute", chatRoute).Msg("Querying chat messages")
 		res, err := bb.queryMessagePage(query, chatRoute)
-		var statusErr *HTTPStatusError
-		if !chatRoute && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+		if !chatRoute && chatNotFound(res, err) {
 			// The query route only finds chats with participant rows
 			// (chat_handle_join). The chat route finds the rest, but converts
 			// every listed attachment.
@@ -48,6 +47,17 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 		query.Offset = int(next)
 		query.Limit = int(min(limit, page.Total-next))
 	}
+}
+
+// chatNotFound reports whether a message query failed to find its chat.
+// BlueBubbles 1.9.12 answers that with an empty success, told apart from an
+// empty chat by its message; a 404 is accepted too.
+func chatNotFound(res apiResponse[[]Message], err error) bool {
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode == http.StatusNotFound
+	}
+	return err == nil && len(res.Data) == 0 && strings.HasPrefix(res.Message, "No chat found")
 }
 
 // queryMessagePage fetches one page of query, from POST /api/v1/message/query
@@ -170,8 +180,9 @@ const getMessageWith = "chats,attachment,payloadData"
 
 // getMessage fetches one message with the related data needed to bridge it.
 // It queries POST /api/v1/message/query, which unlike GET
-// /api/v1/message/:guid doesn't convert attachments, and falls back to the
-// GET route if the query fails.
+// /api/v1/message/:guid doesn't convert attachments. It falls back to the GET
+// route if the query fails or finds nothing: the query inner-joins the
+// message's chats, so it misses a message whose chat link is gone.
 func (bb *blueBubbles) getMessage(guid string) (*Message, error) {
 	res, err := call[[]Message](bb, apiRequest{
 		method: http.MethodPost,
@@ -186,13 +197,10 @@ func (bb *blueBubbles) getMessage(guid string) (*Message, error) {
 		// Quiet: failures fall back to the GET route, which logs its own.
 		quiet: true,
 	})
-	if err == nil {
-		if len(res.Data) == 0 {
-			return nil, errors.New("message not found")
-		}
+	if err == nil && len(res.Data) > 0 {
 		return &res.Data[0], nil
 	}
-	bb.log.Debug().Err(err).Str("guid", guid).Msg("Message query failed, retrying with the message route")
+	bb.log.Debug().Err(err).Str("guid", guid).Msg("Message query didn't find the message, retrying with the message route")
 	one, err := call[Message](bb, apiRequest{
 		method: http.MethodGet,
 		path:   "/api/v1/message/" + guid,

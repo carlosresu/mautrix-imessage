@@ -170,6 +170,13 @@ func reply(data any) bbRoute {
 	return func(*bbRequest) (int, any) { return http.StatusOK, data }
 }
 
+// chatNotFoundReply is BlueBubbles 1.9.12's answer to a message query for a
+// chat its participant join hides: a success with no data or metadata.
+func chatNotFoundReply(chat string) bbRoute {
+	body := `{"status":200,"message":"No chat found with GUID: ` + chat + `","data":[]}`
+	return func(*bbRequest) (int, any) { return http.StatusOK, bbRaw(body) }
+}
+
 func fail(status int, message string) bbRoute {
 	return func(*bbRequest) (int, any) { return status, message }
 }

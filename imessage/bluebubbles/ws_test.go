@@ -68,23 +68,27 @@ func TestWebSocketEventsAndReconnect(t *testing.T) {
 // A chat marked read is read up to its newest message, found with a
 // one-message query without related data rather than by fetching the chat
 // (which loads participants and converts the last message's attachments).
-// A chat without participant rows falls back to the chat's message route,
-// and a chat without messages gets no receipt.
+// A chat without participant rows (an empty success saying so, or a 404)
+// falls back to the chat's message route, and a chat without messages gets
+// no receipt and no fallback.
 func TestChatReadStatusLookup(t *testing.T) {
 	t.Parallel()
 	const (
 		chat = "iMessage;+;chat-read"
 		left = "iMessage;+;chat-left"
+		gone = "iMessage;+;chat-404"
 		none = "iMessage;+;chat-empty"
 	)
 	f := newFakeBB(t)
 	f.onChatMessages(chat, reply(page([]Message{{GUID: "newest"}}, 1, 40, 1, 0)))
-	f.onChatMessages(left, fail(http.StatusNotFound, "Not Found"))
+	f.onChatMessages(left, chatNotFoundReply(left))
 	f.on("GET /api/v1/chat/"+left+"/message", reply(page([]Message{{GUID: "newest-left"}}, 1, 1, 1, 0)))
+	f.onChatMessages(gone, fail(http.StatusNotFound, "Not Found"))
+	f.on("GET /api/v1/chat/"+gone+"/message", reply(page([]Message{{GUID: "newest-gone"}}, 1, 1, 1, 0)))
 	f.onChatMessages(none, reply(page([]Message{}, 0, 0, 1, 0)))
 	bb, _ := f.connector()
 
-	for _, tc := range []struct{ chat, want string }{{chat, "newest"}, {left, "newest-left"}, {none, ""}} {
+	for _, tc := range []struct{ chat, want string }{{chat, "newest"}, {left, "newest-left"}, {gone, "newest-gone"}, {none, ""}} {
 		bb.handleChatReadStatusChanged(MessageReadResponse{ChatGUID: tc.chat, Read: true})
 		rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil)
 		switch {
@@ -96,7 +100,7 @@ func TestChatReadStatusLookup(t *testing.T) {
 	}
 
 	queries := f.log("POST", "/api/v1/message/query")
-	if len(queries) != 3 {
+	if len(queries) != 4 {
 		t.Fatalf("expected one message query per chat, got %d", len(queries))
 	}
 	for _, req := range queries {
@@ -108,11 +112,13 @@ func TestChatReadStatusLookup(t *testing.T) {
 		}
 	}
 	gets := f.log("GET", "/api/v1/chat/")
-	if len(gets) != 1 || gets[0].Path != "/api/v1/chat/"+left+"/message" {
-		t.Fatalf("expected only the participant-less chat's message route, got %+v", gets)
+	if len(gets) != 2 || gets[0].Path != "/api/v1/chat/"+left+"/message" || gets[1].Path != "/api/v1/chat/"+gone+"/message" {
+		t.Fatalf("expected only the participant-less chats' message routes, got %+v", gets)
 	}
-	if q := gets[0].Query; q.Has("with") || q.Get("limit") != "1" || q.Get("sort") != "DESC" {
-		t.Errorf("chat route query %v", q)
+	for _, get := range gets {
+		if q := get.Query; q.Has("with") || q.Get("limit") != "1" || q.Get("sort") != "DESC" {
+			t.Errorf("chat route query %v", q)
+		}
 	}
 }
 

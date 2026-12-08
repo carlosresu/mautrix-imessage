@@ -1,8 +1,8 @@
 package bluebubbles
 
 import (
-	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -160,15 +160,17 @@ func TestCatchUpFindsOldEditsAndRetractions(t *testing.T) {
 	if n := f.count("", "/api/v1/attachment/"); n != 0 {
 		t.Errorf("expected no downloads for retracted messages, got %d", n)
 	}
-	if n := f.count("GET", "/api/v1/message/"); n != 0 {
-		t.Errorf("expected the last message looked up by query, got %d message GETs", n)
+	if n := f.count("GET", "/api/v1/message/old-edited-last"); n != 0 {
+		t.Errorf("expected the edited last message found by query, got %d message GETs", n)
 	}
 }
 
 // The catch-up lookup of a chat's partial last message queries it by GUID
 // without a chatGuid (which 404s on chats without participant rows), without
 // converting attachments and with the history projection. If the query
-// fails, it falls back to GET /api/v1/message/:guid with that route's names.
+// fails or finds nothing (it inner-joins chats, so it misses a message whose
+// chat link is gone), it falls back to GET /api/v1/message/:guid with that
+// route's names.
 // Either way edits, empty-edit unsends and rich links come through.
 func TestCatchUpLastMessageLookup(t *testing.T) {
 	t.Parallel()
@@ -216,8 +218,9 @@ func TestCatchUpLastMessageLookup(t *testing.T) {
 		},
 	}
 	for name, tc := range cases {
-		for _, fallback := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/fallback=%v", name, fallback), func(t *testing.T) {
+		for _, lookup := range []string{"found", "error", "empty"} {
+			fallback := lookup != "found"
+			t.Run(name+"/"+lookup, func(t *testing.T) {
 				t.Parallel()
 				guid := "last-" + strings.ReplaceAll(name, " ", "-")
 				full := tc.full
@@ -225,11 +228,16 @@ func TestCatchUpLastMessageLookup(t *testing.T) {
 				full.Chats = []Chat{{GUID: chat}}
 				f := newFakeBB(t)
 				f.onChatMessages(chat, reply(page([]Message{}, 0, 0, 100, 0)))
-				if fallback {
-					f.onMessageLookup(guid, fail(http.StatusBadRequest, "where clause rejected"))
-					f.on("GET /api/v1/message/"+guid, reply(full))
-				} else {
+				switch lookup {
+				case "found":
 					f.onMessageLookup(guid, reply(page([]Message{full}, 1, 1, 1, 0)))
+				case "error":
+					f.onMessageLookup(guid, fail(http.StatusBadRequest, "where clause rejected"))
+				case "empty":
+					f.onMessageLookup(guid, reply(page([]Message{}, 0, 0, 1, 0)))
+				}
+				if fallback {
+					f.on("GET /api/v1/message/"+guid, reply(full))
 				}
 				bb, _ := f.connector()
 				partial := &Message{GUID: guid, DateCreated: created, DateEdited: edited, Text: "partial"}
@@ -254,12 +262,13 @@ func TestCatchUpLastMessageLookup(t *testing.T) {
 					t.Fatalf("expected one chatless message lookup, got %d", len(lookups))
 				}
 				body := lookups[0]
-				where, _ := body["where"].([]any)
-				if len(where) != 1 || fmt.Sprint(where[0]) != fmt.Sprint(map[string]any{"statement": "message.guid = :guid", "args": map[string]any{"guid": guid}}) {
-					t.Errorf("lookup where %v", body["where"])
+				wantWhere := []any{map[string]any{"statement": "message.guid = :guid", "args": map[string]any{"guid": guid}}}
+				if !reflect.DeepEqual(body["where"], wantWhere) {
+					t.Errorf("lookup where %#v", body["where"])
 				}
-				if body["limit"] != float64(1) || body["convertAttachments"] != false || fmt.Sprint(body["with"]) != "[chat attachment payloadData]" {
-					t.Errorf("lookup limit %v convertAttachments %v with %v", body["limit"], body["convertAttachments"], body["with"])
+				wantWith := []any{"chat", "attachment", "payloadData"}
+				if body["limit"] != float64(1) || body["convertAttachments"] != false || !reflect.DeepEqual(body["with"], wantWith) {
+					t.Errorf("lookup limit %#v convertAttachments %#v with %#v", body["limit"], body["convertAttachments"], body["with"])
 				}
 				gets := f.log("GET", "/api/v1/message/")
 				if !fallback {
@@ -397,34 +406,57 @@ func TestBackfillQueries(t *testing.T) {
 	}
 }
 
-// The message query route 404s for chats without participant rows in
-// chat.db. Backfill then retries with the chat's message route, using
-// its "message."-prefixed names, so the history isn't lost.
+// The message query route doesn't find chats without participant rows in
+// chat.db: BlueBubbles 1.9.12 answers with an empty success saying so (a 404
+// is handled too). Backfill then retries with the chat's message route,
+// using its "message."-prefixed names, so the history isn't lost.
 func TestBackfillFallsBackToChatRoute(t *testing.T) {
 	t.Parallel()
 	const left = "iMessage;+;chat-left"
+	for name, notFound := range map[string]bbRoute{
+		"empty success": chatNotFoundReply(left),
+		"404":           fail(http.StatusNotFound, "Not Found"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeBB(t)
+			f.onChatMessages(left, notFound)
+			f.on("GET /api/v1/chat/"+left+"/message", reply(page([]Message{
+				{GUID: "m-kept", DateCreated: 1700000001000, Text: "still in chat.db", Handle: Handle{Address: "+15551234567", Service: "iMessage"}},
+			}, 1, 1, 100, 0)))
+			bb, _ := f.connector()
+			msgs, err := bb.GetMessagesSinceDate(left, time.UnixMilli(1700000000000))
+			if err != nil || len(msgs) != 1 || msgs[0].Header().GUID != "m-kept" {
+				t.Fatalf("GetMessagesSinceDate: %+v, %v", msgs, err)
+			}
+			if n := f.count("POST", "/api/v1/message/query"); n != 1 {
+				t.Fatalf("expected one message query before the fallback, got %d", n)
+			}
+			gets := f.log("GET", "/api/v1/chat/"+left+"/message")
+			if len(gets) != 1 {
+				t.Fatalf("expected one chat route request, got %d", len(gets))
+			}
+			q := gets[0].Query
+			if with := strings.Split(q.Get("with"), ","); !slices.Equal(with, []string{"chat", "attachment", "message.payloadData"}) {
+				t.Errorf("chat route with %q, want chat, attachment and message.payloadData only", with)
+			}
+			if q.Get("after") != "1700000000000" || q.Get("sort") != "DESC" || q.Get("limit") != "100" {
+				t.Errorf("chat route query %v", q)
+			}
+		})
+	}
+}
+
+// An empty chat's query isn't mistaken for a hidden chat: no fallback.
+func TestBackfillEmptyChatDoesNotFallBack(t *testing.T) {
+	t.Parallel()
 	f := newFakeBB(t)
-	f.onChatMessages(left, fail(http.StatusNotFound, "Not Found"))
-	f.on("GET /api/v1/chat/"+left+"/message", reply(page([]Message{
-		{GUID: "m-kept", DateCreated: 1700000001000, Text: "still in chat.db", Handle: Handle{Address: "+15551234567", Service: "iMessage"}},
-	}, 1, 1, 100, 0)))
+	f.onChatMessages(dm, reply(page([]Message{}, 0, 0, 100, 0)))
 	bb, _ := f.connector()
-	msgs, err := bb.GetMessagesSinceDate(left, time.UnixMilli(1700000000000))
-	if err != nil || len(msgs) != 1 || msgs[0].Header().GUID != "m-kept" {
+	if msgs, err := bb.GetMessagesSinceDate(dm, time.UnixMilli(1700000000000)); err != nil || len(msgs) != 0 {
 		t.Fatalf("GetMessagesSinceDate: %+v, %v", msgs, err)
 	}
-	if n := f.count("POST", "/api/v1/message/query"); n != 1 {
-		t.Fatalf("expected one message query before the fallback, got %d", n)
-	}
-	gets := f.log("GET", "/api/v1/chat/"+left+"/message")
-	if len(gets) != 1 {
-		t.Fatalf("expected one chat route request, got %d", len(gets))
-	}
-	q := gets[0].Query
-	if with := strings.Split(q.Get("with"), ","); !slices.Equal(with, []string{"chat", "attachment", "message.payloadData"}) {
-		t.Errorf("chat route with %q, want chat, attachment and message.payloadData only", with)
-	}
-	if q.Get("after") != "1700000000000" || q.Get("sort") != "DESC" || q.Get("limit") != "100" {
-		t.Errorf("chat route query %v", q)
+	if n := f.count("GET", "/api/v1/chat/"); n != 0 {
+		t.Fatalf("expected no chat route fallback for an empty chat, got %d", n)
 	}
 }
