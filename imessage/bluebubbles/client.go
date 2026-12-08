@@ -315,6 +315,8 @@ func (bb *blueBubbles) Stop() {
 	}
 	bb.clearPendingReadReceipts()
 	bb.stopListening()
+	// All clients share one transport, so this closes every pooled socket.
+	bb.httpClient.CloseIdleConnections()
 }
 
 func (bb *blueBubbles) Events() <-chan imessage.Event {
