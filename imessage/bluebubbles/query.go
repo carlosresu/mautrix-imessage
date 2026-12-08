@@ -108,20 +108,22 @@ func historyQueryWith() []MessageQueryWith {
 	}
 }
 
-// latestChatMessage fetches the GUID of chatID's newest message ("" if it has
-// none), without its related data.
-func (bb *blueBubbles) latestChatMessage(chatID string) (string, error) {
-	msgs, err := bb.queryChatMessages(MessageQueryRequest{
-		ChatGUID: chatID,
-		Limit:    1,
-		// Empty, not nil, so it's sent as [] rather than null.
-		With: []MessageQueryWith{},
-		Sort: MessageQuerySortDesc,
-	}, false)
-	if err != nil || len(msgs) == 0 {
+// chatLastMessageGUID fetches the GUID of chatID's newest message ("" if it
+// has none). It asks GET /api/v1/chat/:guid for only the last message:
+// BlueBubbles then skips the participant join (so it also finds chats
+// without participant rows) and loads one message without attachments or a
+// count. A one-message query would count the whole chat's history.
+func (bb *blueBubbles) chatLastMessageGUID(chatID string) (string, error) {
+	// The chat GUID isn't URL-encoded: BlueBubbles sometimes answers 404 when it is.
+	res, err := call[*Chat](bb, apiRequest{
+		method: http.MethodGet,
+		path:   "/api/v1/chat/" + chatID,
+		query:  map[string]string{"with": "lastMessage"},
+	})
+	if err != nil || res.Data == nil || res.Data.LastMessage == nil {
 		return "", err
 	}
-	return msgs[0].GUID, nil
+	return res.Data.LastMessage.GUID, nil
 }
 
 // convertChatQueryMessages converts newest-first query results to oldest-first messages.

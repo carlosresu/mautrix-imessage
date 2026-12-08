@@ -22,7 +22,7 @@ const dm = "iMessage;-;+15551234567"
 func TestWebSocketEventsAndReconnect(t *testing.T) {
 	t.Parallel()
 	f := newFakeBB(t)
-	f.onChatMessages(dm, reply(page([]Message{{GUID: "last-msg-1"}}, 1, 1, 1, 0)))
+	f.on("GET /api/v1/chat/"+dm, reply(&Chat{GUID: dm, LastMessage: &Message{GUID: "last-msg-1"}}))
 	bb, fb, conn := f.started(t)
 
 	conn.send("2")
@@ -54,10 +54,6 @@ func TestWebSocketEventsAndReconnect(t *testing.T) {
 		t.Fatalf("unexpected statuses %v", statuses)
 	}
 
-	if n := f.count("GET", "/api/v1/chat/"); n != 0 {
-		t.Fatalf("expected no chat GETs for the read status, got %d", n)
-	}
-
 	conn.send(`41`)
 	f.reconnected(t)
 	if states := fb.states(); !slices.Equal(states[:3], []string{"CONNECTED", "TRANSIENT_DISCONNECT", "CONNECTED"}) {
@@ -65,30 +61,24 @@ func TestWebSocketEventsAndReconnect(t *testing.T) {
 	}
 }
 
-// A chat marked read is read up to its newest message, found with a
-// one-message query without related data rather than by fetching the chat
-// (which loads participants and converts the last message's attachments).
-// A chat without participant rows (an empty success saying so, or a 404)
-// falls back to the chat's message route, and a chat without messages gets
-// no receipt and no fallback.
+// A chat marked read is read up to its newest message, fetched as the chat's
+// last message only: asking for participants too would make BlueBubbles join
+// them, which is slow and hides chats without participant rows. A chat
+// without messages, or one BlueBubbles can't find, gets no receipt.
 func TestChatReadStatusLookup(t *testing.T) {
 	t.Parallel()
 	const (
 		chat = "iMessage;+;chat-read"
-		left = "iMessage;+;chat-left"
-		gone = "iMessage;+;chat-404"
 		none = "iMessage;+;chat-empty"
+		gone = "iMessage;+;chat-gone"
 	)
 	f := newFakeBB(t)
-	f.onChatMessages(chat, reply(page([]Message{{GUID: "newest"}}, 1, 40, 1, 0)))
-	f.onChatMessages(left, chatNotFoundReply(left))
-	f.on("GET /api/v1/chat/"+left+"/message", reply(page([]Message{{GUID: "newest-left"}}, 1, 1, 1, 0)))
-	f.onChatMessages(gone, fail(http.StatusNotFound, "Not Found"))
-	f.on("GET /api/v1/chat/"+gone+"/message", reply(page([]Message{{GUID: "newest-gone"}}, 1, 1, 1, 0)))
-	f.onChatMessages(none, reply(page([]Message{}, 0, 0, 1, 0)))
+	f.on("GET /api/v1/chat/"+chat, reply(&Chat{GUID: chat, LastMessage: &Message{GUID: "newest"}}))
+	f.on("GET /api/v1/chat/"+none, reply(&Chat{GUID: none}))
+	f.on("GET /api/v1/chat/"+gone, fail(http.StatusNotFound, "Chat does not exist!"))
 	bb, _ := f.connector()
 
-	for _, tc := range []struct{ chat, want string }{{chat, "newest"}, {left, "newest-left"}, {gone, "newest-gone"}, {none, ""}} {
+	for _, tc := range []struct{ chat, want string }{{chat, "newest"}, {none, ""}, {gone, ""}} {
 		bb.handleChatReadStatusChanged(MessageReadResponse{ChatGUID: tc.chat, Read: true})
 		rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil)
 		switch {
@@ -99,26 +89,17 @@ func TestChatReadStatusLookup(t *testing.T) {
 		}
 	}
 
-	queries := f.log("POST", "/api/v1/message/query")
-	if len(queries) != 4 {
-		t.Fatalf("expected one message query per chat, got %d", len(queries))
-	}
-	for _, req := range queries {
-		var body map[string]any
-		req.decode(t, &body)
-		with, isList := body["with"].([]any)
-		if body["limit"] != float64(1) || body["sort"] != "DESC" || body["convertAttachments"] != false || !isList || len(with) != 0 {
-			t.Errorf("read status query %s", req.Body)
-		}
-	}
 	gets := f.log("GET", "/api/v1/chat/")
-	if len(gets) != 2 || gets[0].Path != "/api/v1/chat/"+left+"/message" || gets[1].Path != "/api/v1/chat/"+gone+"/message" {
-		t.Fatalf("expected only the participant-less chats' message routes, got %+v", gets)
+	if len(gets) != 3 {
+		t.Fatalf("expected one chat GET per event, got %d", len(gets))
 	}
 	for _, get := range gets {
-		if q := get.Query; q.Has("with") || q.Get("limit") != "1" || q.Get("sort") != "DESC" {
-			t.Errorf("chat route query %v", q)
+		if with := get.Query.Get("with"); with != "lastMessage" {
+			t.Errorf("%s: with %q, want lastMessage only", get.Path, with)
 		}
+	}
+	if n := f.count("", "/api/v1/message/"); n != 0 {
+		t.Errorf("expected no message requests, got %d", n)
 	}
 }
 

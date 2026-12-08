@@ -285,9 +285,8 @@ func (bb *blueBubbles) handleChatReadStatusChanged(rec MessageReadResponse) {
 	if !rec.Read || rec.ChatGUID == "" {
 		return
 	}
-	// Only the newest message's GUID is needed: fetching the chat would also
-	// load its participants and convert its last message's attachments.
-	lastGUID, err := bb.latestChatMessage(rec.ChatGUID)
+	// Only the newest message's GUID is needed, not the chat's participants.
+	lastGUID, err := bb.chatLastMessageGUID(rec.ChatGUID)
 	if err != nil {
 		bb.log.Warn().Err(err).Str("chatID", rec.ChatGUID).Msg("Failed to fetch the last message of a chat marked read")
 		return
