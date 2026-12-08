@@ -27,11 +27,21 @@ func convertVoiceMemoToCAF(ctx context.Context, inputPath string) (string, error
 	if strings.EqualFold(ext, ".caf") {
 		cafPath = strings.TrimSuffix(inputPath, ext) + "-opus.caf"
 	}
-	if out, err := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", inputPath, cafPath).CombinedOutput(); err != nil {
+	// Bound the conversion so a malformed file that wedges afconvert can't
+	// block the portal's message handling indefinitely.
+	ctx, cancel := context.WithTimeout(ctx, voiceConvertTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", inputPath, cafPath)
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("afconvert error: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
 	return cafPath, nil
 }
+
+// voiceConvertTimeout bounds convertVoiceMemoToCAF. Real voice messages convert
+// in well under a second; tests shorten it.
+var voiceConvertTimeout = time.Minute
 
 const (
 	voiceAnalysisSampleRate = 8000

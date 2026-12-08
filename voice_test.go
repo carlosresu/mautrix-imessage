@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestConvertVoiceMemoToCAF converts the formats Matrix clients send voice
@@ -61,6 +62,28 @@ func TestConvertVoiceMemoToCAF(t *testing.T) {
 				t.Fatalf("expected only input and output in temp dir, got %d entries", len(entries))
 			}
 		})
+	}
+}
+
+// TestConvertVoiceMemoToCAFTimeout checks that a hung afconvert is killed
+// instead of blocking the caller. afconvert is stubbed, so it runs anywhere.
+func TestConvertVoiceMemoToCAFTimeout(t *testing.T) {
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "afconvert"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	orig := voiceConvertTimeout
+	voiceConvertTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { voiceConvertTimeout = orig })
+
+	start := time.Now()
+	_, err := convertVoiceMemoToCAF(context.Background(), filepath.Join(t.TempDir(), "voice.ogg"))
+	if err == nil {
+		t.Fatal("expected an error from the hung afconvert")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("conversion took %v, want it cut off near the timeout", elapsed)
 	}
 }
 
