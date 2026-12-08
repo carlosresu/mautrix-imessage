@@ -167,7 +167,7 @@ func (bb *blueBubbles) catchUpCandidates(chat Chat, rawMessages []Message, since
 	if lm != nil && lm.GUID != "" && (lm.DateRetracted >= sinceMs || lm.DateEdited >= sinceMs) &&
 		!slices.ContainsFunc(rawMessages, func(r Message) bool { return r.GUID == lm.GUID }) {
 		last := *lm
-		if full, err := bb.getMessage(lm.GUID, messageDetails); err == nil && full.GUID != "" {
+		if full, err := bb.getMessage(lm.GUID); err == nil && full.GUID != "" {
 			last = *full
 		}
 		if len(last.Chats) == 0 {

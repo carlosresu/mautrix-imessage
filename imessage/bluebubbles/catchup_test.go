@@ -1,6 +1,7 @@
 package bluebubbles
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -131,10 +132,10 @@ func TestCatchUpFindsOldEditsAndRetractions(t *testing.T) {
 		// Before the window, but within the edit lookback.
 		{GUID: "prewindow-retracted", DateCreated: tenMinsAgo, DateRetracted: retracted, Handle: handle("+15551000002")},
 	}, 2, 2, 100, 0)))
-	f.on("GET /api/v1/message/old-edited-last", reply(Message{
+	f.onMessageLookup("old-edited-last", reply(page([]Message{{
 		GUID: "old-edited-last", DateCreated: twoHoursAgo, DateEdited: now.Add(-10 * time.Second).UnixMilli(),
 		Text: "full edited text", Handle: handle("+15554445555"), Chats: []Chat{{GUID: "iMessage;-;+15554445555"}},
-	}))
+	}}, 1, 1, 1, 0)))
 	bb, _ := f.connector()
 	bb.runReconnectCatchUp(since)
 
@@ -158,6 +159,118 @@ func TestCatchUpFindsOldEditsAndRetractions(t *testing.T) {
 	}
 	if n := f.count("", "/api/v1/attachment/"); n != 0 {
 		t.Errorf("expected no downloads for retracted messages, got %d", n)
+	}
+	if n := f.count("GET", "/api/v1/message/"); n != 0 {
+		t.Errorf("expected the last message looked up by query, got %d message GETs", n)
+	}
+}
+
+// The catch-up lookup of a chat's partial last message queries it by GUID
+// without a chatGuid (which 404s on chats without participant rows), without
+// converting attachments and with the history projection. If the query
+// fails, it falls back to GET /api/v1/message/:guid with that route's names.
+// Either way edits, empty-edit unsends and rich links come through.
+func TestCatchUpLastMessageLookup(t *testing.T) {
+	t.Parallel()
+	const chat = "iMessage;+;chat-quiet"
+	now := time.Now()
+	since := now.Add(-time.Minute)
+	created, edited := now.Add(-2*time.Hour).UnixMilli(), now.Add(-10*time.Second).UnixMilli()
+	from := Handle{Address: "+15551234567", Service: "iMessage"}
+	richPayload := []any{map[string]any{
+		"$top": map[string]any{"root": map[string]any{"UID": 1}},
+		"$objects": []any{
+			"$null",
+			map[string]any{"NS.keys": []any{map[string]any{"UID": 2}}, "NS.objects": []any{map[string]any{"UID": 3}}},
+			"richLinkMetadata",
+			map[string]any{"URL": "https://example.com/post", "originalURL": "https://example.com/post", "title": "Example Post"},
+		},
+	}}
+	cases := map[string]struct {
+		full  Message
+		check func(t *testing.T, msg imessage.Message)
+	}{
+		"edit": {
+			full: Message{Text: "full edited text"},
+			check: func(t *testing.T, msg imessage.Message) {
+				if edit, _ := msg.(*imessage.Edit); edit == nil || edit.Body != "full edited text" || edit.Sender.LocalID != from.Address {
+					t.Errorf("expected the full edit, got %+v", msg)
+				}
+			},
+		},
+		"empty edit unsend": {
+			full: Message{},
+			check: func(t *testing.T, msg imessage.Message) {
+				if unsend, _ := msg.(*imessage.Unsend); unsend == nil || unsend.ChatGUID != chat {
+					t.Errorf("expected an unsend, got %+v", msg)
+				}
+			},
+		},
+		"rich link": {
+			full: Message{Text: "https://example.com/post", BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, richPayload)},
+			check: func(t *testing.T, msg imessage.Message) {
+				if edit, _ := msg.(*imessage.Edit); edit == nil || edit.RichLink == nil || edit.RichLink.Title != "Example Post" {
+					t.Errorf("expected an edit with the rich link, got %+v", msg)
+				}
+			},
+		},
+	}
+	for name, tc := range cases {
+		for _, fallback := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fallback=%v", name, fallback), func(t *testing.T) {
+				t.Parallel()
+				guid := "last-" + strings.ReplaceAll(name, " ", "-")
+				full := tc.full
+				full.GUID, full.DateCreated, full.DateEdited, full.Handle = guid, created, edited, from
+				full.Chats = []Chat{{GUID: chat}}
+				f := newFakeBB(t)
+				f.onChatMessages(chat, reply(page([]Message{}, 0, 0, 100, 0)))
+				if fallback {
+					f.onMessageLookup(guid, fail(http.StatusBadRequest, "where clause rejected"))
+					f.on("GET /api/v1/message/"+guid, reply(full))
+				} else {
+					f.onMessageLookup(guid, reply(page([]Message{full}, 1, 1, 1, 0)))
+				}
+				bb, _ := f.connector()
+				partial := &Message{GUID: guid, DateCreated: created, DateEdited: edited, Text: "partial"}
+				if n, err := bb.catchUpChat(Chat{GUID: chat, LastMessage: partial}, since, since.Add(-defaultEditRetractLookback)); err != nil || n != 1 {
+					t.Fatalf("catchUpChat: %d, %v", n, err)
+				}
+				msg, ok := recvMessage(bb, nil)
+				if !ok {
+					t.Fatal("expected the last message replayed")
+				}
+				tc.check(t, msg)
+
+				var lookups []map[string]any
+				for _, req := range f.log("POST", "/api/v1/message/query") {
+					var body map[string]any
+					req.decode(t, &body)
+					if _, ok := body["chatGuid"]; !ok {
+						lookups = append(lookups, body)
+					}
+				}
+				if len(lookups) != 1 {
+					t.Fatalf("expected one chatless message lookup, got %d", len(lookups))
+				}
+				body := lookups[0]
+				where, _ := body["where"].([]any)
+				if len(where) != 1 || fmt.Sprint(where[0]) != fmt.Sprint(map[string]any{"statement": "message.guid = :guid", "args": map[string]any{"guid": guid}}) {
+					t.Errorf("lookup where %v", body["where"])
+				}
+				if body["limit"] != float64(1) || body["convertAttachments"] != false || fmt.Sprint(body["with"]) != "[chat attachment payloadData]" {
+					t.Errorf("lookup limit %v convertAttachments %v with %v", body["limit"], body["convertAttachments"], body["with"])
+				}
+				gets := f.log("GET", "/api/v1/message/")
+				if !fallback {
+					if len(gets) != 0 {
+						t.Errorf("expected no message GETs, got %d", len(gets))
+					}
+				} else if len(gets) != 1 || gets[0].Query.Get("with") != "chats,attachment,payloadData" {
+					t.Errorf("expected one fallback GET with chats,attachment,payloadData, got %+v", gets)
+				}
+			})
+		}
 	}
 }
 
@@ -266,10 +379,8 @@ func TestBackfillQueries(t *testing.T) {
 		for _, w := range body["with"].([]any) {
 			with = append(with, w.(string))
 		}
-		for _, want := range []string{"chat", "attachment", "attributedBody", "messageSummaryInfo", "payloadData"} {
-			if !slices.Contains(with, want) {
-				t.Errorf("query %d: with %q lacks %q", i, with, want)
-			}
+		if !slices.Equal(with, []string{"chat", "attachment", "payloadData"}) {
+			t.Errorf("query %d: with %q, want chat, attachment and payloadData only", i, with)
 		}
 		if slices.ContainsFunc(with, func(w string) bool { return w == "chat.participants" || strings.HasPrefix(w, "message.") }) {
 			t.Errorf("query %d: with %q has participants or GET-style names", i, with)
@@ -310,11 +421,8 @@ func TestBackfillFallsBackToChatRoute(t *testing.T) {
 		t.Fatalf("expected one chat route request, got %d", len(gets))
 	}
 	q := gets[0].Query
-	with := strings.Split(q.Get("with"), ",")
-	for _, want := range []string{"chat", "attachment", "message.attributedBody", "message.messageSummaryInfo", "message.payloadData"} {
-		if !slices.Contains(with, want) {
-			t.Errorf("chat route with %q lacks %q", with, want)
-		}
+	if with := strings.Split(q.Get("with"), ","); !slices.Equal(with, []string{"chat", "attachment", "message.payloadData"}) {
+		t.Errorf("chat route with %q, want chat, attachment and message.payloadData only", with)
 	}
 	if q.Get("after") != "1700000000000" || q.Get("sort") != "DESC" || q.Get("limit") != "100" {
 		t.Errorf("chat route query %v", q)

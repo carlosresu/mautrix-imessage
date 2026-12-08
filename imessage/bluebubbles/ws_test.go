@@ -22,7 +22,7 @@ const dm = "iMessage;-;+15551234567"
 func TestWebSocketEventsAndReconnect(t *testing.T) {
 	t.Parallel()
 	f := newFakeBB(t)
-	f.on("GET /api/v1/chat/"+dm, reply(&Chat{GUID: dm, LastMessage: &Message{GUID: "last-msg-1"}}))
+	f.onChatMessages(dm, reply(page([]Message{{GUID: "last-msg-1"}}, 1, 1, 1, 0)))
 	bb, fb, conn := f.started(t)
 
 	conn.send("2")
@@ -54,10 +54,65 @@ func TestWebSocketEventsAndReconnect(t *testing.T) {
 		t.Fatalf("unexpected statuses %v", statuses)
 	}
 
+	if n := f.count("GET", "/api/v1/chat/"); n != 0 {
+		t.Fatalf("expected no chat GETs for the read status, got %d", n)
+	}
+
 	conn.send(`41`)
 	f.reconnected(t)
 	if states := fb.states(); !slices.Equal(states[:3], []string{"CONNECTED", "TRANSIENT_DISCONNECT", "CONNECTED"}) {
 		t.Fatalf("unexpected bridge states %v", states)
+	}
+}
+
+// A chat marked read is read up to its newest message, found with a
+// one-message query without related data rather than by fetching the chat
+// (which loads participants and converts the last message's attachments).
+// A chat without participant rows falls back to the chat's message route,
+// and a chat without messages gets no receipt.
+func TestChatReadStatusLookup(t *testing.T) {
+	t.Parallel()
+	const (
+		chat = "iMessage;+;chat-read"
+		left = "iMessage;+;chat-left"
+		none = "iMessage;+;chat-empty"
+	)
+	f := newFakeBB(t)
+	f.onChatMessages(chat, reply(page([]Message{{GUID: "newest"}}, 1, 40, 1, 0)))
+	f.onChatMessages(left, fail(http.StatusNotFound, "Not Found"))
+	f.on("GET /api/v1/chat/"+left+"/message", reply(page([]Message{{GUID: "newest-left"}}, 1, 1, 1, 0)))
+	f.onChatMessages(none, reply(page([]Message{}, 0, 0, 1, 0)))
+	bb, _ := f.connector()
+
+	for _, tc := range []struct{ chat, want string }{{chat, "newest"}, {left, "newest-left"}, {none, ""}} {
+		bb.handleChatReadStatusChanged(MessageReadResponse{ChatGUID: tc.chat, Read: true})
+		rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil)
+		switch {
+		case tc.want == "" && ok:
+			t.Errorf("%s: expected no receipt, got %+v", tc.chat, rr)
+		case tc.want != "" && (!ok || rr.ReadUpTo != tc.want || rr.ChatGUID != tc.chat || !rr.IsFromMe):
+			t.Errorf("%s: expected a receipt up to %s, got %+v", tc.chat, tc.want, rr)
+		}
+	}
+
+	queries := f.log("POST", "/api/v1/message/query")
+	if len(queries) != 3 {
+		t.Fatalf("expected one message query per chat, got %d", len(queries))
+	}
+	for _, req := range queries {
+		var body map[string]any
+		req.decode(t, &body)
+		with, isList := body["with"].([]any)
+		if body["limit"] != float64(1) || body["sort"] != "DESC" || body["convertAttachments"] != false || !isList || len(with) != 0 {
+			t.Errorf("read status query %s", req.Body)
+		}
+	}
+	gets := f.log("GET", "/api/v1/chat/")
+	if len(gets) != 1 || gets[0].Path != "/api/v1/chat/"+left+"/message" {
+		t.Fatalf("expected only the participant-less chat's message route, got %+v", gets)
+	}
+	if q := gets[0].Query; q.Has("with") || q.Get("limit") != "1" || q.Get("sort") != "DESC" {
+		t.Errorf("chat route query %v", q)
 	}
 }
 

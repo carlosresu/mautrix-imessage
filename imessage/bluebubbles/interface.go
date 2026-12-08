@@ -58,13 +58,16 @@ const (
 
 // MessageQueryRequest is the body of POST /api/v1/message/query.
 type MessageQueryRequest struct {
-	ChatGUID string             `json:"chatGuid"`
-	Limit    int                `json:"limit"`
-	Offset   int                `json:"offset"`
-	With     []MessageQueryWith `json:"with"`
-	Sort     MessageQuerySort   `json:"sort"`
-	Before   *int64             `json:"before,omitempty"`
-	After    *int64             `json:"after,omitempty"`
+	// ChatGUID is omitted when empty: setting it makes BlueBubbles 404 on
+	// chats without participant rows (chat_handle_join).
+	ChatGUID string              `json:"chatGuid,omitempty"`
+	Limit    int                 `json:"limit"`
+	Offset   int                 `json:"offset"`
+	With     []MessageQueryWith  `json:"with"`
+	Sort     MessageQuerySort    `json:"sort"`
+	Before   *int64              `json:"before,omitempty"`
+	After    *int64              `json:"after,omitempty"`
+	Where    []MessageQueryWhere `json:"where,omitempty"`
 	// ConvertAttachments is always false: converting (e.g. HEIC to JPEG)
 	// every listed attachment can take BlueBubbles minutes, and the bridge
 	// only needs the listing. Downloads still get converted files.
@@ -80,12 +83,17 @@ type MessageQueryRequest struct {
 type MessageQueryWith string
 
 const (
-	MessageQueryWithChat           MessageQueryWith = "chat"
-	MessageQueryWithAttachment     MessageQueryWith = "attachment"
-	MessageQueryWithAttributedBody MessageQueryWith = "attributedBody"
-	MessageQueryWithMessageSummary MessageQueryWith = "messageSummaryInfo"
-	MessageQueryWithPayloadData    MessageQueryWith = "payloadData"
+	MessageQueryWithChat        MessageQueryWith = "chat"
+	MessageQueryWithAttachment  MessageQueryWith = "attachment"
+	MessageQueryWithPayloadData MessageQueryWith = "payloadData"
 )
+
+// MessageQueryWhere is a SQL condition for POST /api/v1/message/query, with
+// named parameters (":name") bound from Args. Conditions are ANDed.
+type MessageQueryWhere struct {
+	Statement string         `json:"statement"`
+	Args      map[string]any `json:"args,omitempty"`
+}
 
 type ChatQuerySort string
 

@@ -221,13 +221,24 @@ func (f *fakeBB) onChatMessages(chat string, h bbRoute) {
 	f.on("MESSAGES "+chat, h)
 }
 
+// onMessageLookup answers getMessage's message query for guid with h.
+func (f *fakeBB) onMessageLookup(guid string, h bbRoute) {
+	f.on("MESSAGE "+guid, h)
+}
+
 // serveMessageQuery dispatches POST /api/v1/message/query by its chatGuid to
-// the route set with onChatMessages. Other chats have no messages.
+// the route set with onChatMessages, or a chatless lookup by message GUID to
+// the route set with onMessageLookup. Other queries find no messages.
 func (f *fakeBB) serveMessageQuery(req *bbRequest) (int, any) {
 	var query MessageQueryRequest
 	req.decode(f.t, &query)
+	key := "MESSAGES " + query.ChatGUID
+	if query.ChatGUID == "" && len(query.Where) == 1 && query.Where[0].Statement == "message.guid = :guid" {
+		guid, _ := query.Where[0].Args["guid"].(string)
+		key = "MESSAGE " + guid
+	}
 	f.mu.Lock()
-	h, ok := f.routes["MESSAGES "+query.ChatGUID]
+	h, ok := f.routes[key]
 	f.mu.Unlock()
 	if !ok {
 		return http.StatusOK, []Message{}
