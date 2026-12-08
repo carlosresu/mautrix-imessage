@@ -6,10 +6,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"go.mau.fi/util/exmime"
 )
 
 // convertVoiceMemoToCAF converts an audio file to Opus in a CAF container, the
@@ -47,7 +50,7 @@ const (
 	voiceAnalysisSampleRate = 8000
 	voiceWaveformBuckets    = 64
 	voiceWaveformMaxValue   = 1024
-	voiceAnalysisTimeout    = 30 * time.Second
+	voiceIncomingTimeout    = 2 * time.Minute
 )
 
 // analyzeAudioPCM computes duration in milliseconds and an MSC3246/MSC1767 waveform
@@ -116,13 +119,18 @@ func analyzeAudioPCM(pcm []byte, sampleRate int) (durationMs int, waveform []int
 	return durationMs, waveform
 }
 
-// extractVoiceMetadata decodes audio bytes using ffmpeg into mono 8kHz s16le PCM
-// to extract duration (ms) and an MSC1767/MSC3246 waveform array.
-func extractVoiceMetadata(ctx context.Context, audioData []byte) (int, []int, error) {
-	if len(audioData) == 0 {
-		return 0, nil, nil
+// convertVoiceToOggWithMetadata converts an incoming voice message to Opus in
+// Ogg and extracts its duration (ms) and waveform, in a single ffmpeg run with
+// two outputs: the .ogg file and mono 8kHz s16le PCM on stdout. Its files go
+// in tempdir, which the caller removes.
+func convertVoiceToOggWithMetadata(ctx context.Context, tempdir string, data []byte, inputMime string) ([]byte, int, []int, error) {
+	inputPath := filepath.Join(tempdir, "input"+exmime.ExtensionFromMimetype(inputMime))
+	if err := os.WriteFile(inputPath, data, 0600); err != nil {
+		return nil, 0, nil, fmt.Errorf("failed to write input file: %w", err)
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, voiceAnalysisTimeout)
+	outputPath := filepath.Join(tempdir, "output.ogg")
+
+	cmdCtx, cancel := context.WithTimeout(ctx, voiceIncomingTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(
@@ -130,25 +138,45 @@ func extractVoiceMetadata(ctx context.Context, audioData []byte) (int, []int, er
 		"ffmpeg",
 		"-hide_banner",
 		"-loglevel", "error",
-		"-i", "pipe:0",
+		"-i", inputPath,
+		"-c:a", "libopus",
+		outputPath,
 		"-f", "s16le",
 		"-ac", "1",
 		"-ar", fmt.Sprintf("%d", voiceAnalysisSampleRate),
 		"-vn",
 		"pipe:1",
 	)
-	cmd.Stdin = bytes.NewReader(audioData)
+	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
 		if stderr.Len() > 0 {
-			return 0, nil, fmt.Errorf("ffmpeg audio analysis failed: %w (%s)", err, bytes.TrimSpace(stderr.Bytes()))
+			return nil, 0, nil, fmt.Errorf("ffmpeg voice conversion failed: %w (%s)", err, bytes.TrimSpace(stderr.Bytes()))
 		}
-		return 0, nil, fmt.Errorf("ffmpeg audio analysis failed: %w", err)
+		return nil, 0, nil, fmt.Errorf("ffmpeg voice conversion failed: %w", err)
 	}
-
+	ogg, err := os.ReadFile(outputPath) //nolint:gosec // G304: outputPath is in our own temp dir
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	durationMs, waveform := analyzeAudioPCM(stdout.Bytes(), voiceAnalysisSampleRate)
-	return durationMs, waveform, nil
+	return ogg, durationMs, waveform, nil
+}
+
+// convertVoiceToOgg runs convertVoiceToOggWithMetadata in a temp dir that it
+// removes afterwards.
+func (portal *Portal) convertVoiceToOgg(data []byte, inputMime string) ([]byte, int, []int, error) {
+	tempdir, err := os.MkdirTemp("", "mautrix_ffmpeg_*")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer func() {
+		if err := os.RemoveAll(tempdir); err != nil {
+			portal.log.Warnfln("Failed to remove temp dir %s: %v", tempdir, err)
+		}
+	}()
+	return convertVoiceToOggWithMetadata(context.Background(), tempdir, data, inputMime)
 }

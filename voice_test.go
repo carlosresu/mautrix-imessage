@@ -152,3 +152,52 @@ func assertOpusCAF(t *testing.T, path string) {
 		t.Fatalf("CAF format is %q, want \"opus\"", formatID)
 	}
 }
+
+func TestConvertVoiceToOggWithMetadata(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	input := filepath.Join(t.TempDir(), "voice.caf")
+	gen := exec.CommandContext(context.Background(), "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=2", "-c:a", "pcm_s16le", input)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("failed to generate test input: %v: %s", err, out)
+	}
+	data, err := os.ReadFile(input)
+	if err != nil {
+		t.Fatalf("failed to read test input: %v", err)
+	}
+
+	ogg, durationMs, waveform, err := convertVoiceToOggWithMetadata(context.Background(), t.TempDir(), data, "audio/x-caf")
+	if err != nil {
+		t.Fatalf("convertVoiceToOggWithMetadata failed: %v", err)
+	}
+	if !bytes.HasPrefix(ogg, []byte("OggS")) || !bytes.Contains(ogg, []byte("OpusHead")) {
+		t.Fatalf("output isn't Ogg/Opus (starts with %q)", ogg[:min(8, len(ogg))])
+	}
+	if diff := durationMs - 2000; diff < -50 || diff > 50 {
+		t.Fatalf("duration %d ms, want 2000 ms (±50)", durationMs)
+	}
+	if len(waveform) != voiceWaveformBuckets {
+		t.Fatalf("waveform has %d buckets, want %d", len(waveform), voiceWaveformBuckets)
+	}
+}
+
+func TestConvertVoiceToOggWithMetadataFailsOnInvalidInput(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	if _, _, _, err := convertVoiceToOggWithMetadata(context.Background(), t.TempDir(), []byte("not audio"), "audio/x-caf"); err == nil {
+		t.Fatal("expected an error for invalid input")
+	}
+}
+
+func TestConvertVoiceToOggWithMetadataHonorsContext(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, _, err := convertVoiceToOggWithMetadata(ctx, t.TempDir(), []byte("data"), "audio/x-caf"); err == nil {
+		t.Fatal("expected an error for a cancelled context")
+	}
+}
