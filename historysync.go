@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -517,7 +518,8 @@ func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.Ev
 }
 
 // sendBackfillToMatrixServer sends a backfill batch and returns one event ID
-// per event, or an error if the homeserver didn't confirm every event.
+// per event, or an error if the homeserver didn't confirm every event. Nothing
+// may be redacted or stored before it returns successfully.
 func (portal *Portal) sendBackfillToMatrixServer(isRead bool, events []*event.Event, metas []messageWithIndex,
 	metaIndexes map[messageIndex]int) (eventIDs []id.EventID, err error) {
 	if portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending) {
@@ -532,6 +534,10 @@ func (portal *Portal) sendBackfillToMatrixServer(isRead bool, events []*event.Ev
 		}
 		if len(resp.EventIDs) != len(events) {
 			err = fmt.Errorf("homeserver returned %d event IDs for %d backfilled events", len(resp.EventIDs), len(events))
+		} else if i := slices.Index(resp.EventIDs, ""); i >= 0 {
+			err = fmt.Errorf("homeserver returned no event ID for backfilled event #%d", i)
+		}
+		if err != nil {
 			portal.log.Errorln("Not saving batch:", err)
 			return nil, err
 		}

@@ -329,43 +329,114 @@ func TestConvertBackfillIndexesAndPendingReplies(t *testing.T) {
 	}
 }
 
+var withHungryBatchSend = func(cfg *config.Config) { cfg.Homeserver.Software = bridgeconfig.SoftwareHungry }
+
+func enableBatchSend(br *IMBridge) {
+	br.SpecVersions = mautrix.RespVersions{UnstableFeatures: map[string]bool{mautrix.BeeperFeatureBatchSending.UnstableFlag: true}}
+}
+
+// timelineCount returns how many events the room holds under evtID.
+func (r *tapbackRoom) timelineCount(evtID id.EventID) int {
+	n := 0
+	for _, evt := range r.hs.events(room) {
+		if evt.ID == evtID {
+			n++
+		}
+	}
+	return n
+}
+
 // On hungryserv, backfill goes through batch_send with deterministic event
-// IDs. A response with too few event IDs saves nothing and redacts nothing,
-// so replaying the batch bridges it cleanly. Before stage 6 a short response
-// to a replacement reaction redacted the old reaction and then dropped the new
-// one.
+// IDs. A response missing an event ID (too short, or null in its slot) saves
+// nothing and redacts nothing, so replaying the batch bridges it cleanly.
+// Before stage 6 such a response to a replacement reaction redacted the old
+// reaction and then dropped (or stored without an ID) the new one.
 func TestBatchSendBackfill(t *testing.T) {
 	t.Parallel()
-	r := newTapbackRoom(t, func(cfg *config.Config) { cfg.Homeserver.Software = bridgeconfig.SoftwareHungry })
-	r.br.SpecVersions = mautrix.RespVersions{UnstableFeatures: map[string]bool{mautrix.BeeperFeatureBatchSending.UnstableFlag: true}}
+	for name, fault := range map[string]batchFault{"short": batchShort, "null ID": batchNullID} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newTapbackRoom(t, withHungryBatchSend)
+			enableBatchSend(r.br)
 
-	text := &imessage.Text{
-		MessageHeader:  imessage.MessageHeader{GUID: "text-1", ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second)},
-		MessageContent: imessage.MessageContent{Body: "hello"},
-	}
-	r.hs.shortBatchOnce()
-	r.backfill(text)
-	if row := r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0); row != nil {
-		t.Fatalf("expected nothing saved from a short batch, got %+v", row)
-	}
-	r.backfill(text)
-	if row := r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0); row == nil || row.MXID != r.portal.deterministicEventID("text-1", 0) {
-		t.Fatalf("expected the replay saved under its deterministic ID, got %+v", row)
-	}
+			text := &imessage.Text{
+				MessageHeader:  imessage.MessageHeader{GUID: "text-1", ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second)},
+				MessageContent: imessage.MessageContent{Body: "hello"},
+			}
+			textID := r.portal.deterministicEventID("text-1", 0)
+			r.hs.faultNextBatch(fault)
+			r.backfill(text)
+			if row := r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0); row != nil {
+				t.Fatalf("expected nothing saved from a faulty batch, got %+v", row)
+			}
+			r.backfill(text)
+			if row := r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0); row == nil || row.MXID != textID {
+				t.Fatalf("expected the replay saved under its deterministic ID, got %+v", row)
+			}
 
-	r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
-	loveID := r.stored("target-1").MXID
-	likeBatch := r.tapback("like-1", "target-1", 20*time.Second, imessage.TapbackLike, false)
-	r.hs.shortBatchOnce()
-	r.backfill(likeBatch)
-	if tb := r.stored("target-1"); len(r.redactions()) != 0 || tb.GUID != "love-1" {
-		t.Fatalf("expected a short batch to keep the old reaction, got redactions %v and %+v", r.redactions(), tb)
+			r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+			loveID := r.stored("target-1").MXID
+			likeBatch := r.tapback("like-1", "target-1", 20*time.Second, imessage.TapbackLike, false)
+			likeID := r.portal.deterministicEventID("like-1", 0)
+			r.hs.faultNextBatch(fault)
+			r.backfill(likeBatch)
+			if tb := r.stored("target-1"); len(r.redactions()) != 0 || tb.GUID != "love-1" {
+				t.Fatalf("expected a faulty batch to keep the old reaction, got redactions %v and %+v", r.redactions(), tb)
+			}
+			r.backfill(likeBatch)
+			if tb := r.stored("target-1"); !slices.Equal(r.redactions(), []string{string(loveID)}) || tb.GUID != "like-1" || tb.MXID != likeID {
+				t.Fatalf("expected the replay to replace the reaction, got redactions %v and %+v", r.redactions(), tb)
+			}
+			for _, evtID := range []id.EventID{textID, likeID} {
+				if n := r.timelineCount(evtID); n != 1 {
+					t.Fatalf("expected %s in the timeline once, got %d", evtID, n)
+				}
+			}
+			batches := r.hs.log(on("batch_send"), succeeded)
+			if len(batches) != 5 {
+				t.Fatalf("expected every backfill batch sent, got %d", len(batches))
+			}
+			for _, req := range batches {
+				if req.JSON()["forward"] != true {
+					t.Fatalf("expected forward backfill, got %s", req.Body)
+				}
+			}
+		})
 	}
-	r.backfill(likeBatch)
-	if tb := r.stored("target-1"); !slices.Equal(r.redactions(), []string{string(loveID)}) || tb.GUID != "like-1" || tb.MXID != r.portal.deterministicEventID("like-1", 0) {
-		t.Fatalf("expected the replay to replace the reaction, got redactions %v and %+v", r.redactions(), tb)
+}
+
+// Backfilled history is marked read for the user only when it counts as read:
+// read on iMessage, or older than unread_hours_threshold (-1 keeps any chat
+// unread).
+func TestBatchSendBackfillReadState(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		threshold int
+		isRead    bool
+		wantMark  bool
+	}{
+		{"read on iMessage", -1, true, true},
+		{"unread", -1, false, false},
+		{"unread but past the threshold", 0, false, true},
 	}
-	if n := r.hs.count(on("batch_send"), succeeded); n != 5 {
-		t.Fatalf("expected every backfill batch sent, got %d", n)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newTapbackRoom(t, withHungryBatchSend, withBridge(func(cfg *config.BridgeConfig) { cfg.Backfill.UnreadHoursThreshold = tc.threshold }))
+			enableBatchSend(r.br)
+			r.backfill(&imessage.Text{
+				MessageHeader:  imessage.MessageHeader{GUID: "text-1", ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second), IsRead: tc.isRead},
+				MessageContent: imessage.MessageContent{Body: "hello"},
+			})
+			batches := r.hs.log(on("batch_send"), succeeded)
+			if len(batches) != 1 {
+				t.Fatalf("expected one batch, got %d", len(batches))
+			}
+			mark, marked := batches[0].JSON()["mark_read_by"]
+			if marked != tc.wantMark || (marked && mark != string(testUser)) {
+				t.Fatalf("mark_read_by = %v (present %v), want present %v", mark, marked, tc.wantMark)
+			}
+		})
 	}
 }

@@ -30,9 +30,9 @@ type fakeHS struct {
 	tokens   map[string]id.UserID // valid user access tokens
 	requests []hsRequest
 	rules    []*hsRule
-	// shortBatches is how many upcoming batch sends drop their last event ID
-	// from the response, as a misbehaving homeserver might.
-	shortBatches int
+	// batchFaults are applied to upcoming batch send responses in order, as
+	// a misbehaving homeserver might answer.
+	batchFaults []batchFault
 }
 
 const (
@@ -413,18 +413,30 @@ func (hs *fakeHS) room(roomID id.RoomID) *hsRoom {
 	return room
 }
 
-// shortBatchOnce makes the next batch send store every event but leave the
-// last one's ID out of the response.
-func (hs *fakeHS) shortBatchOnce() {
+// batchFault is how a batch send response misreports the stored events.
+type batchFault int
+
+const (
+	batchShort  batchFault = iota // the last event's ID is left out
+	batchNullID                   // the last event's ID is null
+)
+
+// faultNextBatch makes the next batch send store every event but answer with
+// fault.
+func (hs *fakeHS) faultNextBatch(fault batchFault) {
 	hs.mu.Lock()
-	hs.shortBatches++
+	hs.batchFaults = append(hs.batchFaults, fault)
 	hs.mu.Unlock()
 }
 
-// store stores evt, assigning it an ID unless the sender chose one.
+// store stores evt, assigning it an ID unless the sender chose one. Like
+// hungryserv, it treats a sender-chosen ID it already has as a replay and
+// returns the stored event.
 func (hs *fakeHS) store(evt *hsEvent) *hsEvent {
 	if evt.ID == "" {
 		evt.ID = id.EventID("$" + hs.newID("ev"))
+	} else if existing := hs.findEvent(evt.Room, evt.ID); existing != nil {
+		return existing
 	}
 	room := hs.room(evt.Room)
 	room.events = append(room.events, evt)
@@ -647,13 +659,18 @@ func (hs *fakeHS) batchSend(req *hsRequest) map[string]any {
 		} `json:"events"`
 	}
 	hs.unmarshal(req.Body, &batch)
-	ids := make([]id.EventID, len(batch.Events))
+	ids := make([]any, len(batch.Events))
 	for i, evt := range batch.Events {
 		ids[i] = hs.store(&hsEvent{ID: evt.ID, Room: req.Room, Type: evt.Type, Sender: evt.Sender, Content: evt.Content}).ID
 	}
-	if hs.shortBatches > 0 && len(ids) > 0 {
-		hs.shortBatches--
-		ids = ids[:len(ids)-1]
+	if len(hs.batchFaults) > 0 && len(ids) > 0 {
+		switch hs.batchFaults[0] {
+		case batchShort:
+			ids = ids[:len(ids)-1]
+		case batchNullID:
+			ids[len(ids)-1] = nil
+		}
+		hs.batchFaults = hs.batchFaults[1:]
 	}
 	return map[string]any{"event_ids": ids}
 }
