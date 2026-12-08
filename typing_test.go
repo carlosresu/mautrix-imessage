@@ -7,8 +7,11 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-// Bridging an incoming message sends no typing request: BlueBubbles reports
-// the sender stopping typing on its own, so each part goes straight to send.
+// Bridging an incoming message sends no typing request; each part goes
+// straight to send. Live, BlueBubbles reports the sender stopping typing just
+// before a new message. A message bridged by catch-up after a disconnect has
+// no such report, so the ghost may look typing until the 60-second timeout of
+// the last start notification expires.
 func TestIncomingMessagesSendNoTyping(t *testing.T) {
 	t.Parallel()
 	br, _, hs, portal := newDMRoom(t)
@@ -50,8 +53,12 @@ func TestTypingNotificationReachesMatrix(t *testing.T) {
 		if req.Method != "PUT" || req.Room != room || req.Actor != portal.MainIntent().UserID || req.Key != string(req.Actor) {
 			t.Errorf("request %d = %s room %s as %s for %s", i, req.Method, req.Room, req.Actor, req.Key)
 		}
-		if got := req.JSON()["typing"]; got != want {
+		body := req.JSON()
+		if got := body["typing"]; got != want {
 			t.Errorf("request %d typing = %v, want %v", i, got, want)
+		}
+		if timeout := body["timeout"]; want && timeout != float64(60000) {
+			t.Errorf("request %d timeout = %v, want 60000", i, timeout)
 		}
 	}
 }
