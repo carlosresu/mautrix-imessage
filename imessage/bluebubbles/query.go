@@ -22,8 +22,7 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 	for {
 		bb.log.Debug().Interface("query", query).Bool("chatRoute", chatRoute).Msg("Querying chat messages")
 		res, err := bb.queryMessagePage(query, chatRoute)
-		var statusErr *HTTPStatusError
-		if !chatRoute && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+		if !chatRoute && chatNotFound(res, err) {
 			// The query route only finds chats with participant rows
 			// (chat_handle_join). The chat route finds the rest, but converts
 			// every listed attachment.
@@ -50,6 +49,19 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 	}
 }
 
+// chatNotFound reports whether a message query failed to find its chat.
+// BlueBubbles 1.9.12 means to answer that with an empty success saying "No
+// chat found", but never sends it, so Koa answers 404. The success is
+// accepted too, in case a release sends it; its message tells it apart
+// from an empty chat.
+func chatNotFound(res apiResponse[[]Message], err error) bool {
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode == http.StatusNotFound
+	}
+	return err == nil && len(res.Data) == 0 && strings.HasPrefix(res.Message, "No chat found")
+}
+
 // queryMessagePage fetches one page of query, from POST /api/v1/message/query
 // or, with chatRoute, from GET /api/v1/chat/:guid/message.
 func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute bool) (apiResponse[[]Message], error) {
@@ -68,15 +80,17 @@ func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute boo
 	if query.After != nil {
 		params["after"] = strconv.FormatInt(*query.After, 10)
 	}
-	with := make([]string, len(query.With))
-	for i, w := range query.With {
-		with[i] = string(w)
-		if w != MessageQueryWithChat && w != MessageQueryWithAttachment {
-			// The chat route's names for message fields have a "message." prefix.
-			with[i] = "message." + with[i]
+	if len(query.With) > 0 {
+		with := make([]string, len(query.With))
+		for i, w := range query.With {
+			with[i] = string(w)
+			if w != MessageQueryWithChat && w != MessageQueryWithAttachment {
+				// The chat route's names for message fields have a "message." prefix.
+				with[i] = "message." + with[i]
+			}
 		}
+		params["with"] = strings.Join(with, ",")
 	}
-	params["with"] = strings.Join(with, ",")
 	return call[[]Message](bb, apiRequest{
 		method: http.MethodGet,
 		path:   "/api/v1/chat/" + query.ChatGUID + "/message",
@@ -85,15 +99,35 @@ func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute boo
 }
 
 // historyQueryWith is the related data needed to bridge history. The handle
-// is always included.
+// is always included. attributedBody and messageSummaryInfo are left out:
+// BlueBubbles fills in text from them either way, and the bridge reads
+// neither.
 func historyQueryWith() []MessageQueryWith {
 	return []MessageQueryWith{
 		MessageQueryWithChat,
 		MessageQueryWithAttachment,
-		MessageQueryWithAttributedBody,
-		MessageQueryWithMessageSummary,
 		MessageQueryWithPayloadData,
 	}
+}
+
+// chatLastMessageGUID fetches the GUID of chatID's newest message ("" if it
+// has none). It asks GET /api/v1/chat/:guid for only the last message:
+// BlueBubbles then skips the participant join (so it also finds chats
+// without participant rows) and loads one message without attachments or a
+// count. A one-message query would count the whole chat's history.
+func (bb *blueBubbles) chatLastMessageGUID(chatID string) (string, error) {
+	// The chat GUID isn't URL-encoded: BlueBubbles sometimes answers 404 when it is.
+	res, err := call[*Chat](bb, apiRequest{
+		method: http.MethodGet,
+		path:   "/api/v1/chat/" + chatID,
+		query:  map[string]string{"with": "lastMessage"},
+		// Quiet: the caller logs failures with the chat.
+		quiet: true,
+	})
+	if err != nil || res.Data == nil || res.Data.LastMessage == nil {
+		return "", err
+	}
+	return res.Data.LastMessage.GUID, nil
 }
 
 // convertChatQueryMessages converts newest-first query results to oldest-first messages.
@@ -146,20 +180,42 @@ func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessag
 	return bb.convertChatQueryMessages(chatID, messages), nil
 }
 
-// messageDetails is the related data needed to bridge a message.
-const messageDetails = "chats,attachment,handle,message.attributedBody,message.messageSummaryInfo,message.payloadData"
+// getMessageWith is the related data getMessage asks GET
+// /api/v1/message/:guid for, by that route's names.
+const getMessageWith = "chats,attachment,payloadData"
 
-// getMessage fetches one message with the given related data ("with").
-func (bb *blueBubbles) getMessage(guid, with string) (*Message, error) {
-	res, err := call[Message](bb, apiRequest{
+// getMessage fetches one message with the related data needed to bridge it.
+// It queries POST /api/v1/message/query, which unlike GET
+// /api/v1/message/:guid doesn't convert attachments. It falls back to the GET
+// route if the query fails or finds nothing: the query inner-joins the
+// message's chats, so it misses a message whose chat link is gone.
+func (bb *blueBubbles) getMessage(guid string) (*Message, error) {
+	res, err := call[[]Message](bb, apiRequest{
+		method: http.MethodPost,
+		path:   "/api/v1/message/query",
+		body: MessageQueryRequest{
+			// No chatGuid: it would 404 on chats without participant rows.
+			Limit: 1,
+			With:  historyQueryWith(),
+			Sort:  MessageQuerySortDesc,
+			Where: []MessageQueryWhere{{Statement: "message.guid = :guid", Args: map[string]any{"guid": guid}}},
+		},
+		// Quiet: failures fall back to the GET route, which logs its own.
+		quiet: true,
+	})
+	if err == nil && len(res.Data) > 0 {
+		return &res.Data[0], nil
+	}
+	bb.log.Debug().Err(err).Str("guid", guid).Msg("Message query didn't find the message, retrying with the message route")
+	one, err := call[Message](bb, apiRequest{
 		method: http.MethodGet,
 		path:   "/api/v1/message/" + guid,
-		query:  map[string]string{"with": with},
+		query:  map[string]string{"with": getMessageWith},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &res.Data, nil
+	return &one.Data, nil
 }
 
 // queryChats lists chats newest-activity first. With stopBeforeCreatedMs set,

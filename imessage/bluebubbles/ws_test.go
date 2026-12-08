@@ -61,6 +61,51 @@ func TestWebSocketEventsAndReconnect(t *testing.T) {
 	}
 }
 
+// A chat marked read is read up to its newest message, fetched as the chat's
+// last message only: asking for participants too would make BlueBubbles join
+// them, which is slow and hides chats without participant rows. A chat
+// without messages (BlueBubbles 1.9.12 answers 500, others no lastMessage)
+// or one BlueBubbles can't find gets no receipt.
+func TestChatReadStatusLookup(t *testing.T) {
+	t.Parallel()
+	const (
+		chat = "iMessage;+;chat-read"
+		none = "iMessage;+;chat-empty"
+		e500 = "iMessage;+;chat-empty-500"
+		gone = "iMessage;+;chat-gone"
+	)
+	f := newFakeBB(t)
+	f.on("GET /api/v1/chat/"+chat, reply(&Chat{GUID: chat, LastMessage: &Message{GUID: "newest"}}))
+	f.on("GET /api/v1/chat/"+none, reply(&Chat{GUID: none}))
+	f.on("GET /api/v1/chat/"+e500, fail(http.StatusInternalServerError, "Cannot read properties of null"))
+	f.on("GET /api/v1/chat/"+gone, fail(http.StatusNotFound, "Chat does not exist!"))
+	bb, _ := f.connector()
+
+	for _, tc := range []struct{ chat, want string }{{chat, "newest"}, {none, ""}, {e500, ""}, {gone, ""}} {
+		bb.handleChatReadStatusChanged(MessageReadResponse{ChatGUID: tc.chat, Read: true})
+		rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil)
+		switch {
+		case tc.want == "" && ok:
+			t.Errorf("%s: expected no receipt, got %+v", tc.chat, rr)
+		case tc.want != "" && (!ok || rr.ReadUpTo != tc.want || rr.ChatGUID != tc.chat || !rr.IsFromMe):
+			t.Errorf("%s: expected a receipt up to %s, got %+v", tc.chat, tc.want, rr)
+		}
+	}
+
+	gets := f.log("GET", "/api/v1/chat/")
+	if len(gets) != 4 {
+		t.Fatalf("expected one chat GET per event, got %d", len(gets))
+	}
+	for _, get := range gets {
+		if with := get.Query.Get("with"); with != "lastMessage" {
+			t.Errorf("%s: with %q, want lastMessage only", get.Path, with)
+		}
+	}
+	if n := f.count("", "/api/v1/message/"); n != 0 {
+		t.Errorf("expected no message requests, got %d", n)
+	}
+}
+
 // Start fails without ever reporting CONNECTED if the server rejects the
 // namespace or never acknowledges it.
 func TestWebSocketHandshakeFailures(t *testing.T) {

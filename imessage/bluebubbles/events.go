@@ -285,12 +285,13 @@ func (bb *blueBubbles) handleChatReadStatusChanged(rec MessageReadResponse) {
 	if !rec.Read || rec.ChatGUID == "" {
 		return
 	}
-	chat, err := bb.getChat(rec.ChatGUID)
+	// Only the newest message's GUID is needed, not the chat's participants.
+	lastGUID, err := bb.chatLastMessageGUID(rec.ChatGUID)
 	if err != nil {
+		bb.log.Warn().Err(err).Str("chatID", rec.ChatGUID).Msg("Failed to fetch the last message of a chat marked read")
 		return
-	}
-	if chat.LastMessage == nil {
-		bb.log.Warn().Str("chatID", rec.ChatGUID).Msg("Chat info is missing last message")
+	} else if lastGUID == "" {
+		bb.log.Warn().Str("chatID", rec.ChatGUID).Msg("Chat marked read has no last message")
 		return
 	}
 	// chat-read-status-changed fires when the local BlueBubbles user marks a chat read/unread.
@@ -298,7 +299,7 @@ func (bb *blueBubbles) handleChatReadStatusChanged(rec MessageReadResponse) {
 		SenderGUID: rec.ChatGUID,
 		IsFromMe:   true,
 		ChatGUID:   rec.ChatGUID,
-		ReadUpTo:   chat.LastMessage.GUID,
+		ReadUpTo:   lastGUID,
 		ReadAt:     time.Now(),
 	})
 }
