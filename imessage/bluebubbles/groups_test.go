@@ -171,3 +171,59 @@ func TestGroupAvatarReusesChatInfo(t *testing.T) {
 		t.Errorf("expected a fresh chat request, got %d chat requests", n)
 	}
 }
+
+// Setting or removing the group photo drops the photo a GetChatInfo just
+// before it saw, so group sync doesn't write the old photo back to Matrix.
+func TestGroupAvatarChangeDropsCachedPhoto(t *testing.T) {
+	t.Parallel()
+	oldPhoto, newPhoto := "group-photo-old", "group-photo-new"
+	chatWith := func(photo *string) bbRoute {
+		return reply(Chat{GUID: group, Properties: []ChatProperties{{GroupPhotoGUID: photo}}})
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after *string
+		change        func(bb *blueBubbles) error
+	}{
+		{"set", nil, &newPhoto, func(bb *blueBubbles) error {
+			return bb.SetGroupAvatar(group, "group.png", []byte("png-data"))
+		}},
+		{"remove", &oldPhoto, nil, func(bb *blueBubbles) error { return bb.RemoveGroupAvatar(group) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeBB(t)
+			f.on("GET /api/v1/chat/"+group, chatWith(tc.before))
+			f.on("POST /api/v1/chat/"+group+"/icon", reply(nil))
+			f.on("DELETE /api/v1/chat/"+group+"/icon", reply(nil))
+			f.addAttachment(Attachment{GUID: oldPhoto}, []byte("old"))
+			f.addAttachment(Attachment{GUID: newPhoto}, []byte("new"))
+			bb, _ := f.connector()
+			bb.usingPrivateAPI.Store(true)
+
+			if _, err := bb.GetChatInfo(group); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.change(bb); err != nil {
+				t.Fatal(err)
+			}
+			f.on("GET /api/v1/chat/"+group, chatWith(tc.after))
+			avatar, err := bb.GetGroupAvatar(group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.after == nil {
+				if avatar != nil {
+					t.Fatalf("expected no avatar after removal, got %+v", avatar)
+				}
+				return
+			}
+			if avatar == nil {
+				t.Fatal("expected the new photo, got none")
+			}
+			if data, err := os.ReadFile(avatar.Path); err != nil || string(data) != "new" {
+				t.Fatalf("expected the new photo, got %q, %v", data, err)
+			}
+		})
+	}
+}

@@ -263,17 +263,28 @@ func (bb *blueBubbles) SetGroupAvatar(chatID, filename string, data []byte) erro
 	if filename == "" {
 		filename = "avatar.jpg"
 	}
-	return bb.groupAdmin("set group avatar", chatID, apiRequest{
+	return bb.forgetGroupPhoto(chatID, bb.groupAdmin("set group avatar", chatID, apiRequest{
 		method: http.MethodPost,
 		path:   "/icon",
 		client: clientMedia,
 		send:   true,
 		body:   form{fileKey: "icon", fileName: filename, file: data},
-	})
+	}))
 }
 
 func (bb *blueBubbles) RemoveGroupAvatar(chatID string) error {
-	return bb.groupAdmin("remove group avatar", chatID, apiRequest{method: http.MethodDelete, path: "/icon"})
+	return bb.forgetGroupPhoto(chatID, bb.groupAdmin("remove group avatar", chatID, apiRequest{method: http.MethodDelete, path: "/icon"}))
+}
+
+// forgetGroupPhoto drops the photo GetChatInfo saw for chatID once a change
+// to it succeeded (err is nil), so GetGroupAvatar fetches the chat again.
+func (bb *blueBubbles) forgetGroupPhoto(chatID string, err error) error {
+	if err == nil {
+		bb.groupPhotoLock.Lock()
+		delete(bb.groupPhotos, chatID)
+		bb.groupPhotoLock.Unlock()
+	}
+	return err
 }
 
 func (bb *blueBubbles) LeaveGroup(chatID string) error {
