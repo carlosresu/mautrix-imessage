@@ -3,6 +3,9 @@ package bluebubbles
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +108,11 @@ func TestFitnessReplyBreadcrumbNameFallback(t *testing.T) {
 	if msg := convert[*imessage.Text](t, bb, raw); msg.Body != "+15551234567 completed a workout.\n"+fitnessReply {
 		t.Fatalf("DM without handle: %q", msg.Body)
 	}
+	// A name containing "$(" isn't mistaken for an unknown placeholder.
+	bb.contacts = []Contact{{FirstName: "$(Bob)", PhoneNumbers: []PhoneNumber{{Address: "+15551234567"}}}}
+	if msg := convert[*imessage.Text](t, bb, raw); msg.Body != "$(Bob) completed a workout.\n"+fitnessReply {
+		t.Fatalf("name with $(: %q", msg.Body)
+	}
 	raw.Chats = []Chat{{GUID: "iMessage;+;chat123"}}
 	if msg := convert[*imessage.Text](t, bb, raw); msg.Body != "Someone completed a workout.\n"+fitnessReply {
 		t.Fatalf("group without handle: %q", msg.Body)
@@ -134,6 +142,7 @@ func TestFitnessReplyBreadcrumbMissingData(t *testing.T) {
 		{"range out of bounds", withRun(marked, []int{18, 5}, fitnessWorkout), "You completed a workout.\n" + marked},
 		{"range over text", withRun(marked, []int{0, 3}, fitnessWorkout), "You completed a workout.\n" + marked},
 		{"bad range shape", withRun(marked, []int{18}, fitnessWorkout), "You completed a workout.\n" + marked},
+		{"overflowing range", withRun(marked, []int{1, math.MaxInt}, fitnessWorkout), "You completed a workout.\n" + marked},
 		{"unknown placeholder", withRun(marked, []int{18, 1}, breadcrumbPlaceholderPrefix+"Other) did a thing."), fitnessReply},
 		{"template not a string", withRun(marked, []int{18, 1}, 7), marked},
 		{"not a breadcrumb", withRun(marked, []int{18, 1}, "plain"), marked},
@@ -196,6 +205,8 @@ func TestFitnessBreadcrumbRowSuppressed(t *testing.T) {
 			{GUID: "sms-1", DateCreated: 1700000000000, Text: "plain SMS", Handle: Handle{Address: "+15551234567", Service: "SMS"}},
 		}
 		rows[0].AssociatedMessageType = "  3 "
+		// Other languages can put the placeholder later.
+		rows[1].Text = "¡" + breadcrumbReceiverPlaceholder + " obtuvo un logro!"
 		// chat.db can hold the template only in attributedBody.
 		rows[2].Text, rows[2].AttributedBody = "", AttrBodies{{String: fitnessWorkout}}
 		f.onChatMessages(fitnessSMS, reply(page(rows, 4, 4, 100, 0)))
@@ -227,7 +238,7 @@ func TestFitnessBreadcrumbRowSuppressed(t *testing.T) {
 	t.Run("other type 3 rows", func(t *testing.T) {
 		t.Parallel()
 		bb, _ := newTestConnector(t)
-		for _, text := range []string{"Option selected", "", "completed a workout. " + breadcrumbReceiverPlaceholder} {
+		for _, text := range []string{"Option selected", "", "Price: $(4.99)"} {
 			business := breadcrumbRow("business", "target", text)
 			business.Chats = []Chat{{GUID: dm}}
 			if text == "" {
@@ -245,6 +256,91 @@ func TestFitnessBreadcrumbRowSuppressed(t *testing.T) {
 		other.Chats = []Chat{{GUID: dm}}
 		if msg := convert[*imessage.Text](t, bb, other); msg.Body != fitnessWorkout {
 			t.Fatalf("untyped template %q", msg.Body)
+		}
+	})
+}
+
+// A breadcrumb row as a chat's last message doesn't make startup sync open
+// chats that hold nothing else recent, nor set the chat's service, and a chat
+// marked read is read up to the reply it points at.
+func TestFitnessBreadcrumbAsLastMessage(t *testing.T) {
+	t.Parallel()
+	const (
+		rcs     = "RCS;-;+15551234567"
+		lite    = "iMessageLite;-;+15551234567"
+		failing = "any;-;+15551234567"
+	)
+	now := time.Now()
+	crumb := breadcrumbRow("crumb", "reply-guid", fitnessWorkout)
+	crumb.DateCreated = now.UnixMilli()
+	crumb.Chats = nil
+	plain := Message{GUID: "plain", DateCreated: now.Add(-time.Hour).UnixMilli(), Text: "hi", Handle: Handle{Address: "+15551234567", Service: "RCS"}}
+
+	t.Run("startup sync", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeBB(t)
+		lastIsCrumb := func(guid string) Chat { c := crumb; return Chat{GUID: guid, LastMessage: &c} }
+		f.on("POST /api/v1/chat/query", reply(page([]Chat{
+			lastIsCrumb(fitnessSMS), lastIsCrumb(lite), lastIsCrumb(rcs), lastIsCrumb(failing),
+			{GUID: dm, LastMessage: &Message{GUID: "newest", DateCreated: crumb.DateCreated}},
+		}, 5, 5, 1000, 0)))
+		f.onChatMessages(fitnessSMS, reply(page([]Message{crumb}, 1, 1, breadcrumbScanLimit, 0)))
+		f.onChatMessages(lite, reply(page([]Message{}, 0, 0, breadcrumbScanLimit, 0)))
+		f.onChatMessages(rcs, reply(page([]Message{crumb, plain}, 2, 2, breadcrumbScanLimit, 0)))
+		f.onChatMessages(failing, fail(http.StatusInternalServerError, "boom"))
+		bb, _ := f.connector()
+		minDate := now.Add(-24 * time.Hour)
+		chats, err := bb.GetChatsWithMessagesAfter(minDate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, c := range chats {
+			got = append(got, c.ChatGUID)
+		}
+		// A failed check keeps the chat, as before.
+		if want := []string{rcs, failing, dm}; !slices.Equal(got, want) {
+			t.Fatalf("chats %v, want %v", got, want)
+		}
+		reqs := f.log("POST", "/api/v1/message/query")
+		if len(reqs) != 4 {
+			t.Fatalf("expected one scan per breadcrumb chat, got %d", len(reqs))
+		}
+		var body MessageQueryRequest
+		reqs[0].decode(t, &body)
+		if body.Limit != breadcrumbScanLimit || body.After == nil || *body.After != minDate.UnixMilli() || len(body.With) != 0 {
+			t.Fatalf("unexpected scan %+v", body)
+		}
+	})
+
+	t.Run("chat service", func(t *testing.T) {
+		t.Parallel()
+		bb, _ := newTestConnector(t)
+		c := crumb
+		if info := bb.convertBBChatToiMessageChat(Chat{GUID: dm, LastMessage: &c}); info.Service != "iMessage" {
+			t.Fatalf("service %q, want the chat's own", info.Service)
+		}
+		if info := bb.convertBBChatToiMessageChat(Chat{GUID: dm, LastMessage: &plain}); info.Service != "RCS" {
+			t.Fatalf("service %q, want the last message's", info.Service)
+		}
+	})
+
+	t.Run("read status", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeBB(t)
+		prefixed := crumb
+		prefixed.AssociatedMessageGUID = "p:0/reply-guid"
+		orphan := crumb
+		orphan.AssociatedMessageGUID = ""
+		f.on("GET /api/v1/chat/"+dm, reply(&Chat{GUID: dm, LastMessage: &crumb}))
+		f.on("GET /api/v1/chat/"+rcs, reply(&Chat{GUID: rcs, LastMessage: &prefixed}))
+		f.on("GET /api/v1/chat/"+lite, reply(&Chat{GUID: lite, LastMessage: &orphan}))
+		bb, _ := f.connector()
+		for _, tc := range []struct{ chat, want string }{{dm, "reply-guid"}, {rcs, "reply-guid"}, {lite, "crumb"}} {
+			bb.handleChatReadStatusChanged(MessageReadResponse{ChatGUID: tc.chat, Read: true})
+			if rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil); !ok || rr.ReadUpTo != tc.want {
+				t.Fatalf("%s: receipt %+v, want up to %s", tc.chat, rr, tc.want)
+			}
 		}
 	})
 }

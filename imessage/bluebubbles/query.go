@@ -128,6 +128,11 @@ func (bb *blueBubbles) chatLastMessageGUID(chatID string) (string, error) {
 	if err != nil || res.Data == nil || res.Data.LastMessage == nil {
 		return "", err
 	}
+	if lm := res.Data.LastMessage; isBreadcrumbRow(*lm) && lm.AssociatedMessageGUID != "" {
+		// The breadcrumb row isn't bridged; its reply is the newest message
+		// that is.
+		return breadcrumbReplyGUID(*lm), nil
+	}
 	return res.Data.LastMessage.GUID, nil
 }
 
@@ -261,7 +266,38 @@ func (bb *blueBubbles) GetChatsWithMessagesAfter(minDate time.Time) ([]imessage.
 		if chat.LastMessage == nil || chat.LastMessage.DateCreated/1000 < minDate.Unix() {
 			continue
 		}
+		// A Fitness breadcrumb row is linked to the chats of every service
+		// with the handle, so it is the last message of chats that may hold
+		// nothing else. Sync them only if something else is recent enough.
+		if isBreadcrumbRow(*chat.LastMessage) && !bb.hasMessagesBesidesBreadcrumbs(chat.GUID, minDate) {
+			bb.log.Debug().Str("chatGUID", chat.GUID).Msg("Skipping chat whose recent messages are only Fitness breadcrumb rows")
+			continue
+		}
 		resp = append(resp, imessage.ChatIdentifier{ChatGUID: chat.GUID, ThreadID: chat.GroupID})
 	}
 	return resp, nil
+}
+
+// breadcrumbScanLimit is how many of a chat's newest messages
+// hasMessagesBesidesBreadcrumbs looks at.
+const breadcrumbScanLimit = 25
+
+// hasMessagesBesidesBreadcrumbs reports whether chatID has a message other
+// than a Fitness breadcrumb row since minDate, among its newest
+// breadcrumbScanLimit. It reports true if it can't tell, so a chat is never
+// skipped because of a failed query.
+func (bb *blueBubbles) hasMessagesBesidesBreadcrumbs(chatID string, minDate time.Time) bool {
+	after := minDate.UnixMilli()
+	messages, err := bb.queryChatMessages(MessageQueryRequest{
+		ChatGUID: chatID,
+		Limit:    breadcrumbScanLimit,
+		With:     []MessageQueryWith{},
+		After:    &after,
+		Sort:     MessageQuerySortDesc,
+	}, false)
+	if err != nil {
+		bb.log.Warn().Err(err).Str("chatGUID", chatID).Msg("Failed to check whether a chat has messages besides Fitness breadcrumb rows")
+		return true
+	}
+	return slices.ContainsFunc(messages, func(m Message) bool { return !isBreadcrumbRow(m) })
 }

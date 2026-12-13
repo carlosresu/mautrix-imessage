@@ -353,8 +353,10 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) *imessage.ChatIn
 
 	parsed := imessage.ParseIdentifier(bbChat.GUID)
 	service := parsed.Service
-	if bbChat.LastMessage != nil && bbChat.LastMessage.Handle.Service != "" && bbChat.LastMessage.Handle.Service != "any" {
-		service = bbChat.LastMessage.Handle.Service
+	// A breadcrumb row carries one handle's service but is linked to the
+	// chats of every service, so it says nothing about this chat's.
+	if lm := bbChat.LastMessage; lm != nil && !isBreadcrumbRow(*lm) && lm.Handle.Service != "" && lm.Handle.Service != "any" {
+		service = lm.Handle.Service
 	} else if service == "any" {
 		service = ""
 	}

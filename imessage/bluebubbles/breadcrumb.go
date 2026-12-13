@@ -81,7 +81,21 @@ func isBreadcrumbRow(raw Message) bool {
 	if text == "" && len(raw.AttributedBody) > 0 {
 		text = strings.TrimSpace(raw.AttributedBody[0].String)
 	}
-	return strings.HasPrefix(text, breadcrumbPlaceholderPrefix)
+	// Contains, not HasPrefix: in other languages the placeholder can come
+	// later (e.g. Spanish "¡$(…"). The token is internal to Messages, so
+	// Business Chat rows don't carry it.
+	return strings.Contains(text, breadcrumbPlaceholderPrefix)
+}
+
+// breadcrumbReplyGUID returns the GUID of the reply breadcrumb row raw
+// points at.
+func breadcrumbReplyGUID(raw Message) string {
+	target, err := imessage.ParseTapbackTarget(raw.AssociatedMessageGUID)
+	if err != nil {
+		// An unprefixed target is the GUID of the whole message.
+		return raw.AssociatedMessageGUID
+	}
+	return target.GUID
 }
 
 // breadcrumbMarker is the breadcrumb of a reply: its template, and the UTF-16
@@ -107,7 +121,8 @@ func findBreadcrumb(raw Message) (breadcrumbMarker, bool) {
 			if len(run.Range) == 2 && body.String == raw.Text {
 				start, length := run.Range[0], run.Range[1]
 				units := utf16.Encode([]rune(raw.Text))
-				if start >= 0 && length > 0 && start+length <= len(units) && onlyMarkerUnits(units[start:start+length]) {
+				// Overflow-safe for malformed sizes.
+				if start >= 0 && length > 0 && start <= len(units) && length <= len(units)-start && onlyMarkerUnits(units[start:start+length]) {
 					marker.start, marker.end = start, start+length
 				}
 			}
@@ -155,12 +170,12 @@ func (bb *blueBubbles) textWithBreadcrumb(raw Message) string {
 // renderBreadcrumb fills in template's receiver placeholder, or reports false
 // if it has a placeholder it doesn't know (only the receiver has been seen).
 func (bb *blueBubbles) renderBreadcrumb(raw Message, template string) (string, bool) {
-	out := strings.ReplaceAll(template, breadcrumbReceiverPlaceholder, bb.breadcrumbReceiver(raw))
-	out = strings.TrimSpace(out)
-	if out == "" || strings.Contains(out, "$(") {
+	// Checked before filling in the name, which may itself contain "$(".
+	if strings.Contains(strings.ReplaceAll(template, breadcrumbReceiverPlaceholder, ""), "$(") {
 		return "", false
 	}
-	return out, true
+	out := strings.TrimSpace(strings.ReplaceAll(template, breadcrumbReceiverPlaceholder, bb.breadcrumbReceiver(raw)))
+	return out, out != ""
 }
 
 // breadcrumbReceiver names the receiver of reply raw: me ("You") when they
