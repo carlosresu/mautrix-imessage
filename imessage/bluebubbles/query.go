@@ -99,14 +99,15 @@ func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute boo
 }
 
 // historyQueryWith is the related data needed to bridge history. The handle
-// is always included. attributedBody and messageSummaryInfo are left out:
-// BlueBubbles fills in text from them either way, and the bridge reads
-// neither.
+// is always included. attributedBody carries Fitness reply breadcrumbs.
+// messageSummaryInfo is left out: BlueBubbles fills in text from it either
+// way, and the bridge doesn't read it.
 func historyQueryWith() []MessageQueryWith {
 	return []MessageQueryWith{
 		MessageQueryWithChat,
 		MessageQueryWithAttachment,
 		MessageQueryWithPayloadData,
+		MessageQueryWithAttributedBody,
 	}
 }
 
@@ -182,7 +183,7 @@ func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessag
 
 // getMessageWith is the related data getMessage asks GET
 // /api/v1/message/:guid for, by that route's names.
-const getMessageWith = "chats,attachment,payloadData"
+const getMessageWith = "chats,attachment,payloadData,attributedBody"
 
 // getMessage fetches one message with the related data needed to bridge it.
 // It queries POST /api/v1/message/query, which unlike GET

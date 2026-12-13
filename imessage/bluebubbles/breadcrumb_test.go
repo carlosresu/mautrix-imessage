@@ -1,0 +1,250 @@
+package bluebubbles
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mau.fi/mautrix-imessage/imessage"
+)
+
+const (
+	fitnessReply   = "You’re a beast! 👹"
+	fitnessWorkout = breadcrumbReceiverPlaceholder + " completed a workout."
+	fitnessSMS     = "SMS;-;+15551234567"
+)
+
+// fitnessReplyJSON is a Fitness reply as BlueBubbles serializes it: the text
+// ends in U+FFFD, which attributedBody marks with the breadcrumb template
+// (range [18,1] in UTF-16 code units).
+func fitnessReplyJSON(t *testing.T, guid string, fromMe bool, chat, template string) string {
+	t.Helper()
+	body, tmpl := mustMarshal(t, fitnessReply+"\uFFFD"), mustMarshal(t, template)
+	return fmt.Sprintf(`{"guid":%q,"text":%s,"isFromMe":%t,"dateCreated":1700000000000,`+
+		`"handle":{"address":"+15551234567","service":"iMessage"},"chats":[{"guid":%q}],`+
+		`"attributedBody":[{"string":%s,"runs":[`+
+		`{"range":[0,18],"attributes":{"__kIMMessagePartAttributeName":0}},`+
+		`{"range":[18,1],"attributes":{"__kIMBreadcrumbTextMarkerAttributeName":%s,"__kIMBreadcrumbTextOptionFlags":0,"__kIMMessagePartAttributeName":0}}]}]}`,
+		guid, body, fromMe, chat, body, tmpl)
+}
+
+func mustMarshal(t *testing.T, v any) []byte {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func decodeMessage(t *testing.T, payload string) Message {
+	t.Helper()
+	var raw Message
+	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+		t.Fatalf("decode %s: %v", payload, err)
+	}
+	return raw
+}
+
+// breadcrumbRow is the standalone row Messages stores alongside a Fitness
+// reply, linked here to the SMS chat although the reply went over iMessage.
+func breadcrumbRow(guid, replyGUID, text string) Message {
+	return Message{
+		GUID: guid, DateCreated: 1700000000500, DateRead: 1700000000600, IsFromMe: true, Text: text,
+		AssociatedMessageType: "3", AssociatedMessageGUID: replyGUID,
+		Handle: Handle{Address: "+15551234567", Service: "SMS"},
+		Chats:  []Chat{{GUID: fitnessSMS}, {GUID: dm}},
+	}
+}
+
+// A Fitness reply becomes one event: the breadcrumb, then the reply without
+// its marker.
+func TestFitnessReplyBreadcrumb(t *testing.T) {
+	t.Parallel()
+	bb, _ := newTestConnector(t)
+	bb.contacts = []Contact{{FirstName: "Brian", LastName: "Smith", DisplayName: "Brian Smith", PhoneNumbers: []PhoneNumber{{Address: "(555) 123-4567"}}}}
+	for _, tc := range []struct {
+		name     string
+		fromMe   bool
+		template string
+		want     string
+	}{
+		{"outgoing", true, fitnessWorkout, "Brian completed a workout.\n" + fitnessReply},
+		{"incoming", false, fitnessWorkout, "You completed a workout.\n" + fitnessReply},
+		{"rings", true, breadcrumbReceiverPlaceholder + " closed all three Activity rings.", "Brian closed all three Activity rings.\n" + fitnessReply},
+		{"achievement", false, breadcrumbReceiverPlaceholder + " earned an achievement.", "You earned an achievement.\n" + fitnessReply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := decodeMessage(t, fitnessReplyJSON(t, "reply-"+tc.name, tc.fromMe, dm, tc.template))
+			msg := convert[*imessage.Text](t, bb, raw)
+			if msg.Body != tc.want || msg.ChatGUID != dm {
+				t.Fatalf("body %q in %s, want %q", msg.Body, msg.ChatGUID, tc.want)
+			}
+			// An edit of the reply keeps the breadcrumb.
+			raw.DateEdited = time.Now().UnixMilli()
+			edit, err := bb.convertMessage(raw, asEdit)
+			if e, ok := edit.(*imessage.Edit); err != nil || !ok || e.Body != tc.want {
+				t.Fatalf("edit %+v, %v", edit, err)
+			}
+		})
+	}
+}
+
+// Without a contact name the breadcrumb names the address, and without an
+// address (an outgoing reply in a group) a generic stand-in.
+func TestFitnessReplyBreadcrumbNameFallback(t *testing.T) {
+	t.Parallel()
+	bb, _ := newTestConnector(t)
+	raw := decodeMessage(t, fitnessReplyJSON(t, "reply-unknown", true, dm, fitnessWorkout))
+	if msg := convert[*imessage.Text](t, bb, raw); msg.Body != "+15551234567 completed a workout.\n"+fitnessReply {
+		t.Fatalf("unknown contact: %q", msg.Body)
+	}
+	raw.Handle = Handle{}
+	if msg := convert[*imessage.Text](t, bb, raw); msg.Body != "+15551234567 completed a workout.\n"+fitnessReply {
+		t.Fatalf("DM without handle: %q", msg.Body)
+	}
+	raw.Chats = []Chat{{GUID: "iMessage;+;chat123"}}
+	if msg := convert[*imessage.Text](t, bb, raw); msg.Body != "Someone completed a workout.\n"+fitnessReply {
+		t.Fatalf("group without handle: %q", msg.Body)
+	}
+}
+
+// Missing or unexpected breadcrumb data never loses reply text, and U+FFFD
+// outside the marked range is left alone.
+func TestFitnessReplyBreadcrumbMissingData(t *testing.T) {
+	t.Parallel()
+	bb, _ := newTestConnector(t)
+	marked := fitnessReply + "\uFFFD"
+	withRun := func(text string, rng []int, template any) Message {
+		return Message{
+			GUID: "m", DateCreated: 1700000000000, Text: text, IsFromMe: false,
+			Handle: Handle{Address: "+15551234567", Service: "iMessage"}, Chats: []Chat{{GUID: dm}},
+			AttributedBody: AttrBodies{{String: text, Runs: []AttributedRun{{Range: rng, Attributes: map[string]any{breadcrumbMarkerAttribute: template}}}}},
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		raw  Message
+		want string
+	}{
+		{"no attributedBody", Message{GUID: "m", Text: marked, Chats: []Chat{{GUID: dm}}}, marked},
+		{"other U+FFFD kept", withRun("a\uFFFDb "+marked, []int{22, 1}, fitnessWorkout), "You completed a workout.\na\uFFFDb " + fitnessReply},
+		{"range out of bounds", withRun(marked, []int{18, 5}, fitnessWorkout), "You completed a workout.\n" + marked},
+		{"range over text", withRun(marked, []int{0, 3}, fitnessWorkout), "You completed a workout.\n" + marked},
+		{"bad range shape", withRun(marked, []int{18}, fitnessWorkout), "You completed a workout.\n" + marked},
+		{"unknown placeholder", withRun(marked, []int{18, 1}, breadcrumbPlaceholderPrefix+"Other) did a thing."), fitnessReply},
+		{"template not a string", withRun(marked, []int{18, 1}, 7), marked},
+		{"not a breadcrumb", withRun(marked, []int{18, 1}, "plain"), marked},
+		{"marker only", withRun("\uFFFD", []int{0, 1}, fitnessWorkout), "You completed a workout."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := convert[*imessage.Text](t, bb, tc.raw); msg.Body != tc.want {
+				t.Fatalf("body %q, want %q", msg.Body, tc.want)
+			}
+		})
+	}
+	// The body differs from the text (as after an edit): nothing is cut.
+	raw := withRun(marked, []int{18, 1}, fitnessWorkout)
+	raw.AttributedBody[0].String = "older" + marked
+	if msg := convert[*imessage.Text](t, bb, raw); msg.Body != "You completed a workout.\n"+marked {
+		t.Fatalf("mismatched body: %q", msg.Body)
+	}
+	// An attributedBody of an unexpected shape doesn't fail the message.
+	for _, body := range []string{`"opaque"`, `{"string":"x","runs":"bad"}`, `null`, `[1,2]`} {
+		raw := decodeMessage(t, `{"guid":"m","text":"hi","chats":[{"guid":"`+dm+`"}],"attributedBody":`+body+`}`)
+		if msg := convert[*imessage.Text](t, bb, raw); msg.Body != "hi" {
+			t.Fatalf("attributedBody %s: body %q", body, msg.Body)
+		}
+	}
+}
+
+// The standalone breadcrumb row isn't bridged, live or from history, and
+// reaches no portal (not even as a receipt). Other type 3 rows still are.
+func TestFitnessBreadcrumbRowSuppressed(t *testing.T) {
+	t.Parallel()
+	row := breadcrumbRow("crumb-1", "reply-1", fitnessWorkout)
+
+	t.Run("live", func(t *testing.T) {
+		t.Parallel()
+		bb, _ := newTestConnector(t)
+		for _, evt := range []string{NewMessage, MessageUpdated} {
+			if err := bb.handleEvent(evt, mustMarshal(t, row)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if evt, ok := recvEvent[imessage.Event](bb, nil); ok {
+			t.Fatalf("expected nothing queued, got %#v", evt)
+		}
+		// The reply itself still arrives, in its own chat.
+		if err := bb.handleEvent(NewMessage, json.RawMessage(fitnessReplyJSON(t, "reply-1", true, dm, fitnessWorkout))); err != nil {
+			t.Fatal(err)
+		}
+		if msg := mustRecvMessage[*imessage.Text](t, bb); msg.ChatGUID != dm || !strings.HasSuffix(msg.Body, "completed a workout.\n"+fitnessReply) {
+			t.Fatalf("reply %+v", msg)
+		}
+	})
+
+	t.Run("history", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeBB(t)
+		rows := []Message{
+			breadcrumbRow("crumb-rings", "reply-2", breadcrumbReceiverPlaceholder+" closed all three Activity rings."),
+			breadcrumbRow("crumb-award", "reply-3", " "+breadcrumbReceiverPlaceholder+" earned an achievement."),
+			row,
+			{GUID: "sms-1", DateCreated: 1700000000000, Text: "plain SMS", Handle: Handle{Address: "+15551234567", Service: "SMS"}},
+		}
+		rows[0].AssociatedMessageType = "  3 "
+		// chat.db can hold the template only in attributedBody.
+		rows[2].Text, rows[2].AttributedBody = "", AttrBodies{{String: fitnessWorkout}}
+		f.onChatMessages(fitnessSMS, reply(page(rows, 4, 4, 100, 0)))
+		bb, _ := f.connector()
+		msgs, err := bb.GetMessagesWithLimit(fitnessSMS, 50)
+		if err != nil || len(msgs) != 1 || msgs[0].Header().GUID != "sms-1" {
+			t.Fatalf("history %+v, %v", msgs, err)
+		}
+	})
+
+	t.Run("catch-up", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeBB(t)
+		now := time.Now()
+		live := row
+		live.DateCreated = now.UnixMilli()
+		live.Chats = nil
+		f.onChatMessages(fitnessSMS, reply(page([]Message{live}, 1, 1, 100, 0)))
+		bb, _ := f.connector()
+		n, err := bb.catchUpChat(Chat{GUID: fitnessSMS}, now.Add(-time.Minute), now.Add(-time.Hour))
+		if err != nil || n != 0 {
+			t.Fatalf("catch-up enqueued %d, %v", n, err)
+		}
+		if evt, ok := recvEvent[imessage.Event](bb, nil); ok {
+			t.Fatalf("expected nothing queued, got %#v", evt)
+		}
+	})
+
+	t.Run("other type 3 rows", func(t *testing.T) {
+		t.Parallel()
+		bb, _ := newTestConnector(t)
+		for _, text := range []string{"Option selected", "", "completed a workout. " + breadcrumbReceiverPlaceholder} {
+			business := breadcrumbRow("business", "target", text)
+			business.Chats = []Chat{{GUID: dm}}
+			if text == "" {
+				business.Attachments = []Attachment{{GUID: "att-x", TransferName: "x.bin"}}
+			}
+			msg, err := bb.convertMessage(business, asNew)
+			if text, ok := msg.(*imessage.Text); err != nil || !ok || text.Body != business.Text {
+				t.Fatalf("type 3 %q: %+v, %v", business.Text, msg, err)
+			}
+			imessage.RemoveTempFiles(msg)
+		}
+		// A breadcrumb template with another associated type isn't dropped.
+		other := breadcrumbRow("other", "target", fitnessWorkout)
+		other.AssociatedMessageType = ""
+		other.Chats = []Chat{{GUID: dm}}
+		if msg := convert[*imessage.Text](t, bb, other); msg.Body != fitnessWorkout {
+			t.Fatalf("untyped template %q", msg.Body)
+		}
+	})
+}

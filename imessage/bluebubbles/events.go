@@ -149,7 +149,8 @@ func (bb *blueBubbles) emitMessage(raw Message, mode convertMode) error {
 
 // emitReceiptOrDelivery reports that raw was read or, failing that, delivered.
 func (bb *blueBubbles) emitReceiptOrDelivery(raw Message) {
-	if len(raw.Chats) == 0 || raw.Chats[0].GUID == "" {
+	// A breadcrumb row isn't bridged, and its first chat may be the wrong one.
+	if len(raw.Chats) == 0 || raw.Chats[0].GUID == "" || isBreadcrumbRow(raw) {
 		return
 	}
 	chatGUID := raw.Chats[0].GUID

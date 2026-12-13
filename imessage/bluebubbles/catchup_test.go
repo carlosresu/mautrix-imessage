@@ -266,7 +266,7 @@ func TestCatchUpLastMessageLookup(t *testing.T) {
 				if !reflect.DeepEqual(body["where"], wantWhere) {
 					t.Errorf("lookup where %#v", body["where"])
 				}
-				wantWith := []any{"chat", "attachment", "payloadData"}
+				wantWith := []any{"chat", "attachment", "payloadData", "attributedBody"}
 				if body["limit"] != float64(1) || body["convertAttachments"] != false || !reflect.DeepEqual(body["with"], wantWith) {
 					t.Errorf("lookup limit %#v convertAttachments %#v with %#v", body["limit"], body["convertAttachments"], body["with"])
 				}
@@ -275,8 +275,8 @@ func TestCatchUpLastMessageLookup(t *testing.T) {
 					if len(gets) != 0 {
 						t.Errorf("expected no message GETs, got %d", len(gets))
 					}
-				} else if len(gets) != 1 || gets[0].Query.Get("with") != "chats,attachment,payloadData" {
-					t.Errorf("expected one fallback GET with chats,attachment,payloadData, got %+v", gets)
+				} else if len(gets) != 1 || gets[0].Query.Get("with") != "chats,attachment,payloadData,attributedBody" {
+					t.Errorf("expected one fallback GET with chats,attachment,payloadData,attributedBody, got %+v", gets)
 				}
 			})
 		}
@@ -388,8 +388,8 @@ func TestBackfillQueries(t *testing.T) {
 		for _, w := range body["with"].([]any) {
 			with = append(with, w.(string))
 		}
-		if !slices.Equal(with, []string{"chat", "attachment", "payloadData"}) {
-			t.Errorf("query %d: with %q, want chat, attachment and payloadData only", i, with)
+		if !slices.Equal(with, []string{"chat", "attachment", "payloadData", "attributedBody"}) {
+			t.Errorf("query %d: with %q, want chat, attachment, payloadData and attributedBody only", i, with)
 		}
 		if slices.ContainsFunc(with, func(w string) bool { return w == "chat.participants" || strings.HasPrefix(w, "message.") }) {
 			t.Errorf("query %d: with %q has participants or GET-style names", i, with)
@@ -437,8 +437,8 @@ func TestBackfillFallsBackToChatRoute(t *testing.T) {
 				t.Fatalf("expected one chat route request, got %d", len(gets))
 			}
 			q := gets[0].Query
-			if with := strings.Split(q.Get("with"), ","); !slices.Equal(with, []string{"chat", "attachment", "message.payloadData"}) {
-				t.Errorf("chat route with %q, want chat, attachment and message.payloadData only", with)
+			if with := strings.Split(q.Get("with"), ","); !slices.Equal(with, []string{"chat", "attachment", "message.payloadData", "message.attributedBody"}) {
+				t.Errorf("chat route with %q, want chat, attachment, message.payloadData and message.attributedBody only", with)
 			}
 			if q.Get("after") != "1700000000000" || q.Get("sort") != "DESC" || q.Get("limit") != "100" {
 				t.Errorf("chat route query %v", q)
