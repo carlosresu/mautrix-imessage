@@ -3,6 +3,7 @@ package bluebubbles
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"unicode/utf16"
 
@@ -98,10 +99,12 @@ func breadcrumbReplyGUID(raw Message) string {
 	return target.GUID
 }
 
-// breadcrumbMarker is the breadcrumb of a reply: its template, and the UTF-16
-// range of the marker in the reply's text.
+// breadcrumbMarker is the breadcrumb of a reply: the marker's value, and the
+// UTF-16 range of the marker in the reply's text.
 type breadcrumbMarker struct {
-	template string
+	// value is a template with breadcrumbPlaceholderPrefix, or in the older
+	// shape the reply's own text.
+	value string
 	// start and end bound the marker in the reply's text, in UTF-16 code
 	// units. end is 0 if the marker can't be located safely.
 	start, end int
@@ -111,11 +114,11 @@ type breadcrumbMarker struct {
 func findBreadcrumb(raw Message) (breadcrumbMarker, bool) {
 	for _, body := range raw.AttributedBody {
 		for _, run := range body.Runs {
-			template, _ := run.Attributes[breadcrumbMarkerAttribute].(string)
-			if !strings.Contains(template, breadcrumbPlaceholderPrefix) {
+			value, _ := run.Attributes[breadcrumbMarkerAttribute].(string)
+			if strings.TrimSpace(value) == "" {
 				continue
 			}
-			marker := breadcrumbMarker{template: template}
+			marker := breadcrumbMarker{value: value}
 			// Only a range over marker characters of this very text is
 			// removed, so no reply text is lost if the shapes differ.
 			if len(run.Range) == 2 && body.String == raw.Text {
@@ -146,17 +149,30 @@ func onlyMarkerUnits(units []uint16) bool {
 // textWithBreadcrumb returns raw's text with its breadcrumb, if it has one,
 // rendered above it: the marker is removed and "Brian completed a workout."
 // is put on its own line first. Text outside the marker is kept as is.
+//
+// In an older shape, still sent by some devices, the whole text is the
+// marker, which holds the reply itself, and only the standalone row has the
+// template. That row is looked up; without it the reply has no context line.
 func (bb *blueBubbles) textWithBreadcrumb(raw Message) string {
-	body := raw.Text
 	marker, ok := findBreadcrumb(raw)
 	if !ok {
-		return body
+		return raw.Text
 	}
+	body := raw.Text
 	if marker.end > 0 {
 		units := utf16.Encode([]rune(body))
 		body = string(utf16.Decode(append(units[:marker.start:marker.start], units[marker.end:]...)))
 	}
-	context, ok := bb.renderBreadcrumb(raw, marker.template)
+	template := marker.value
+	if !strings.Contains(template, breadcrumbPlaceholderPrefix) {
+		if marker.end == 0 || strings.TrimSpace(body) != "" {
+			// Not the older shape: leave the text alone.
+			return raw.Text
+		}
+		body = marker.value
+		template = bb.breadcrumbTemplateFor(raw.GUID)
+	}
+	context, ok := bb.renderBreadcrumb(raw, template)
 	switch {
 	case !ok:
 		return body
@@ -165,6 +181,39 @@ func (bb *blueBubbles) textWithBreadcrumb(raw Message) string {
 	default:
 		return context + "\n" + body
 	}
+}
+
+// breadcrumbTemplateFor fetches the template of the standalone breadcrumb row
+// pointing at reply guid, or "" if there is none or the lookup fails.
+func (bb *blueBubbles) breadcrumbTemplateFor(guid string) string {
+	if guid == "" {
+		return ""
+	}
+	res, err := call[[]Message](bb, apiRequest{
+		method: http.MethodPost,
+		path:   "/api/v1/message/query",
+		body: MessageQueryRequest{
+			// No chatGuid: the row may be linked to other chats than the reply.
+			Limit: 5,
+			With:  []MessageQueryWith{},
+			Sort:  MessageQuerySortDesc,
+			Where: []MessageQueryWhere{
+				{Statement: "message.associated_message_guid = :guid", Args: map[string]any{"guid": guid}},
+				{Statement: "message.associated_message_type = 3", Args: map[string]any{}},
+			},
+		},
+		quiet: true,
+	})
+	if err != nil {
+		bb.log.Debug().Err(err).Str("guid", guid).Msg("Failed to look up the Fitness breadcrumb row of a reply")
+		return ""
+	}
+	for _, m := range res.Data {
+		if isBreadcrumbRow(m) {
+			return strings.TrimSpace(m.Text)
+		}
+	}
+	return ""
 }
 
 // renderBreadcrumb fills in template's receiver placeholder, or reports false

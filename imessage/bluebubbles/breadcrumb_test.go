@@ -406,3 +406,68 @@ func TestFitnessBreadcrumbAsLastMessage(t *testing.T) {
 		}
 	})
 }
+
+// In the older shape the whole text is the marker, which holds the reply,
+// and the template is looked up on the standalone row. Without the row the
+// reply still comes through, and newer-shape replies never look it up.
+func TestFitnessReplyOlderShape(t *testing.T) {
+	t.Parallel()
+	const sock = "Knocked my 🧦 off!"
+	older := func(guid string, fromMe bool, value any) Message {
+		return Message{
+			GUID: guid, DateCreated: 1700000000000, Text: "�", IsFromMe: fromMe,
+			BalloonBundleID: "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.ActivityMessagesApp.MessagesExtension",
+			Handle:          Handle{Address: "+15551234567", Service: "iMessage"}, Chats: []Chat{{GUID: dm}},
+			AttributedBody: AttrBodies{{String: "�", Runs: []AttributedRun{{Range: []int{0, 1}, Attributes: map[string]any{
+				breadcrumbMarkerAttribute: value, "__kIMBreadcrumbTextOptionFlags": 0,
+			}}}}},
+		}
+	}
+	f := newFakeBB(t)
+	f.onBreadcrumbLookup("out", reply(page([]Message{breadcrumbRow("crumb-out", "out", fitnessWorkout)}, 1, 1, 5, 0)))
+	f.onBreadcrumbLookup("in", reply(page([]Message{
+		// Only a breadcrumb row counts.
+		{GUID: "business", AssociatedMessageType: "3", AssociatedMessageGUID: "in", Text: "Option selected"},
+		breadcrumbRow("crumb-in", "in", breadcrumbReceiverPlaceholder+" closed all three Activity rings."),
+	}, 2, 2, 5, 0)))
+	f.onBreadcrumbLookup("failing", fail(http.StatusInternalServerError, "boom"))
+	bb, _ := f.connector()
+	bb.contacts = []Contact{{FirstName: "Brian", PhoneNumbers: []PhoneNumber{{Address: "+15551234567"}}}}
+
+	for _, tc := range []struct {
+		name string
+		raw  Message
+		want string
+	}{
+		{"outgoing", older("out", true, sock), "Brian completed a workout.\n" + sock},
+		{"incoming", older("in", false, sock), "You closed all three Activity rings.\n" + sock},
+		{"no row", older("missing", true, sock), sock},
+		{"lookup fails", older("failing", true, sock), sock},
+		{"marker not a string", older("odd", true, 7), "�"},
+	} {
+		if msg := convert[*imessage.Text](t, bb, tc.raw); msg.Body != tc.want {
+			t.Errorf("%s: body %q, want %q", tc.name, msg.Body, tc.want)
+		}
+	}
+	lookups := f.log("POST", "/api/v1/message/query")
+	if len(lookups) != 4 {
+		t.Fatalf("expected a lookup per older-shape reply, got %d", len(lookups))
+	}
+	var q MessageQueryRequest
+	lookups[0].decode(t, &q)
+	if q.ChatGUID != "" || len(q.With) != 0 || len(q.Where) != 2 || q.Where[0].Args["guid"] != "out" || q.Where[1].Statement != "message.associated_message_type = 3" {
+		t.Fatalf("unexpected lookup %+v", q)
+	}
+
+	// The newer shape and a plain marker next to other text don't look up.
+	convert[*imessage.Text](t, bb, decodeMessage(t, fitnessReplyJSON(t, "newer", true, dm, fitnessWorkout)))
+	plain := older("plain", true, sock)
+	plain.Text, plain.AttributedBody[0].String = "hi �", "hi �"
+	plain.AttributedBody[0].Runs[0].Range = []int{3, 1}
+	if msg := convert[*imessage.Text](t, bb, plain); msg.Body != "hi �" {
+		t.Fatalf("plain marker beside text: %q", msg.Body)
+	}
+	if n := len(f.log("POST", "/api/v1/message/query")); n != 4 {
+		t.Fatalf("expected no further lookups, got %d", n-4)
+	}
+}
