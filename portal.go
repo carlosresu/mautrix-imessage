@@ -209,8 +209,7 @@ func (portal *Portal) reIDLocked(newGUID string, paused bool) reIDOutcome {
 	delete(br.portalsByGUID, oldGUID)
 	portal.GUID = newGUID
 	portal.Identifier = imessage.ParseIdentifier(newGUID)
-	portal.zlog = br.ZLog.With().Str("portal_guid", newGUID).Logger()
-	portal.log = maulogadapt.ZeroAsMau(&portal.zlog)
+	portal.zlog, portal.log = portalLoggers(br, newGUID)
 	br.portalsByGUID[newGUID] = portal
 	if portal.IsPrivateChat() {
 		// Scope old-GUID aliasing to Sequoia "any;-;" migrations so other re-IDs
@@ -408,11 +407,19 @@ func (br *IMBridge) loadDBPortal(txn dbutil.Execable, dbPortal *database.Portal,
 	return portal
 }
 
+// portalLoggers returns a portal's loggers for guid. The maulogger wraps its
+// own copy of the zerolog logger rather than pointing at portal.zlog, so a
+// goroutine holding a copy of it doesn't race reID replacing portal.zlog (#63).
+func portalLoggers(br *IMBridge, guid string) (zerolog.Logger, log.Logger) {
+	zlog := br.ZLog.With().Str("portal_guid", guid).Logger()
+	wrapped := zlog
+	return zlog, maulogadapt.ZeroAsMau(&wrapped)
+}
+
 func (br *IMBridge) NewPortal(dbPortal *database.Portal) *Portal {
 	portal := &Portal{
 		Portal: dbPortal,
 		bridge: br,
-		zlog:   br.ZLog.With().Str("portal_guid", dbPortal.GUID).Logger(),
 
 		Identifier:     imessage.ParseIdentifier(dbPortal.GUID),
 		Events:         make(chan imessage.Event, 100),
@@ -421,7 +428,7 @@ func (br *IMBridge) NewPortal(dbPortal *database.Portal) *Portal {
 		stop:           make(chan struct{}),
 		loopDone:       make(chan struct{}),
 	}
-	portal.log = maulogadapt.ZeroAsMau(&portal.zlog)
+	portal.zlog, portal.log = portalLoggers(br, dbPortal.GUID)
 	if portal.Identifier.Service == "any" && br.DB != nil && br.DB.KV != nil {
 		if savedSvc := br.DB.KV.Get(database.KVPortalServicePrefix + dbPortal.GUID); savedSvc != "" && savedSvc != "any" {
 			portal.lastSeenService = savedSvc
@@ -1081,7 +1088,8 @@ func (portal *Portal) HandleiMessageSendMessageStatus(msgStatus *imessage.SendMe
 			ReportedBy: status.MsgReportedByBridge,
 		})
 		if p := portal.GetDMPuppet(); p != nil {
-			go portal.sendSuccessMessageStatus(eventID, []id.UserID{p.MXID})
+			send := portal.successMessageStatus(eventID, []id.UserID{p.MXID})
+			go send()
 		}
 	case "sent":
 		portal.sendSuccessCheckpoint(eventID)
@@ -1727,12 +1735,15 @@ func (portal *Portal) sendSuccessCheckpoint(eventID id.EventID) {
 		Status:     status.MsgStatusSuccess,
 		ReportedBy: status.MsgReportedByBridge,
 	}
+	// Decide here rather than in the goroutine: a re-ID may rewrite the
+	// portal's identity once this event is handled (#63).
+	fakeDelivered := (portal.Identifier.IsGroup || portal.effectiveService() == "SMS") && portal.bridge.IM.Capabilities().PrivateAPI
 	go func() {
 		portal.bridge.SendRawMessageCheckpoint(&checkpoint)
-		if (portal.Identifier.IsGroup || portal.effectiveService() == "SMS") && portal.bridge.IM.Capabilities().PrivateAPI {
+		if fakeDelivered {
 			portal.bridge.SendRawMessageCheckpoint(&status.MessageCheckpoint{
 				EventID:    eventID,
-				RoomID:     portal.MXID,
+				RoomID:     checkpoint.RoomID,
 				Step:       status.MsgStepRemote,
 				Timestamp:  jsontime.UnixMilliNow(),
 				Status:     status.MsgStatusDelivered,
@@ -1742,12 +1753,16 @@ func (portal *Portal) sendSuccessCheckpoint(eventID id.EventID) {
 		}
 	}()
 
-	portal.sendSuccessMessageStatus(eventID, []id.UserID{})
+	portal.successMessageStatus(eventID, []id.UserID{})()
 }
 
-func (portal *Portal) sendSuccessMessageStatus(eventID id.EventID, deliveredTo []id.UserID) {
+// successMessageStatus builds the success status event for eventID and
+// returns a function that sends it. Everything it needs from the portal is
+// read up front, so the sender can run in a goroutine without racing a re-ID
+// (#63).
+func (portal *Portal) successMessageStatus(eventID id.EventID, deliveredTo []id.UserID) (send func()) {
 	if !portal.bridge.Config.Bridge.MessageStatusEvents {
-		return
+		return func() {}
 	}
 
 	mainContent := &event.BeeperMessageStatusEventContent{
@@ -1772,9 +1787,12 @@ func (portal *Portal) sendSuccessMessageStatus(eventID id.EventID, deliveredTo [
 	if !portal.Encrypted {
 		statusIntent = portal.MainIntent()
 	}
-	_, err := statusIntent.SendMessageEvent(portal.MXID, event.BeeperMessageStatus, content)
-	if err != nil {
-		portal.log.Warnln("Failed to send message send status event:", err)
+	roomID, log := portal.MXID, portal.log
+	return func() {
+		_, err := statusIntent.SendMessageEvent(roomID, event.BeeperMessageStatus, content)
+		if err != nil {
+			log.Warnln("Failed to send message send status event:", err)
+		}
 	}
 }
 

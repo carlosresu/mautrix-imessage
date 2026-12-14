@@ -635,3 +635,43 @@ func TestReIDWithBusyLoop(t *testing.T) {
 		t.Fatal("expected the loop still running")
 	}
 }
+
+// Message statuses hand work to goroutines that can outlive the event. Those
+// must not read the portal's identity, or they race the next re-ID (#63).
+// Run under -race.
+func TestReIDAfterMessageStatusGoroutines(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		guids  [2]string
+		status string
+	}{
+		// The fake group delivered checkpoint is decided in a goroutine.
+		"sent in a group": {[2]string{"iMessage;+;chat-a", "iMessage;+;chat-b"}, "sent"},
+		// A DM's delivered status event is built and sent in a goroutine.
+		"delivered in a DM": {[2]string{"iMessage;-;+15559200001", "SMS;-;+15559200001"}, "delivered"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const room = id.RoomID("!statuses:example.com")
+			br, _, hs := newTestBridge(t, withStatusEvents)
+			portal := seedPortal(t, br, tc.guids[0], room)
+			seedMessage(br, portal, "msg-1", 0, "$msg-1")
+			// A failed status send logs once the request returns, long after
+			// the event that started it.
+			statusSends := on("send", event.BeeperMessageStatus.Type)
+			hs.fail(statusSends, http.StatusInternalServerError, "M_UNKNOWN")
+			for i := 0; i < 20; i++ {
+				evt := &imessage.SendMessageStatus{GUID: "msg-1", ChatGUID: portal.GUID, Status: tc.status}
+				if ok, _ := portal.enqueue(evt, time.Second); !ok {
+					t.Fatal("failed to queue the status")
+				}
+				flushPortalLoop(t, portal)
+				if !portal.reID(tc.guids[(i+1)%2]) {
+					t.Fatalf("re-ID %d failed", i)
+				}
+			}
+			waitUntil(t, func() bool { return hs.count(statusSends) >= 20 }, "a status send for every status")
+		})
+	}
+}
