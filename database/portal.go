@@ -177,10 +177,9 @@ func (portal *Portal) Update(txn dbutil.Execable) {
 	}
 }
 
-func (portal *Portal) ReID(newGUID string) error {
-	return portal.ReIDExec(nil, newGUID)
-}
-
+// ReIDExec moves the stored row to newGUID. It leaves portal.GUID alone: the
+// caller sets it once the change is committed, so a rolled-back transaction
+// never shows the new GUID to concurrent readers.
 func (portal *Portal) ReIDExec(txn dbutil.Execable, newGUID string) error {
 	if txn == nil {
 		txn = portal.db
@@ -188,10 +187,8 @@ func (portal *Portal) ReIDExec(txn dbutil.Execable, newGUID string) error {
 	_, err := txn.Exec("UPDATE portal SET guid=$1 WHERE guid=$2", newGUID, portal.GUID)
 	if err != nil {
 		portal.log.Warnfln("Failed to re-id %s: %v", portal.GUID, err)
-		return err
 	}
-	portal.GUID = newGUID
-	return nil
+	return err
 }
 
 func (portal *Portal) Delete() {

@@ -390,13 +390,10 @@ func TestThreadIDMergeRollbackSkipsEvent(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// The loop stays parked until after the second merge: reID rewrites
-			// fields the loop reads after each event.
-			resume := pausePortalLoop(t, portal)
-			defer resume()
 			deliver(br, 1)
-			if queued := len(portal.Events); hs.count(on("createRoom")) != 0 || bridged()+queued != 0 {
-				t.Fatalf("expected the event skipped, got %d rooms created, %d events bridged and %d queued", hs.count(on("createRoom")), bridged(), queued)
+			flushPortalLoop(t, portal)
+			if hs.count(on("createRoom")) != 0 || bridged() != 0 {
+				t.Fatalf("expected the event skipped, got %d rooms created and %d events bridged", hs.count(on("createRoom")), bridged())
 			}
 			if portal.GUID != oldGUID || br.GetPortalByMXID(room) != portal || br.DB.Portal.GetByGUID(oldGUID) == nil {
 				t.Fatalf("expected the existing portal intact under %s, got %q", oldGUID, portal.GUID)
@@ -406,7 +403,6 @@ func TestThreadIDMergeRollbackSkipsEvent(t *testing.T) {
 				t.Fatal(err)
 			}
 			deliver(br, 2)
-			resume()
 			waitUntil(t, func() bool { return bridged() > 0 }, "the retried event")
 			if hs.count(on("createRoom")) != 0 || bridged() != 1 {
 				t.Fatalf("expected the retry bridged into the existing room, got %d rooms created and %d events bridged", hs.count(on("createRoom")), bridged())
@@ -469,5 +465,173 @@ func TestChatEventsForUnknownChatCreateNoPortal(t *testing.T) {
 	}
 	if n := hs.count(on("typing")); n != 1 {
 		t.Fatalf("expected typing only in the known room, got %d", n)
+	}
+}
+
+// lookupCompletes reports whether an unrelated portal lookup finishes while
+// a reID is stuck in a Matrix request.
+func lookupCompletes(t *testing.T, br *IMBridge, guid string, want *Portal) {
+	t.Helper()
+	got := make(chan *Portal, 1)
+	go func() { got <- br.GetPortalByGUIDIfExists(guid) }()
+	select {
+	case p := <-got:
+		if p != want {
+			t.Fatalf("lookup of %s returned %p, want %p", guid, p, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("lookup of %s blocked while reID waited on the homeserver", guid)
+	}
+}
+
+// startReID runs reID in the background and returns its result channel.
+func startReID(portal *Portal, newGUID string) <-chan bool {
+	done := make(chan bool, 1)
+	go func() { done <- portal.reID(newGUID) }()
+	return done
+}
+
+func waitReID(t *testing.T, done <-chan bool) bool {
+	t.Helper()
+	select {
+	case ok := <-done:
+		return ok
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reID")
+		return false
+	}
+}
+
+// A stalled bridge info update after a re-ID must not hold the bridge-wide
+// portal lock (#49).
+func TestReIDBridgeInfoUpdateDoesNotBlockLookups(t *testing.T) {
+	t.Parallel()
+	const oldGUID, newGUID, otherGUID, room = "iMessage;+;chat-old", "iMessage;+;chat-new", "iMessage;-;+15559000001", id.RoomID("!group:example.com")
+	br, _, hs := newTestBridge(t)
+	portal := seedPortal(t, br, oldGUID, room)
+	other := seedPortal(t, br, otherGUID, "!other:example.com")
+	entered, release := hs.gate(func(r hsRequest) bool { return on("state", "m.bridge")(r) && r.Room == room && isPut(r) })
+
+	done := startReID(portal, newGUID)
+	waitClosed(t, entered, "the bridge info update")
+	lookupCompletes(t, br, otherGUID, other)
+	lookupCompletes(t, br, newGUID, portal)
+	release()
+
+	if !waitReID(t, done) {
+		t.Fatal("expected the re-ID to succeed")
+	}
+	if info := hs.state(room, "m.bridge", portal.getBridgeInfoStateKey()); info == nil || info["channel"].(map[string]any)["fi.mau.imessage.guid"] != newGUID {
+		t.Fatalf("expected bridge info for %s, got %v", newGUID, info)
+	}
+}
+
+// Leaving and cleaning up the room of a portal a re-ID retires must not hold
+// the bridge-wide portal lock either (#49).
+func TestReIDRetiredRoomCleanupDoesNotBlockLookups(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		retiredGUID, survivorGUID string
+		gated                     func(hsRequest) bool
+	}{
+		// A DM's cleanup is a single leave by the contact's ghost.
+		"dm leave": {"iMessage;-;alice@example.com", "iMessage;-;+15559100001", on("leave")},
+		// A group's cleanup starts by listing the room's members.
+		"group cleanup": {"iMessage;+;chat-retired", "iMessage;+;chat-survivor", on("joined_members")},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const retiredRoom, survivorRoom = id.RoomID("!retired:example.com"), id.RoomID("!survivor:example.com")
+			const otherGUID = "iMessage;-;+15559100002"
+			br, _, hs := newTestBridge(t)
+			retired := seedPortal(t, br, tc.retiredGUID, retiredRoom)
+			survivor := seedPortal(t, br, tc.survivorGUID, survivorRoom)
+			other := seedPortal(t, br, otherGUID, "!other:example.com")
+			entered, release := hs.gate(func(r hsRequest) bool { return tc.gated(r) && r.Room == retiredRoom })
+
+			done := startReID(retired, tc.survivorGUID)
+			waitClosed(t, entered, "the retired room cleanup")
+			lookupCompletes(t, br, otherGUID, other)
+			lookupCompletes(t, br, tc.survivorGUID, survivor)
+			lookupCompletes(t, br, tc.retiredGUID, nil)
+			release()
+
+			if waitReID(t, done) {
+				t.Fatal("expected the re-ID to retire the portal")
+			}
+			waitClosed(t, retired.loopDone, "the retired portal's loop")
+			if n := hs.count(on("leave"), succeeded, func(r hsRequest) bool { return r.Room == retiredRoom }); n == 0 {
+				t.Fatal("expected the retired room left")
+			}
+			if n := hs.count(on("leave"), func(r hsRequest) bool { return r.Room == survivorRoom }); n != 0 {
+				t.Fatalf("expected the surviving room untouched, got %d leaves", n)
+			}
+			if br.GetPortalByMXID(survivorRoom) != survivor || !loopRunning(survivor) || br.DB.Portal.GetByGUID(tc.retiredGUID) != nil {
+				t.Fatal("expected only the surviving portal left")
+			}
+		})
+	}
+}
+
+// reID rewrites GUID, Identifier and the logger while the portal's loop is
+// busy handling events that read them. Run under -race (#63).
+func TestReIDWithBusyLoop(t *testing.T) {
+	t.Parallel()
+	const guidA, guidB, room = "iMessage;+;chat-a", "iMessage;+;chat-b", id.RoomID("!group:example.com")
+	br, _, _ := newTestBridge(t)
+	portal := seedPortal(t, br, guidA, room)
+
+	stop := make(chan struct{})
+	var feeder sync.WaitGroup
+	var handled atomic.Int64
+	feeder.Add(1)
+	go func() {
+		defer feeder.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// A receipt from someone other than the chat is only logged. It
+			// must not touch the database: the connection pool's lock would
+			// order the loop after reID and hide the race from the detector.
+			evt := &imessage.ReadReceipt{SenderGUID: "someone-else", ChatGUID: guidA, ReadUpTo: fmt.Sprintf("msg-%d", i)}
+			if ok, _ := portal.enqueue(evt, time.Second); ok {
+				handled.Add(1)
+			}
+			// Keep the loop busy without starving parallel tests at -cpu 1.
+			time.Sleep(50 * time.Microsecond)
+		}
+	}()
+	waitUntil(t, func() bool { return handled.Load() > 10 }, "the loop to get busy")
+
+	for i := 0; i < 20; i++ {
+		from, to := guidA, guidB
+		if i%2 == 1 {
+			from, to = guidB, guidA
+		}
+		if !portal.reID(to) {
+			t.Fatalf("re-ID %d (%s->%s) failed", i, from, to)
+		}
+	}
+	if _, err := br.DB.Exec(`CREATE TRIGGER block_portal_reid BEFORE UPDATE OF guid ON portal BEGIN SELECT RAISE(ABORT, 'simulated failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if portal.reID(guidB) {
+			t.Fatal("expected the re-ID to roll back")
+		}
+	}
+	close(stop)
+	feeder.Wait()
+	flushPortalLoop(t, portal)
+
+	if portal.GUID != guidA || portal.Identifier.String() != guidA || br.GetPortalByGUIDIfExists(guidA) != portal || br.GetPortalByGUIDIfExists(guidB) != nil {
+		t.Fatalf("expected the portal back at %s, got %q", guidA, portal.GUID)
+	}
+	if !loopRunning(portal) {
+		t.Fatal("expected the loop still running")
 	}
 }

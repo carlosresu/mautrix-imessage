@@ -92,19 +92,74 @@ func (br *IMBridge) GetMessagesSince(chatGUID string, since time.Time) (out []st
 	return br.DB.Message.GetIDsSince(chatGUID, since)
 }
 
+type reIDOutcome int
+
+const (
+	reIDUnchanged  reIDOutcome = iota // already at the new GUID
+	reIDMoved                         // moved to the new GUID
+	reIDRetired                       // dropped in favor of the portal that has the new GUID
+	reIDFailed                        // database error, nothing changed
+	reIDNeedsPause                    // would move, but the loop isn't paused yet
+)
+
 // reID moves the portal to newGUID and reports whether it still exists under
 // it. If a portal with a room already holds newGUID, this one is deleted
 // instead and its queued messages are forwarded there.
+//
+// The cache and database change under br.portalsLock, but Matrix requests run
+// after it is released so a slow homeserver doesn't block every portal lookup
+// (#49). Moving rewrites GUID, Identifier and the loggers, which the portal's
+// loop and backfill read without locks, so that happens with both parked
+// (#63). The loop is parked before br.portalsLock is taken, because the event
+// it is finishing may need that lock.
 func (portal *Portal) reID(newGUID string) bool {
+	// br.portalsLock isn't held throughout any more, so this keeps two re-IDs
+	// of the portal from interleaving: one rewriting its identity while the
+	// other publishes bridge info from it.
+	portal.reIDLock.Lock()
+	defer portal.reIDLock.Unlock()
+	outcome := portal.reIDLocked(newGUID, false)
+	if outcome == reIDNeedsPause {
+		portal.pauseLoop(true)
+		// Something may have claimed newGUID in between, so decide again.
+		outcome = portal.reIDLocked(newGUID, true)
+		portal.resumeLoop()
+	}
+	switch outcome {
+	case reIDRetired:
+		portal.cleanupRetiredRoom()
+		return false
+	case reIDMoved:
+		if len(portal.MXID) > 0 {
+			// Sync may rename the room in the background (applyMeta), which
+			// holds roomCreateLock while it writes the name (#42).
+			portal.roomCreateLock.Lock()
+			portal.UpdateBridgeInfo()
+			portal.roomCreateLock.Unlock()
+		}
+		portal.log.Debugln("Chat ID changed successfully")
+		return true
+	case reIDUnchanged:
+		return true
+	case reIDFailed, reIDNeedsPause:
+		return false
+	}
+	return false
+}
+
+// reIDLocked is the part of reID that runs under br.portalsLock. It only
+// changes the portal's identity when paused is set; otherwise it returns
+// reIDNeedsPause instead.
+func (portal *Portal) reIDLocked(newGUID string, paused bool) reIDOutcome {
 	br := portal.bridge
 	br.portalsLock.Lock()
 	defer br.portalsLock.Unlock()
 	if portal.GUID == newGUID {
-		return true
+		return reIDUnchanged
 	}
 	newPortal := br.maybeGetPortalByGUID(nil, newGUID, false)
 	if newPortal == portal {
-		return true
+		return reIDUnchanged
 	}
 	var replaceEmptyPortal *Portal
 	if newPortal != nil {
@@ -112,16 +167,15 @@ func (portal *Portal) reID(newGUID string) bool {
 			br.Log.Warnfln("Got chat ID change %s->%s, but portal with new ID already exists. Nuking old portal and not changing ID", portal.GUID, newGUID)
 			portal.stopLoopInto(newPortal)
 			portal.unlockedDelete()
-			if dpIntent := portal.bridge.user.getDoublePuppetIntent(); len(portal.MXID) > 0 && dpIntent != nil {
-				if _, err := dpIntent.LeaveRoom(portal.MXID); err != nil {
-					portal.log.Warnfln("Failed to leave %s with double puppet: %v", portal.MXID, err)
-				}
-			}
-			portal.Cleanup(false)
-			return false
+			return reIDRetired
+		}
+		if !paused {
+			return reIDNeedsPause
 		}
 		br.Log.Infofln("Got chat ID change %s->%s. Portal with new ID already exists, but it doesn't have a room. Nuking new portal row before changing ID", portal.GUID, newGUID)
 		replaceEmptyPortal = newPortal
+	} else if !paused {
+		return reIDNeedsPause
 	}
 
 	portal.log.Infoln("Changing chat ID to", newGUID)
@@ -131,32 +185,33 @@ func (portal *Portal) reID(newGUID string) bool {
 		txn, err := br.DB.Begin()
 		if err != nil {
 			portal.log.Warnfln("Aborting chat ID change %s->%s: failed to begin transaction: %v", oldGUID, newGUID, err)
-			return false
+			return reIDFailed
 		}
 		if err := replaceEmptyPortal.DeleteExec(txn); err != nil {
 			_ = txn.Rollback()
 			portal.log.Warnfln("Aborting chat ID change %s->%s: failed to delete empty target row: %v", oldGUID, newGUID, err)
-			return false
+			return reIDFailed
 		}
 		if err := portal.ReIDExec(txn, newGUID); err != nil {
 			_ = txn.Rollback()
 			portal.log.Warnfln("Aborting chat ID change %s->%s due to database error: %v", oldGUID, newGUID, err)
-			return false
+			return reIDFailed
 		}
 		if err := txn.Commit(); err != nil {
-			portal.GUID = oldGUID
 			portal.log.Warnfln("Aborting chat ID change %s->%s: failed to commit transaction: %v", oldGUID, newGUID, err)
-			return false
+			return reIDFailed
 		}
 		replaceEmptyPortal.unlockedRemoveFromCacheAndStop()
-	} else if err := portal.ReID(newGUID); err != nil {
+	} else if err := portal.ReIDExec(nil, newGUID); err != nil {
 		portal.log.Warnfln("Aborting chat ID change %s->%s due to database error: %v", oldGUID, newGUID, err)
-		return false
+		return reIDFailed
 	}
 	delete(br.portalsByGUID, oldGUID)
-	portal.Identifier = imessage.ParseIdentifier(portal.GUID)
-	portal.log = portal.bridge.Log.Sub(fmt.Sprintf("Portal/%s", portal.GUID))
-	br.portalsByGUID[portal.GUID] = portal
+	portal.GUID = newGUID
+	portal.Identifier = imessage.ParseIdentifier(newGUID)
+	portal.zlog = br.ZLog.With().Str("portal_guid", newGUID).Logger()
+	portal.log = maulogadapt.ZeroAsMau(&portal.zlog)
+	br.portalsByGUID[newGUID] = portal
 	if portal.IsPrivateChat() {
 		// Scope old-GUID aliasing to Sequoia "any;-;" migrations so other re-IDs
 		// don't leave stale aliases behind,
@@ -164,18 +219,18 @@ func (portal *Portal) reID(newGUID string) bool {
 		keepOldAlias := portal.Identifier.Service == "any"
 		if br.DB != nil && br.DB.MergedChat != nil {
 			if keepOldAlias {
-				br.DB.MergedChat.Set(nil, portal.GUID, portal.GUID, oldGUID)
+				br.DB.MergedChat.Set(nil, newGUID, newGUID, oldGUID)
 			} else {
-				br.DB.MergedChat.Set(nil, portal.GUID, portal.GUID)
+				br.DB.MergedChat.Set(nil, newGUID, newGUID)
 				br.DB.MergedChat.Remove(oldGUID)
 			}
 		}
 		if keepOldAlias {
 			br.portalsByGUID[oldGUID] = portal
-			portal.addSecondaryGUIDs([]string{portal.GUID, oldGUID})
+			portal.addSecondaryGUIDs([]string{newGUID, oldGUID})
 		} else {
 			portal.removeSecondaryGUID(oldGUID)
-			portal.addSecondaryGUIDs([]string{portal.GUID})
+			portal.addSecondaryGUIDs([]string{newGUID})
 		}
 	}
 	if portal.Identifier.Service == "any" && oldService != "" && oldService != "any" {
@@ -184,14 +239,25 @@ func (portal *Portal) reID(newGUID string) bool {
 		portal.serviceLoaded = true
 		portal.serviceLock.Unlock()
 		if br.DB != nil && br.DB.KV != nil {
-			br.DB.KV.Set(database.KVPortalServicePrefix+portal.GUID, oldService)
+			br.DB.KV.Set(database.KVPortalServicePrefix+newGUID, oldService)
 		}
 	}
-	if len(portal.MXID) > 0 {
-		portal.UpdateBridgeInfo()
+	return reIDMoved
+}
+
+// cleanupRetiredRoom leaves the room of a portal reID dropped. The portal is
+// already out of the caches and its row is gone, but it keeps its MXID and
+// identity, which nothing changes any more.
+func (portal *Portal) cleanupRetiredRoom() {
+	if len(portal.MXID) == 0 {
+		return
 	}
-	portal.log.Debugln("Chat ID changed successfully")
-	return true
+	if dpIntent := portal.bridge.user.getDoublePuppetIntent(); dpIntent != nil {
+		if _, err := dpIntent.LeaveRoom(portal.MXID); err != nil {
+			portal.log.Warnfln("Failed to leave %s with double puppet: %v", portal.MXID, err)
+		}
+	}
+	portal.Cleanup(false)
 }
 
 // pauseLoop takes backfillLock and parks handleMessageLoop between events
@@ -400,7 +466,9 @@ type Portal struct {
 	stopOnce       sync.Once
 	loopDone       chan struct{}
 
-	roomCreateLock   sync.Mutex
+	roomCreateLock sync.Mutex
+	// reIDLock serializes reID calls. Take it before any other portal lock.
+	reIDLock         sync.Mutex
 	messageDedup     map[string]SentMessage
 	messageDedupLock sync.Mutex
 	Identifier       imessage.Identifier
