@@ -65,9 +65,13 @@ func (imh *iMessageHandler) Start() {
 
 const PortalBufferTimeout = 10 * time.Second
 
-func (imh *iMessageHandler) updateChatGUIDByThreadID(portal *Portal, threadID string) *Portal {
+// updateChatGUIDByThreadID returns the portal an event for portal's GUID should
+// go to, merging an existing room for the same group thread into that GUID. It
+// returns false if the event should be skipped because the merge rolled back;
+// the next event retries it.
+func (imh *iMessageHandler) updateChatGUIDByThreadID(portal *Portal, threadID string) (*Portal, bool) {
 	if len(portal.MXID) > 0 || !portal.Identifier.IsGroup || threadID == "" {
-		return portal
+		return portal, true
 	}
 	existingByThreadID := imh.bridge.FindPortalsByThreadID(threadID)
 	if len(existingByThreadID) > 1 {
@@ -76,12 +80,25 @@ func (imh *iMessageHandler) updateChatGUIDByThreadID(portal *Portal, threadID st
 		// no need to log, this is just an ordinary new group
 	} else if existingByThreadID[0].MXID != "" {
 		imh.log.Infofln("Found existing portal %s for thread ID %s, merging %s into it", existingByThreadID[0].GUID, threadID, portal.GUID)
-		existingByThreadID[0].reID(portal.GUID)
-		return existingByThreadID[0]
+		return imh.mergeThreadPortal(existingByThreadID[0], portal.GUID)
 	} else {
 		imh.log.Infofln("Found existing portal %s for thread ID %s, but it doesn't have a room", existingByThreadID[0].GUID, threadID, portal.GUID)
 	}
-	return portal
+	return portal, true
+}
+
+// mergeThreadPortal moves existing to newGUID. If reID rolled back, it returns
+// false; if a room for newGUID won the race and existing was retired instead,
+// it returns that room's portal.
+func (imh *iMessageHandler) mergeThreadPortal(existing *Portal, newGUID string) (*Portal, bool) {
+	if existing.reID(newGUID) {
+		return existing, true
+	}
+	if survivor := imh.bridge.GetPortalByGUIDIfExists(newGUID); survivor != nil && survivor.MXID != "" {
+		return survivor, true
+	}
+	imh.log.Errorfln("Failed to merge portal %s into %s, skipping event", existing.GUID, newGUID)
+	return nil, false
 }
 
 func (imh *iMessageHandler) HandleMessage(msg imessage.Message) {
@@ -91,7 +108,11 @@ func (imh *iMessageHandler) HandleMessage(msg imessage.Message) {
 func (imh *iMessageHandler) handleMessage(msg imessage.Message, retried bool) {
 	header := msg.Header()
 	imh.log.Debugfln("Received incoming %T %s in %s (%s)", msg, header.GUID, header.ChatGUID, header.ThreadID)
-	portal := imh.updateChatGUIDByThreadID(imh.bridge.GetPortalByGUID(header.ChatGUID), header.ThreadID)
+	portal, ok := imh.updateChatGUIDByThreadID(imh.bridge.GetPortalByGUID(header.ChatGUID), header.ThreadID)
+	if !ok {
+		imh.dropMessage(msg)
+		return
+	}
 	if len(portal.MXID) == 0 && !portal.Identifier.IsGroup && portal.Identifier.Service == "any" {
 		if bound := imh.bridge.bindExistingDMPortal(header.ChatGUID, header.Service); bound != nil {
 			portal = bound
@@ -221,7 +242,10 @@ func (imh *iMessageHandler) HandleTypingNotification(notif *imessage.TypingNotif
 
 func (imh *iMessageHandler) HandleChat(chat *imessage.ChatInfo) {
 	portal := imh.bridge.GetPortalByGUID(chat.String())
-	portal = imh.updateChatGUIDByThreadID(portal, chat.ThreadID)
+	portal, ok := imh.updateChatGUIDByThreadID(portal, chat.ThreadID)
+	if !ok {
+		return
+	}
 	if len(portal.MXID) > 0 {
 		portal.log.Infoln("Syncing Matrix room to handle chat command")
 		portal.SyncWithInfo(chat)
