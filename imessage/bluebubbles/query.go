@@ -136,13 +136,45 @@ func (bb *blueBubbles) chatLastMessageGUID(chatID string) (string, error) {
 	return res.Data.LastMessage.GUID, nil
 }
 
+// preferQueriedChat returns raw with the chat it was queried in as its
+// first chat, which convertHeader routes by. BlueBubbles doesn't document
+// the order of a message's chats, and a message can be linked to several
+// (such as SMS and iMessage chats with the same person). The whole matching
+// entry is used, so the chat GUID and group ID agree. If queried isn't
+// listed, the first chat is kept; if none is, queried is used.
+//
+// A message listed in several chats is logged, so cross-portal duplicates
+// can be found if they occur. Fitness breadcrumb rows aren't: they are
+// linked to every chat with the handle and aren't bridged.
+func (bb *blueBubbles) preferQueriedChat(raw Message, queried Chat) Message {
+	if len(raw.Chats) == 0 {
+		raw.Chats = []Chat{{GUID: queried.GUID, GroupID: queried.GroupID}}
+		return raw
+	}
+	i := max(slices.IndexFunc(raw.Chats, func(c Chat) bool { return c.GUID == queried.GUID }), 0)
+	if len(raw.Chats) > 1 && !isBreadcrumbRow(raw) {
+		listed := make([]string, len(raw.Chats))
+		for j, c := range raw.Chats {
+			listed[j] = c.GUID
+		}
+		bb.log.Debug().Str("guid", raw.GUID).Strs("listedChats", listed).Str("queriedChat", queried.GUID).
+			Str("chosenChat", raw.Chats[i].GUID).Msg("Message is linked to several chats")
+	}
+	if i > 0 {
+		// A new slice: raw.Chats may be shared with the caller's copy.
+		chats := make([]Chat, 0, len(raw.Chats))
+		chats = append(chats, raw.Chats[i])
+		chats = append(chats, raw.Chats[:i]...)
+		raw.Chats = append(chats, raw.Chats[i+1:]...)
+	}
+	return raw
+}
+
 // convertChatQueryMessages converts newest-first query results to oldest-first messages.
 func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Message) []imessage.Message {
 	resp := make([]imessage.Message, 0, len(messages))
 	for _, msg := range messages {
-		if len(msg.Chats) == 0 {
-			msg.Chats = []Chat{{GUID: chatID}}
-		}
+		msg = bb.preferQueriedChat(msg, Chat{GUID: chatID})
 		converted, err := bb.convertMessage(msg, asNew)
 		if errors.Is(err, errNotBridged) {
 			bb.log.Debug().Err(err).Str("guid", msg.GUID).Msg("Not bridging message")
