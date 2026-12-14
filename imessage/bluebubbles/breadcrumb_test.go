@@ -455,7 +455,8 @@ func TestFitnessReplyOlderShape(t *testing.T) {
 	}
 	var q MessageQueryRequest
 	lookups[0].decode(t, &q)
-	if q.ChatGUID != "" || len(q.With) != 0 || len(q.Where) != 2 || q.Where[0].Args["guid"] != "out" || q.Where[1].Statement != "message.associated_message_type = 3" {
+	if q.ChatGUID != "" || len(q.With) != 0 || len(q.Where) != 2 || q.Where[0].Statement != breadcrumbLookupStatement ||
+		q.Where[0].Args["guid"] != "out" || q.Where[0].Args["partGuid"] != "p:0/out" || q.Where[0].Args["bpGuid"] != "bp:out" || q.Where[1].Statement != "message.associated_message_type = 3" {
 		t.Fatalf("unexpected lookup %+v", q)
 	}
 

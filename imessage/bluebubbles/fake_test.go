@@ -252,7 +252,7 @@ func (f *fakeBB) serveMessageQuery(req *bbRequest) (int, any) {
 		guid, _ := query.Where[0].Args["guid"].(string)
 		key = "MESSAGE " + guid
 	}
-	if query.ChatGUID == "" && len(query.Where) > 0 && query.Where[0].Statement == "message.associated_message_guid = :guid" {
+	if query.ChatGUID == "" && len(query.Where) > 0 && query.Where[0].Statement == breadcrumbLookupStatement {
 		guid, _ := query.Where[0].Args["guid"].(string)
 		key = "CRUMB " + guid
 	}

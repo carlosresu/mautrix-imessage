@@ -153,6 +153,9 @@ func onlyMarkerUnits(units []uint16) bool {
 // In an older shape, still sent by some devices, the whole text is the
 // marker, which holds the reply itself, and only the standalone row has the
 // template. That row is looked up; without it the reply has no context line.
+// Messages nearly always writes the row first (54 of 55 replies on one host;
+// the other row came 82 ms later), so a miss on a live reply isn't retried,
+// which would stall the websocket reader or need a later edit.
 func (bb *blueBubbles) textWithBreadcrumb(raw Message) string {
 	marker, ok := findBreadcrumb(raw)
 	if !ok {
@@ -183,6 +186,9 @@ func (bb *blueBubbles) textWithBreadcrumb(raw Message) string {
 	}
 }
 
+// breadcrumbLookupStatement matches rows pointing at a reply.
+const breadcrumbLookupStatement = "message.associated_message_guid IN (:guid, :partGuid, :bpGuid)"
+
 // breadcrumbTemplateFor fetches the template of the standalone breadcrumb row
 // pointing at reply guid, or "" if there is none or the lookup fails.
 func (bb *blueBubbles) breadcrumbTemplateFor(guid string) string {
@@ -198,7 +204,9 @@ func (bb *blueBubbles) breadcrumbTemplateFor(guid string) string {
 			With:  []MessageQueryWith{},
 			Sort:  MessageQuerySortDesc,
 			Where: []MessageQueryWhere{
-				{Statement: "message.associated_message_guid = :guid", Args: map[string]any{"guid": guid}},
+				// Every form breadcrumbReplyGUID reads, though only the bare
+				// GUID has been seen.
+				{Statement: breadcrumbLookupStatement, Args: map[string]any{"guid": guid, "partGuid": "p:0/" + guid, "bpGuid": "bp:" + guid}},
 				{Statement: "message.associated_message_type = 3", Args: map[string]any{}},
 			},
 		},
