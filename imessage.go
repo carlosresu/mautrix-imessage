@@ -82,7 +82,7 @@ func (imh *iMessageHandler) updateChatGUIDByThreadID(portal *Portal, threadID st
 		imh.log.Infofln("Found existing portal %s for thread ID %s, merging %s into it", existingByThreadID[0].GUID, threadID, portal.GUID)
 		return imh.mergeThreadPortal(existingByThreadID[0], portal.GUID)
 	} else {
-		imh.log.Infofln("Found existing portal %s for thread ID %s, but it doesn't have a room", existingByThreadID[0].GUID, threadID, portal.GUID)
+		imh.log.Infofln("Found existing portal %s for thread ID %s, but it doesn't have a room", existingByThreadID[0].GUID, threadID)
 	}
 	return portal, true
 }
