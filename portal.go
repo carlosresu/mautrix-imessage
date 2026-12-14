@@ -194,6 +194,34 @@ func (portal *Portal) reID(newGUID string) bool {
 	return true
 }
 
+// pauseLoop takes backfillLock and parks handleMessageLoop between events
+// until resumeLoop. With wait it blocks until the loop is parked or has
+// exited; without, it only parks a loop that is idle right now. Don't hold
+// br.portalsLock while waiting: the event the loop is finishing may need it.
+func (portal *Portal) pauseLoop(wait bool) {
+	portal.backfillLock.Lock()
+	resume := make(chan struct{})
+	portal.loopResume = resume
+	if wait {
+		select {
+		case portal.loopPause <- resume:
+		case <-portal.loopDone:
+		}
+	} else {
+		select {
+		case portal.loopPause <- resume:
+		default:
+		}
+	}
+}
+
+// resumeLoop releases the loop parked by pauseLoop.
+func (portal *Portal) resumeLoop() {
+	close(portal.loopResume)
+	portal.loopResume = nil
+	portal.backfillLock.Unlock()
+}
+
 // bindExistingDMPortal reuses an existing Matrix DM room across Sequoia "any;-;"
 // and concrete service ("iMessage;-;", "RCS;-;", "SMS;-;") GUIDs, persisting the
 // binding in SQLite so both inbound messages and outbound replies share the same
@@ -323,7 +351,7 @@ func (br *IMBridge) NewPortal(dbPortal *database.Portal) *Portal {
 		Identifier:     imessage.ParseIdentifier(dbPortal.GUID),
 		Events:         make(chan imessage.Event, 100),
 		MatrixMessages: make(chan *event.Event, 100),
-		backfillStart:  make(chan struct{}),
+		loopPause:      make(chan chan struct{}),
 		stop:           make(chan struct{}),
 		loopDone:       make(chan struct{}),
 	}
@@ -358,9 +386,12 @@ type Portal struct {
 
 	Events         chan imessage.Event
 	MatrixMessages chan *event.Event
-	backfillStart  chan struct{}
-	backfillWait   sync.WaitGroup
-	backfillLock   sync.Mutex
+	// loopPause hands the loop a channel to wait on until it is closed.
+	// backfillLock is held while it is paused, and loopResume is the channel
+	// it waits on then.
+	loopPause    chan chan struct{}
+	loopResume   chan struct{}
+	backfillLock sync.Mutex
 
 	sendMu         sync.RWMutex
 	stopped        atomic.Bool
@@ -932,10 +963,10 @@ func (portal *Portal) handleMessageLoop() {
 			case *imessage.TypingNotification, *imessage.ChatInfo:
 				thing = "unexpected event"
 			}
-		case <-portal.backfillStart:
-			thing = "backfill lock"
+		case resume := <-portal.loopPause:
+			thing = "loop pause"
 			start = time.Now()
-			portal.backfillWait.Wait()
+			<-resume
 		case evt := <-portal.MatrixMessages:
 			start = time.Now()
 			switch evt.Type {
