@@ -133,14 +133,14 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		if err := bb.context().Err(); err != nil {
 			return enqueued, err
 		}
-		if len(raw.Chats) == 0 {
-			raw.Chats = []Chat{{GUID: chatID, GroupID: chat.GroupID}}
-		}
 		_, seen := seenGUIDs[raw.GUID]
 		mode, replay := bb.catchUpMode(raw, sinceMs, seen)
 		if !replay {
 			continue
 		}
+		// After the skip, so lookback messages that aren't replayed aren't
+		// logged on every reconnect.
+		raw = bb.preferQueriedChat(raw, chat)
 		msg, convErr := bb.convertMessage(raw, mode)
 		if convErr != nil {
 			bb.log.Debug().Err(convErr).Str("guid", raw.GUID).Str("chatGUID", chatID).Msg("Not replaying catch-up message")
@@ -160,6 +160,7 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 // catchUpCandidates orders rawMessages (newest first) oldest first, so replies
 // and tapbacks follow their targets. It prepends the chat's last message if
 // that predates the query but was edited or retracted during the disconnect.
+// catchUpChat picks each candidate's chat with preferQueriedChat.
 func (bb *blueBubbles) catchUpCandidates(chat Chat, rawMessages []Message, sinceMs int64) []Message {
 	candidates := make([]Message, 0, len(rawMessages)+1)
 	seen := make(map[string]struct{}, len(rawMessages)+1)
@@ -169,9 +170,6 @@ func (bb *blueBubbles) catchUpCandidates(chat Chat, rawMessages []Message, since
 		last := *lm
 		if full, err := bb.getMessage(lm.GUID); err == nil && full.GUID != "" {
 			last = *full
-		}
-		if len(last.Chats) == 0 {
-			last.Chats = []Chat{{GUID: chat.GUID, GroupID: chat.GroupID}}
 		}
 		candidates = append(candidates, last)
 		seen[last.GUID] = struct{}{}
