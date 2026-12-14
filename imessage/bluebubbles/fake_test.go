@@ -234,9 +234,16 @@ func (f *fakeBB) onMessageLookup(guid string, h bbRoute) {
 	f.on("MESSAGE "+guid, h)
 }
 
+// onBreadcrumbLookup answers the lookup of the breadcrumb row pointing at
+// reply guid with h.
+func (f *fakeBB) onBreadcrumbLookup(guid string, h bbRoute) {
+	f.on("CRUMB "+guid, h)
+}
+
 // serveMessageQuery dispatches POST /api/v1/message/query by its chatGuid to
-// the route set with onChatMessages, or a chatless lookup by message GUID to
-// the route set with onMessageLookup. Other queries find no messages.
+// the route set with onChatMessages, a chatless lookup by message GUID to
+// the route set with onMessageLookup, or a breadcrumb row lookup to the route
+// set with onBreadcrumbLookup. Other queries find no messages.
 func (f *fakeBB) serveMessageQuery(req *bbRequest) (int, any) {
 	var query MessageQueryRequest
 	req.decode(f.t, &query)
@@ -244,6 +251,10 @@ func (f *fakeBB) serveMessageQuery(req *bbRequest) (int, any) {
 	if query.ChatGUID == "" && len(query.Where) == 1 && query.Where[0].Statement == "message.guid = :guid" {
 		guid, _ := query.Where[0].Args["guid"].(string)
 		key = "MESSAGE " + guid
+	}
+	if query.ChatGUID == "" && len(query.Where) > 0 && query.Where[0].Statement == breadcrumbLookupStatement {
+		guid, _ := query.Where[0].Args["guid"].(string)
+		key = "CRUMB " + guid
 	}
 	f.mu.Lock()
 	h, ok := f.routes[key]

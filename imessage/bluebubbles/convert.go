@@ -95,6 +95,10 @@ func isEmptyEditedMessage(raw Message) bool {
 // convertMessage converts raw into the kind of message it is. It returns
 // errNotBridged for messages the bridge skips.
 func (bb *blueBubbles) convertMessage(raw Message, mode convertMode) (imessage.Message, error) {
+	// Checked before the header: the row's first chat may be the wrong one.
+	if isBreadcrumbRow(raw) {
+		return nil, fmt.Errorf("%w: Fitness breadcrumb row of %s", errNotBridged, raw.AssociatedMessageGUID)
+	}
 	header, err := bb.convertHeader(raw)
 	if err != nil {
 		return nil, err
@@ -207,7 +211,7 @@ func (bb *blueBubbles) convertAvatarChange(raw Message, header imessage.MessageH
 
 // convertContent converts the text, attachments and rich link of raw.
 func (bb *blueBubbles) convertContent(raw Message, download bool) imessage.MessageContent {
-	content := imessage.MessageContent{Body: raw.Text, Subject: raw.Subject}
+	content := imessage.MessageContent{Body: bb.textWithBreadcrumb(raw), Subject: raw.Subject}
 	attachments := bb.convertAttachments(raw.Attachments, download)
 	if parsed := parseRichLinkPayload(raw); parsed != nil {
 		content.RichLink = parsed.richLink
@@ -349,8 +353,10 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) *imessage.ChatIn
 
 	parsed := imessage.ParseIdentifier(bbChat.GUID)
 	service := parsed.Service
-	if bbChat.LastMessage != nil && bbChat.LastMessage.Handle.Service != "" && bbChat.LastMessage.Handle.Service != "any" {
-		service = bbChat.LastMessage.Handle.Service
+	// A breadcrumb row carries one handle's service but is linked to the
+	// chats of every service, so it says nothing about this chat's.
+	if lm := bbChat.LastMessage; lm != nil && !isBreadcrumbRow(*lm) && lm.Handle.Service != "" && lm.Handle.Service != "any" {
+		service = lm.Handle.Service
 	} else if service == "any" {
 		service = ""
 	}

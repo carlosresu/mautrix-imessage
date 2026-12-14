@@ -86,6 +86,8 @@ const (
 	MessageQueryWithChat        MessageQueryWith = "chat"
 	MessageQueryWithAttachment  MessageQueryWith = "attachment"
 	MessageQueryWithPayloadData MessageQueryWith = "payloadData"
+	// MessageQueryWithAttributedBody carries Fitness reply breadcrumbs.
+	MessageQueryWithAttributedBody MessageQueryWith = "attributedBody"
 )
 
 // MessageQueryWhere is a SQL condition for POST /api/v1/message/query, with
@@ -165,6 +167,7 @@ type Message struct {
 	AssociatedMessageGUID  string       `json:"associatedMessageGuid,omitempty"`
 	AssociatedMessageType  FlexString   `json:"associatedMessageType,omitempty"`
 	AssociatedMessageEmoji string       `json:"associatedMessageEmoji,omitempty"`
+	AttributedBody         AttrBodies   `json:"attributedBody,omitempty"`
 	Attachments            []Attachment `json:"attachments,omitempty"`
 	BalloonBundleID        any          `json:"balloonBundleId,omitempty"`
 	Chats                  []Chat       `json:"chats,omitempty"`

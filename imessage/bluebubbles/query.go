@@ -99,14 +99,15 @@ func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute boo
 }
 
 // historyQueryWith is the related data needed to bridge history. The handle
-// is always included. attributedBody and messageSummaryInfo are left out:
-// BlueBubbles fills in text from them either way, and the bridge reads
-// neither.
+// is always included. attributedBody carries Fitness reply breadcrumbs.
+// messageSummaryInfo is left out: BlueBubbles fills in text from it either
+// way, and the bridge doesn't read it.
 func historyQueryWith() []MessageQueryWith {
 	return []MessageQueryWith{
 		MessageQueryWithChat,
 		MessageQueryWithAttachment,
 		MessageQueryWithPayloadData,
+		MessageQueryWithAttributedBody,
 	}
 }
 
@@ -126,6 +127,11 @@ func (bb *blueBubbles) chatLastMessageGUID(chatID string) (string, error) {
 	})
 	if err != nil || res.Data == nil || res.Data.LastMessage == nil {
 		return "", err
+	}
+	if lm := res.Data.LastMessage; isBreadcrumbRow(*lm) && lm.AssociatedMessageGUID != "" {
+		// The breadcrumb row isn't bridged; its reply is the newest message
+		// that is.
+		return breadcrumbReplyGUID(*lm), nil
 	}
 	return res.Data.LastMessage.GUID, nil
 }
@@ -182,7 +188,7 @@ func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessag
 
 // getMessageWith is the related data getMessage asks GET
 // /api/v1/message/:guid for, by that route's names.
-const getMessageWith = "chats,attachment,payloadData"
+const getMessageWith = "chats,attachment,payloadData,attributedBody"
 
 // getMessage fetches one message with the related data needed to bridge it.
 // It queries POST /api/v1/message/query, which unlike GET
@@ -260,7 +266,56 @@ func (bb *blueBubbles) GetChatsWithMessagesAfter(minDate time.Time) ([]imessage.
 		if chat.LastMessage == nil || chat.LastMessage.DateCreated/1000 < minDate.Unix() {
 			continue
 		}
+		// A Fitness breadcrumb row is linked to the chats of every service
+		// with the handle, so it is the last message of chats that may hold
+		// nothing else. Sync them only if something else is recent enough.
+		if isBreadcrumbRow(*chat.LastMessage) && !bb.hasMessagesBesidesBreadcrumbs(chat.GUID, minDate) {
+			bb.log.Debug().Str("chatGUID", chat.GUID).Msg("Skipping chat whose recent messages are only Fitness breadcrumb rows")
+			continue
+		}
 		resp = append(resp, imessage.ChatIdentifier{ChatGUID: chat.GUID, ThreadID: chat.GroupID})
 	}
 	return resp, nil
+}
+
+// breadcrumbScanLimit is the size of the first page
+// hasMessagesBesidesBreadcrumbs fetches. A chat's newest message besides
+// breadcrumb rows is nearly always on it; later pages are full size.
+const breadcrumbScanLimit = 25
+
+// breadcrumbScanMaxPages bounds hasMessagesBesidesBreadcrumbs, in case a
+// server ignores the offset and keeps answering with full pages.
+const breadcrumbScanMaxPages = 20
+
+// hasMessagesBesidesBreadcrumbs reports whether chatID has a message other
+// than a Fitness breadcrumb row since minDate. It pages through the messages
+// since minDate, newest first, until it finds one or runs out. It reports
+// true if it can't tell (a failed query, or breadcrumbScanMaxPages pages of
+// breadcrumb rows), so a chat is never skipped without knowing.
+func (bb *blueBubbles) hasMessagesBesidesBreadcrumbs(chatID string, minDate time.Time) bool {
+	after := minDate.UnixMilli()
+	query := MessageQueryRequest{
+		ChatGUID: chatID,
+		Limit:    breadcrumbScanLimit,
+		With:     []MessageQueryWith{},
+		After:    &after,
+		Sort:     MessageQuerySortDesc,
+	}
+	for range breadcrumbScanMaxPages {
+		messages, err := bb.queryChatMessages(query, false)
+		if err != nil {
+			bb.log.Warn().Err(err).Str("chatGUID", chatID).Msg("Failed to check whether a chat has messages besides Fitness breadcrumb rows")
+			return true
+		}
+		if slices.ContainsFunc(messages, func(m Message) bool { return !isBreadcrumbRow(m) }) {
+			return true
+		}
+		if len(messages) < query.Limit {
+			return false
+		}
+		query.Offset += len(messages)
+		query.Limit = maxQueryPage
+	}
+	bb.log.Warn().Str("chatGUID", chatID).Msg("Gave up checking whether a chat has messages besides Fitness breadcrumb rows")
+	return true
 }
