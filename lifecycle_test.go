@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -355,6 +356,95 @@ func TestGroupGUIDChangeKeepsRoomByThreadID(t *testing.T) {
 	br.GetPortalByMXID(room).HandleMatrixMessage(matrixText("$out-1", room, "reply"))
 	if sent := sentOf[SentText](im); len(sent) != 1 || sent[0].Chat != newGUID {
 		t.Fatalf("expected the reply sent to %s, got %+v", newGUID, sent)
+	}
+}
+
+// When the database refuses the thread-ID merge, the event for the new GUID is
+// skipped: nothing goes into the existing room under the stale GUID and no
+// second room is created. The next event retries the merge, lands in the
+// existing room and moves the portal, so a reply targets the new GUID.
+func TestThreadIDMergeRollbackSkipsEvent(t *testing.T) {
+	t.Parallel()
+	const oldGUID, newGUID, threadID, room = "iMessage;+;chat-old", "iMessage;+;chat-new", "thread-1", id.RoomID("!group:example.com")
+	deliveries := map[string]func(br *IMBridge, n int){
+		"handleMessage": func(br *IMBridge, n int) {
+			msg := incomingText(newGUID, fmt.Sprintf("in-%d", n), "+15557000001", "after the GUID change")
+			msg.ThreadID = threadID
+			br.IMHandler.handleMessage(msg, false)
+		},
+		"HandleChat": func(br *IMBridge, n int) {
+			br.IMHandler.HandleChat(&imessage.ChatInfo{Identifier: imessage.ParseIdentifier(newGUID), DisplayName: fmt.Sprintf("Renamed %d", n), ThreadID: threadID})
+		},
+	}
+	for name, deliver := range deliveries {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			br, im, hs := newTestBridge(t)
+			portal := seedPortal(t, br, oldGUID, room)
+			portal.ThreadID = threadID
+			portal.Update(nil)
+			bridged := func() int {
+				return len(hs.events(room, "m.room.message")) + hs.count(on("state", "m.room.name"), func(r hsRequest) bool { return r.Method != http.MethodGet })
+			}
+			if _, err := br.DB.Exec(`CREATE TRIGGER block_portal_reid BEFORE UPDATE OF guid ON portal BEGIN SELECT RAISE(ABORT, 'simulated failure'); END`); err != nil {
+				t.Fatal(err)
+			}
+
+			// The loop stays parked until after the second merge: reID rewrites
+			// fields the loop reads after each event.
+			resume := pausePortalLoop(t, portal)
+			defer resume()
+			deliver(br, 1)
+			if queued := len(portal.Events); hs.count(on("createRoom")) != 0 || bridged()+queued != 0 {
+				t.Fatalf("expected the event skipped, got %d rooms created, %d events bridged and %d queued", hs.count(on("createRoom")), bridged(), queued)
+			}
+			if portal.GUID != oldGUID || br.GetPortalByMXID(room) != portal || br.DB.Portal.GetByGUID(oldGUID) == nil {
+				t.Fatalf("expected the existing portal intact under %s, got %q", oldGUID, portal.GUID)
+			}
+
+			if _, err := br.DB.Exec(`DROP TRIGGER block_portal_reid`); err != nil {
+				t.Fatal(err)
+			}
+			deliver(br, 2)
+			resume()
+			waitUntil(t, func() bool { return bridged() > 0 }, "the retried event")
+			if hs.count(on("createRoom")) != 0 || bridged() != 1 {
+				t.Fatalf("expected the retry bridged into the existing room, got %d rooms created and %d events bridged", hs.count(on("createRoom")), bridged())
+			}
+			if portal.GUID != newGUID || br.GetPortalByGUID(newGUID) != portal {
+				t.Fatalf("expected the portal moved to %s, got %q", newGUID, portal.GUID)
+			}
+			br.GetPortalByMXID(room).HandleMatrixMessage(matrixText("$out-1", room, "reply"))
+			if sent := sentOf[SentText](im); len(sent) != 1 || sent[0].Chat != newGUID {
+				t.Fatalf("expected the reply sent to %s, got %+v", newGUID, sent)
+			}
+		})
+	}
+}
+
+// If a room was created for the new GUID after updateChatGUIDByThreadID saw it
+// roomless, reID retires the thread's old portal instead of moving it. The
+// event must then go to the surviving portal, not the retired one.
+func TestThreadIDMergeRoutesToSurvivingPortal(t *testing.T) {
+	t.Parallel()
+	const oldGUID, newGUID, threadID = "iMessage;+;chat-old", "iMessage;+;chat-new", "thread-1"
+	br, _, _ := newTestBridge(t)
+	retired := seedPortal(t, br, oldGUID, "!old:example.com")
+	retired.ThreadID = threadID
+	retired.Update(nil)
+	survivor := seedPortal(t, br, newGUID, "!new:example.com")
+	// stale is the caller's view of the new GUID from before its room existed.
+	row := br.DB.Portal.New()
+	row.GUID = newGUID
+	stale := br.NewPortal(row)
+	t.Cleanup(func() { stale.stopLoopInto(nil) })
+
+	got, ok := br.IMHandler.updateChatGUIDByThreadID(stale, threadID)
+	if !ok || got != survivor {
+		t.Fatalf("expected the surviving portal %s, got %p (ok %v)", survivor.GUID, got, ok)
+	}
+	if br.DB.Portal.GetByGUID(oldGUID) != nil {
+		t.Fatal("expected the old portal retired")
 	}
 }
 
