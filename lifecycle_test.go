@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
@@ -674,4 +676,97 @@ func TestReIDAfterMessageStatusGoroutines(t *testing.T) {
 			waitUntil(t, func() bool { return hs.count(statusSends) >= 20 }, "a status send for every status")
 		})
 	}
+}
+
+// A portal that was retired, deleted or replaced as an empty target can't be
+// re-IDed afterwards. reID waits for the pause without br.portalsLock, so
+// this can happen between its decision and the move.
+func TestReIDOfStoppedPortalFails(t *testing.T) {
+	t.Parallel()
+	t.Run("retired", func(t *testing.T) {
+		t.Parallel()
+		const retiredRoom = id.RoomID("!retired:example.com")
+		br, _, hs := newTestBridge(t)
+		retired := seedPortal(t, br, "iMessage;+;chat-retired", retiredRoom)
+		survivor := seedPortal(t, br, "iMessage;+;chat-survivor", "!survivor:example.com")
+		if retired.reID(survivor.GUID) {
+			t.Fatal("expected the first re-ID to retire the portal")
+		}
+		leaves := hs.count(on("leave"), func(r hsRequest) bool { return r.Room == retiredRoom })
+		for _, guid := range []string{"iMessage;+;chat-elsewhere", survivor.GUID, retired.GUID} {
+			if retired.reID(guid) {
+				t.Fatalf("expected re-ID of the retired portal to %s to fail", guid)
+			}
+		}
+		if n := hs.count(on("leave"), func(r hsRequest) bool { return r.Room == retiredRoom }); n != leaves {
+			t.Fatalf("expected the retired room cleaned up once, got %d more leaves", n-leaves)
+		}
+		if br.GetPortalByGUIDIfExists("iMessage;+;chat-elsewhere") != nil || br.GetPortalByGUIDIfExists(survivor.GUID) != survivor {
+			t.Fatal("expected the retired portal kept out of the cache")
+		}
+	})
+	t.Run("deleted while paused", func(t *testing.T) {
+		t.Parallel()
+		br, _, _ := newTestBridge(t)
+		portal := seedPortal(t, br, "iMessage;+;chat-deleted", "!deleted:example.com")
+		portal.Delete()
+		waitClosed(t, portal.loopDone, "the deleted portal's loop")
+		// What reID does once pauseLoop returns because the loop exited.
+		if got := portal.reIDLocked("iMessage;+;chat-new", true); got != reIDFailed {
+			t.Fatalf("expected the move refused, got %v", got)
+		}
+		if br.GetPortalByGUIDIfExists("iMessage;+;chat-new") != nil || br.DB.Portal.GetByGUID("iMessage;+;chat-new") != nil {
+			t.Fatal("expected the deleted portal kept out of the cache and database")
+		}
+	})
+	t.Run("replaced as an empty target", func(t *testing.T) {
+		t.Parallel()
+		const guidX, guidY, room = "SMS;-;+15559300001", "RCS;-;+15559300001", id.RoomID("!dm:example.com")
+		br, _, _ := newTestBridge(t)
+		empty := br.GetPortalByGUID(guidX)
+		withRoom := seedPortal(t, br, "iMessage;-;+15559300001", room)
+		// empty's own reID got past its first decision and waits for the pause
+		// while withRoom moves onto its GUID and replaces it.
+		if got := empty.reIDLocked(guidY, false); got != reIDNeedsPause {
+			t.Fatalf("expected the first decision to ask for a pause, got %v", got)
+		}
+		if !withRoom.reID(guidX) {
+			t.Fatal("expected the portal with a room to replace the empty one")
+		}
+		waitClosed(t, empty.loopDone, "the replaced portal's loop")
+		if got := empty.reIDLocked(guidY, true); got != reIDFailed {
+			t.Fatalf("expected the replaced portal's move refused, got %v", got)
+		}
+		if br.GetPortalByGUIDIfExists(guidX) != withRoom || br.GetPortalByGUIDIfExists(guidY) != nil {
+			t.Fatal("expected the replacement to keep its GUID")
+		}
+		if row := br.DB.Portal.GetByGUID(guidX); row == nil || row.MXID != room {
+			t.Fatalf("expected the replacement's row under %s, got %+v", guidX, row)
+		}
+	})
+}
+
+// A failed async upload logs after the event that started it has been
+// handled, so it must not read the portal's logger, which a re-ID replaces
+// (#63). Run under -race.
+func TestReIDDuringAsyncUpload(t *testing.T) {
+	t.Parallel()
+	br, _, hs := newTestBridge(t, func(cfg *config.Config) { cfg.Homeserver.AsyncMedia = true })
+	// Without a room, reID makes no Matrix requests of its own.
+	portal := br.GetPortalByGUID("iMessage;+;chat-upload-a")
+	failedUploads := func() int {
+		return hs.count(on("upload"), func(r hsRequest) bool { return r.Status >= 500 })
+	}
+	hs.fail(on("upload"), http.StatusInternalServerError, "M_UNKNOWN")
+
+	if _, err := portal.uploadMedia(br.Bot, mautrix.ReqUploadMedia{ContentBytes: []byte("data"), ContentType: "text/plain"}, "msg-1"); err != nil {
+		t.Fatal(err)
+	}
+	if !portal.reID("iMessage;+;chat-upload-b") {
+		t.Fatal("expected the re-ID to succeed")
+	}
+	// Sleep rather than poll the homeserver: polling it, or any other I/O,
+	// would order the re-ID before the upload's log line for the detector.
+	time.Sleep(50 * time.Millisecond)
+	waitUntil(t, func() bool { return failedUploads() == 1 }, "the failed upload")
 }

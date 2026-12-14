@@ -154,6 +154,13 @@ func (portal *Portal) reIDLocked(newGUID string, paused bool) reIDOutcome {
 	br := portal.bridge
 	br.portalsLock.Lock()
 	defer br.portalsLock.Unlock()
+	// The portal may have been retired or deleted while reID waited for the
+	// lock or the pause. Every such path stops it under br.portalsLock, and
+	// moving it now would put a portal without a row back in the cache, maybe
+	// evicting whatever took over its GUID.
+	if portal.stopped.Load() {
+		return reIDFailed
+	}
 	if portal.GUID == newGUID {
 		return reIDUnchanged
 	}
@@ -1626,13 +1633,15 @@ func (portal *Portal) uploadMedia(intent *appservice.IntentAPI, req mautrix.ReqU
 	}
 	req.MXC = created.ContentURI
 	req.UnstableUploadURL = created.UnstableUploadURL
+	// The upload can outlive the event, and reID replaces portal.log (#63).
+	log := portal.log
 	go func() {
 		err := user.retryAsDoublePuppet(intent, "uploading attachment", func(intent *appservice.IntentAPI) error {
 			_, err := intent.UploadMedia(req)
 			return err
 		})
 		if err != nil {
-			portal.log.Errorfln("Async upload of attachment in %s to %s failed: %v", msgGUID, req.MXC, err)
+			log.Errorfln("Async upload of attachment in %s to %s failed: %v", msgGUID, req.MXC, err)
 		}
 	}()
 	return created.ContentURI, nil
