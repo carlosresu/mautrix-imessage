@@ -313,6 +313,68 @@ func TestFitnessBreadcrumbAsLastMessage(t *testing.T) {
 		}
 	})
 
+	t.Run("startup sync pages", func(t *testing.T) {
+		t.Parallel()
+		const (
+			hidden = "iMessage;-;+15550000001"
+			only   = "iMessage;-;+15550000002"
+			stuck  = "iMessage;-;+15550000003"
+		)
+		crumbs := func(n int) []Message {
+			out := make([]Message, n)
+			for i := range out {
+				out[i] = crumb
+				out[i].GUID = fmt.Sprintf("crumb-%d", i)
+			}
+			return out
+		}
+		// paged answers each query with its page of msgs, as BlueBubbles does.
+		paged := func(msgs []Message) bbRoute {
+			return func(req *bbRequest) (int, any) {
+				var q MessageQueryRequest
+				req.decode(t, &q)
+				start := min(q.Offset, len(msgs))
+				end := min(start+q.Limit, len(msgs))
+				return http.StatusOK, page(msgs[start:end], int64(end-start), int64(len(msgs)), int64(q.Limit), int64(q.Offset))
+			}
+		}
+		f := newFakeBB(t)
+		lastIsCrumb := func(guid string) Chat { c := crumb; return Chat{GUID: guid, LastMessage: &c} }
+		f.on("POST /api/v1/chat/query", reply(page([]Chat{lastIsCrumb(hidden), lastIsCrumb(only), lastIsCrumb(stuck)}, 3, 3, 1000, 0)))
+		// A message besides breadcrumb rows on the second page still counts.
+		f.onChatMessages(hidden, paged(append(crumbs(breadcrumbScanLimit), plain)))
+		f.onChatMessages(only, paged(crumbs(breadcrumbScanLimit+5)))
+		// A server ignoring the offset and limit keeps the chat after a
+		// bounded scan.
+		f.onChatMessages(stuck, reply(page(crumbs(maxQueryPage), maxQueryPage, 10*maxQueryPage, maxQueryPage, 0)))
+		bb, _ := f.connector()
+		chats, err := bb.GetChatsWithMessagesAfter(now.Add(-24 * time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, c := range chats {
+			got = append(got, c.ChatGUID)
+		}
+		if want := []string{hidden, stuck}; !slices.Equal(got, want) {
+			t.Fatalf("chats %v, want %v", got, want)
+		}
+		scans := map[string][]MessageQueryRequest{}
+		for _, req := range f.log("POST", "/api/v1/message/query") {
+			var q MessageQueryRequest
+			req.decode(t, &q)
+			scans[q.ChatGUID] = append(scans[q.ChatGUID], q)
+		}
+		for _, chat := range []string{hidden, only} {
+			if q := scans[chat]; len(q) != 2 || q[0].Offset != 0 || q[0].Limit != breadcrumbScanLimit || q[1].Offset != breadcrumbScanLimit || q[1].Limit != maxQueryPage {
+				t.Fatalf("%s: scans %+v", chat, q)
+			}
+		}
+		if n := len(scans[stuck]); n != breadcrumbScanMaxPages {
+			t.Fatalf("stuck chat scanned %d pages, want %d", n, breadcrumbScanMaxPages)
+		}
+	})
+
 	t.Run("chat service", func(t *testing.T) {
 		t.Parallel()
 		bb, _ := newTestConnector(t)

@@ -278,26 +278,44 @@ func (bb *blueBubbles) GetChatsWithMessagesAfter(minDate time.Time) ([]imessage.
 	return resp, nil
 }
 
-// breadcrumbScanLimit is how many of a chat's newest messages
-// hasMessagesBesidesBreadcrumbs looks at.
+// breadcrumbScanLimit is the size of the first page
+// hasMessagesBesidesBreadcrumbs fetches. A chat's newest message besides
+// breadcrumb rows is nearly always on it; later pages are full size.
 const breadcrumbScanLimit = 25
 
+// breadcrumbScanMaxPages bounds hasMessagesBesidesBreadcrumbs, in case a
+// server ignores the offset and keeps answering with full pages.
+const breadcrumbScanMaxPages = 20
+
 // hasMessagesBesidesBreadcrumbs reports whether chatID has a message other
-// than a Fitness breadcrumb row since minDate, among its newest
-// breadcrumbScanLimit. It reports true if it can't tell, so a chat is never
-// skipped because of a failed query.
+// than a Fitness breadcrumb row since minDate. It pages through the messages
+// since minDate, newest first, until it finds one or runs out. It reports
+// true if it can't tell (a failed query, or breadcrumbScanMaxPages pages of
+// breadcrumb rows), so a chat is never skipped without knowing.
 func (bb *blueBubbles) hasMessagesBesidesBreadcrumbs(chatID string, minDate time.Time) bool {
 	after := minDate.UnixMilli()
-	messages, err := bb.queryChatMessages(MessageQueryRequest{
+	query := MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    breadcrumbScanLimit,
 		With:     []MessageQueryWith{},
 		After:    &after,
 		Sort:     MessageQuerySortDesc,
-	}, false)
-	if err != nil {
-		bb.log.Warn().Err(err).Str("chatGUID", chatID).Msg("Failed to check whether a chat has messages besides Fitness breadcrumb rows")
-		return true
 	}
-	return slices.ContainsFunc(messages, func(m Message) bool { return !isBreadcrumbRow(m) })
+	for range breadcrumbScanMaxPages {
+		messages, err := bb.queryChatMessages(query, false)
+		if err != nil {
+			bb.log.Warn().Err(err).Str("chatGUID", chatID).Msg("Failed to check whether a chat has messages besides Fitness breadcrumb rows")
+			return true
+		}
+		if slices.ContainsFunc(messages, func(m Message) bool { return !isBreadcrumbRow(m) }) {
+			return true
+		}
+		if len(messages) < query.Limit {
+			return false
+		}
+		query.Offset += len(messages)
+		query.Limit = maxQueryPage
+	}
+	bb.log.Warn().Str("chatGUID", chatID).Msg("Gave up checking whether a chat has messages besides Fitness breadcrumb rows")
+	return true
 }
