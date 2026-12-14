@@ -43,18 +43,11 @@ var (
 )
 
 func (portal *Portal) lockBackfill() {
-	portal.backfillLock.Lock()
-	portal.backfillWait.Wait()
-	portal.backfillWait.Add(1)
-	select {
-	case portal.backfillStart <- struct{}{}:
-	default:
-	}
+	portal.pauseLoop(false)
 }
 
 func (portal *Portal) unlockBackfill() {
-	portal.backfillWait.Done()
-	portal.backfillLock.Unlock()
+	portal.resumeLoop()
 }
 
 func (portal *Portal) forwardBackfill() {

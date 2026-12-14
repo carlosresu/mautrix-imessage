@@ -534,22 +534,22 @@ func seedMessage(br *IMBridge, portal *Portal, guid string, part int, mxid id.Ev
 // called, so events queue up deterministically.
 func pausePortalLoop(t *testing.T, portal *Portal) (resume func()) {
 	t.Helper()
-	portal.backfillLock.Lock()
-	portal.backfillWait.Add(1)
+	paused := make(chan struct{})
+	go func() {
+		portal.pauseLoop(true)
+		close(paused)
+	}()
 	select {
-	case portal.backfillStart <- struct{}{}:
+	case <-paused:
 	case <-time.After(2 * time.Second):
-		portal.backfillWait.Done()
-		portal.backfillLock.Unlock()
 		t.Fatal("timed out pausing the portal loop")
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			portal.backfillWait.Done()
-			portal.backfillLock.Unlock()
-		})
+	if !loopRunning(portal) {
+		portal.resumeLoop()
+		t.Fatal("the portal loop exited before it could be paused")
 	}
+	var once sync.Once
+	return func() { once.Do(portal.resumeLoop) }
 }
 
 // flushPortalLoop waits until the portal's loop is between events. The loop
