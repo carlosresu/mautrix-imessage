@@ -133,12 +133,14 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		if err := bb.context().Err(); err != nil {
 			return enqueued, err
 		}
-		raw = bb.preferQueriedChat(raw, chat)
 		_, seen := seenGUIDs[raw.GUID]
 		mode, replay := bb.catchUpMode(raw, sinceMs, seen)
 		if !replay {
 			continue
 		}
+		// After the skip, so lookback messages that aren't replayed aren't
+		// logged on every reconnect.
+		raw = bb.preferQueriedChat(raw, chat)
 		msg, convErr := bb.convertMessage(raw, mode)
 		if convErr != nil {
 			bb.log.Debug().Err(convErr).Str("guid", raw.GUID).Str("chatGUID", chatID).Msg("Not replaying catch-up message")

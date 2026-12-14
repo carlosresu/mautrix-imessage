@@ -191,7 +191,10 @@ func TestMultiChatMessageInBothPortals(t *testing.T) {
 		}
 	}
 
-	// The iMessage portal has it now; a repeat catch-up there skips it.
+	// The iMessage portal has it now; a repeat catch-up there skips it
+	// without logging it again.
+	var logs bytes.Buffer
+	bb.log = zerolog.New(&logs).Level(zerolog.DebugLevel)
 	fb.mu.Lock()
 	fb.messagesSince = map[string][]string{multiIMessage: {raw.GUID}}
 	fb.mu.Unlock()
@@ -201,6 +204,9 @@ func TestMultiChatMessageInBothPortals(t *testing.T) {
 	}
 	if msg, ok := recvMessage(bb, nil); ok {
 		t.Fatalf("expected no repeat, got %+v", msg)
+	}
+	if strings.Contains(logs.String(), multiChatLogLine) {
+		t.Fatalf("expected no multi-chat log line for the skipped repeat:\n%s", logs.String())
 	}
 }
 
@@ -226,6 +232,7 @@ func TestMultiChatMessageLogged(t *testing.T) {
 		Message     string   `json:"message"`
 		GUID        string   `json:"guid"`
 		ListedChats []string `json:"listedChats"`
+		QueriedChat string   `json:"queriedChat"`
 		ChosenChat  string   `json:"chosenChat"`
 	}
 	var got []line
@@ -242,7 +249,8 @@ func TestMultiChatMessageLogged(t *testing.T) {
 		t.Fatalf("expected one multi-chat log line, got %+v\n%s", got, logs.String())
 	}
 	l := got[0]
-	if l.Level != "debug" || l.GUID != "multi" || !slices.Equal(l.ListedChats, []string{multiSMS, multiIMessage}) || l.ChosenChat != multiIMessage {
+	if l.Level != "debug" || l.GUID != "multi" || !slices.Equal(l.ListedChats, []string{multiSMS, multiIMessage}) ||
+		l.QueriedChat != multiIMessage || l.ChosenChat != multiIMessage {
 		t.Fatalf("unexpected log line %+v", l)
 	}
 }
