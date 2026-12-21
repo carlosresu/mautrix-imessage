@@ -455,7 +455,9 @@ func TestStopCancelsAvatarUpload(t *testing.T) {
 			puppet := seedPuppet(br, "+15552227777", "", id.ContentURI{})
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "image/png")
-				w.Write([]byte("\x89PNG\r\n\x1a\navatar"))
+				if _, err := w.Write([]byte("\x89PNG\r\n\x1a\navatar")); err != nil {
+					t.Errorf("write response: %v", err)
+				}
 			}))
 			t.Cleanup(srv.Close)
 			entered, _ := hs.gate(stall)
