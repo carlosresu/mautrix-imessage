@@ -18,6 +18,7 @@ package imessage
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -105,6 +106,15 @@ func ParseIdentifier(guid string) Identifier {
 		IsGroup: parts[1] == "+",
 		LocalID: parts[2],
 	}
+}
+
+var smsFilterSuffix = regexp.MustCompile(`(?:\(sms[a-z_]*\))+$`)
+
+// StripSMSFilterSuffix returns the sender's handle without the suffixes that
+// Messages adds for its SMS filter categories, such as "(smsft)" or
+// "(smsft_fi)". Each category is a chat of its own, but the sender is the same.
+func StripSMSFilterSuffix(localID string) string {
+	return smsFilterSuffix.ReplaceAllString(localID, "")
 }
 
 func IsResolvedChatGUID(s string) bool {

@@ -305,7 +305,7 @@ func (br *IMBridge) Start() {
 	if err := br.IM.Start(); err != nil {
 		br.ZLog.Fatal().Err(err).Msg("Error in iMessage connection")
 	}
-	go br.IMHandler.Start()
+	br.startEvents()
 	// Unblock Matrix event handlers only after user, double puppeting and the
 	// iMessage connector are ready, but before releasing
 	// OnWebsocketConnect()/WaitWebsocketConnected() so a full event channel
@@ -323,6 +323,17 @@ func (br *IMBridge) Start() {
 	go br.pendingTapbackRedactionSweepLoop()
 }
 
+// startEvents hands existing SMS filter rooms over, then starts handling
+// iMessage events. A plain ghost that isn't in its room yet can't bridge them.
+func (br *IMBridge) startEvents() {
+	for _, portal := range br.GetAllPortals() {
+		if err := portal.handOverFilteredRoom(); err != nil {
+			portal.log.Errorln("Failed to move room to the sender's plain ghost, will retry in startup sync:", err)
+		}
+	}
+	go br.IMHandler.Start()
+}
+
 // StartupSync syncs every portal and returns the joined members it fetched
 // for the rooms it kept, for the contact profile sync that follows it.
 func (br *IMBridge) StartupSync() joinedMembersSnapshot {
@@ -332,7 +343,13 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 	bridgeInfoUpdated := true
 	alreadySynced := make(map[string]bool)
 	for _, portal := range br.GetAllPortals() {
-		deleted, joined := portal.CleanupIfEmpty(true)
+		handoverErr := portal.handOverFilteredRoom()
+		if handoverErr != nil {
+			portal.log.Errorln("Failed to move room to the sender's plain ghost, will retry on next start:", handoverErr)
+		}
+		// Until the plain ghost is in the room, M_FORBIDDEN doesn't mean the
+		// room is gone.
+		deleted, joined := portal.CleanupIfEmpty(handoverErr == nil)
 		if deleted || portal.MXID == "" {
 			continue
 		}

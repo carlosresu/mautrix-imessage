@@ -19,6 +19,8 @@ package main
 import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 // OnContactsRefreshed reconciles profiles after the connector refreshes its
@@ -44,6 +46,10 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 
 	matched := make(map[id.UserID]*Puppet)
 	for _, puppet := range br.GetAllPuppets() {
+		if imessage.StripSMSFilterSuffix(puppet.ID) != puppet.ID {
+			// Replaced by the plain ghost, which may match the same contact.
+			continue
+		}
 		contact, err := br.IM.GetContactInfo(puppet.ID)
 		if err != nil || contact == nil {
 			continue

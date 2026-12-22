@@ -60,6 +60,10 @@ func (br *IMBridge) GetPuppetByMXID(mxid id.UserID) *Puppet {
 	if !ok {
 		return nil
 	}
+	// A short code's user ID looks like a phone number's without the plus.
+	if bare, isNumber := strings.CutPrefix(localID, "+"); isNumber && br.DB.Puppet.Get(localID) == nil && br.DB.Puppet.Get(bare) != nil {
+		localID = bare
+	}
 
 	return br.GetPuppetByLocalID(localID)
 }
@@ -68,7 +72,10 @@ func (br *IMBridge) GetPuppetByGUID(guid string) *Puppet {
 	return br.GetPuppetByLocalID(imessage.ParseIdentifier(guid).LocalID)
 }
 
+// GetPuppetByLocalID returns the ghost of a handle. All SMS filter categories
+// of a sender share the plain handle's ghost.
 func (br *IMBridge) GetPuppetByLocalID(id string) *Puppet {
+	id = imessage.StripSMSFilterSuffix(id)
 	br.puppetsLock.Lock()
 	defer br.puppetsLock.Unlock()
 	puppet, ok := br.puppets[id]
@@ -258,6 +265,12 @@ func (puppet *Puppet) updatePortalMeta(meta func(portal *Portal)) {
 		}
 		seen[portal] = true
 		applyMeta(portal, meta)
+	}
+	for _, portal := range puppet.bridge.filteredPortals(puppet.ID) {
+		if !seen[portal] {
+			seen[portal] = true
+			applyMeta(portal, meta)
+		}
 	}
 }
 

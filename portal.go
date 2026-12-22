@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -364,6 +365,19 @@ func (br *IMBridge) GetAllPortals() []*Portal {
 	return br.dbPortalsToPortals(br.DB.Portal.GetAllWithMXID())
 }
 
+// filteredPortals returns the portals with a room for the SMS filter categories
+// of a DM with localID, along with the plain DM.
+func (br *IMBridge) filteredPortals(localID string) []*Portal {
+	// reID changes a portal's row and identity under this lock, so a row read
+	// before taking it could load the portal again under its old GUID.
+	br.portalsLock.Lock()
+	defer br.portalsLock.Unlock()
+	portals := br.unlockedDBPortalsToPortals(br.DB.Portal.GetAllWithMXID())
+	return slices.DeleteFunc(portals, func(portal *Portal) bool {
+		return portal == nil || !portal.IsPrivateChat() || imessage.StripSMSFilterSuffix(portal.Identifier.LocalID) != localID
+	})
+}
+
 func (br *IMBridge) FindPortalsByThreadID(threadID string) []*Portal {
 	return br.dbPortalsToPortals(br.DB.Portal.FindByThreadID(threadID))
 }
@@ -371,6 +385,10 @@ func (br *IMBridge) FindPortalsByThreadID(threadID string) []*Portal {
 func (br *IMBridge) dbPortalsToPortals(dbPortals []*database.Portal) []*Portal {
 	br.portalsLock.Lock()
 	defer br.portalsLock.Unlock()
+	return br.unlockedDBPortalsToPortals(dbPortals)
+}
+
+func (br *IMBridge) unlockedDBPortalsToPortals(dbPortals []*database.Portal) []*Portal {
 	output := make([]*Portal, len(dbPortals))
 	for index, dbPortal := range dbPortals {
 		if dbPortal == nil {
@@ -3147,6 +3165,95 @@ func (portal *Portal) unlockedRemoveFromCacheAndStop() {
 	portal.stopLoop()
 }
 
+// filteredGhost returns the intent of the suffixed ghost that a DM portal with
+// an SMS filter category used before ghosts ignored the suffix, or nil if the
+// portal has no suffix. GetPuppetByLocalID would return the plain ghost.
+func (portal *Portal) filteredGhost() *appservice.IntentAPI {
+	rawID := portal.Identifier.LocalID
+	if !portal.IsPrivateChat() || imessage.StripSMSFilterSuffix(rawID) == rawID {
+		return nil
+	}
+	return portal.bridge.AS.Intent(portal.bridge.FormatPuppetMXID(rawID))
+}
+
+// handOverFilteredRoom moves the room of an SMS filter category from its
+// suffixed ghost to the sender's plain ghost (#66). The suffixed ghost only
+// leaves once the plain one is joined with power level 100, so after an error
+// it can be tried again. It does nothing to a room that was already moved.
+func (portal *Portal) handOverFilteredRoom() error {
+	old := portal.filteredGhost()
+	if old == nil || portal.MXID == "" {
+		return nil
+	}
+	puppet := portal.GetDMPuppet()
+	if err := portal.joinPlainGhost(puppet.Intent, old); err != nil {
+		return err
+	}
+	if err := portal.empowerPlainGhost(puppet.Intent, old); err != nil {
+		return err
+	}
+	// The room still has the suffix in its name, and Sync only updates rooms
+	// when the ghost itself changes.
+	puppet.Sync()
+	puppet.updatePortalNameValue(puppet.Displayname)
+	puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
+
+	members, err := puppet.Intent.JoinedMembers(portal.MXID)
+	if err != nil {
+		return fmt.Errorf("failed to get joined members: %w", err)
+	}
+	if _, ok := members.Joined[puppet.MXID]; !ok {
+		return fmt.Errorf("%s isn't in the room after joining", puppet.MXID)
+	}
+	if _, ok := members.Joined[old.UserID]; !ok {
+		return nil
+	}
+	if _, err = old.LeaveRoom(portal.MXID); err != nil {
+		return fmt.Errorf("failed to leave as %s: %w", old.UserID, err)
+	}
+	portal.log.Infofln("Moved room from %s to %s", old.UserID, puppet.MXID)
+	return nil
+}
+
+// joinPlainGhost joins ghost, invited by the bot or else by old.
+func (portal *Portal) joinPlainGhost(ghost, old *appservice.IntentAPI) error {
+	// The bot may only be invited so far, and can't invite until it joins.
+	botErr := portal.bridge.Bot.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true})
+	err := ghost.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true})
+	if err == nil {
+		return nil
+	}
+	oldErr := ghost.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true, BotOverride: old.Client})
+	if oldErr == nil {
+		return nil
+	}
+	return fmt.Errorf("failed to join as %s: %w", ghost.UserID, errors.Join(botErr, err, oldErr))
+}
+
+// empowerPlainGhost gives ghost power level 100, as the bot or else as old. It
+// uses the raw clients: the intents would trust cached power levels, and join
+// old again if it already left.
+func (portal *Portal) empowerPlainGhost(ghost, old *appservice.IntentAPI) error {
+	var levels event.PowerLevelsEventContent
+	if err := ghost.Client.StateEvent(portal.MXID, event.StatePowerLevels, "", &levels); err != nil {
+		return fmt.Errorf("failed to get power levels: %w", err)
+	}
+	if levels.GetUserLevel(ghost.UserID) >= 100 {
+		return nil
+	}
+	levels.SetUserLevel(ghost.UserID, 100)
+	levels.EnsureUserLevel(portal.bridge.Bot.UserID, 100)
+	_, err := portal.bridge.Bot.Client.SendStateEvent(portal.MXID, event.StatePowerLevels, "", &levels)
+	if err != nil {
+		var oldErr error
+		if _, oldErr = old.Client.SendStateEvent(portal.MXID, event.StatePowerLevels, "", &levels); oldErr != nil {
+			return fmt.Errorf("failed to set power levels: %w", errors.Join(err, oldErr))
+		}
+	}
+	portal.bridge.AS.StateStore.SetPowerLevels(portal.MXID, &levels)
+	return nil
+}
+
 // CleanupIfEmpty deletes the portal if no real user is left in its room. If
 // it keeps the portal, it also returns the room's joined members when it
 // could fetch them.
@@ -3195,6 +3302,12 @@ func (portal *Portal) Cleanup(puppetsOnly bool) {
 		if err != nil {
 			portal.log.Warnln("Failed to leave private chat portal with main intent:", err)
 		}
+		// Still in the room if it was never handed over.
+		if old := portal.filteredGhost(); old != nil {
+			if _, err = old.LeaveRoom(portal.MXID); err != nil {
+				portal.log.Debugln("Failed to leave private chat portal with suffixed ghost:", err)
+			}
+		}
 		return
 	}
 	members, err := intent.JoinedMembers(portal.MXID)
@@ -3212,9 +3325,9 @@ func (portal *Portal) Cleanup(puppetsOnly bool) {
 		if member == intent.UserID {
 			continue
 		}
-		puppet := portal.bridge.GetPuppetByMXID(member)
-		if puppet != nil {
-			_, err = puppet.Intent.LeaveRoom(portal.MXID)
+		// Not GetPuppetByMXID: that returns the plain ghost for a suffixed one.
+		if _, isPuppet := portal.bridge.ParsePuppetMXID(member); isPuppet {
+			_, err = portal.bridge.AS.Intent(member).LeaveRoom(portal.MXID)
 			if err != nil {
 				portal.log.Errorln("Error leaving as puppet while cleaning up portal:", err)
 			}
