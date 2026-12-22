@@ -170,10 +170,16 @@ func (puppet *Puppet) UpdateName(contact *imessage.Contact) bool {
 		// Don't update displayname if there's no contact list name available
 		return false
 	}
-	return puppet.UpdateNameDirect(contact.Name())
+	updated, err := puppet.UpdateNameDirect(contact.Name())
+	if err != nil {
+		puppet.log.Warnln(err)
+	}
+	return updated
 }
 
-func (puppet *Puppet) UpdateNameDirect(name string) bool {
+// UpdateNameDirect sets the ghost's name, or its handle if name is empty, and
+// returns whether it changed. The caller saves the puppet.
+func (puppet *Puppet) UpdateNameDirect(name string) (bool, error) {
 	if len(name) == 0 {
 		// TODO format if phone numbers
 		name = puppet.ID
@@ -182,14 +188,13 @@ func (puppet *Puppet) UpdateNameDirect(name string) bool {
 	if puppet.Displayname != newName {
 		err := puppet.Intent.SetDisplayName(newName)
 		if err != nil {
-			puppet.log.Warnln("Failed to set display name:", err)
-			return false
+			return false, fmt.Errorf("failed to set display name: %w", err)
 		}
 		puppet.Displayname = newName
 		puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(newName) })
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 func (puppet *Puppet) UpdateAvatar(contact *imessage.Contact) bool {
@@ -305,6 +310,11 @@ func (puppet *Puppet) updatePortalNameValue(displayname string) {
 }
 
 func (puppet *Puppet) Sync() {
+	puppet.SyncWithContact(puppet.fetchContact())
+}
+
+// fetchContact registers the ghost and returns its contact, or nil.
+func (puppet *Puppet) fetchContact() *imessage.Contact {
 	err := puppet.Intent.EnsureRegistered()
 	if err != nil {
 		puppet.log.Errorln("Failed to ensure registered:", err)
@@ -314,8 +324,7 @@ func (puppet *Puppet) Sync() {
 	if err != nil {
 		puppet.log.Errorln("Failed to get contact info:", err)
 	}
-
-	puppet.SyncWithContact(contact)
+	return contact
 }
 
 var avatarDownloadClient = http.Client{
@@ -354,13 +363,51 @@ func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
 	puppet.UpdateAvatarFromMXC(mxc)
 }
 
+// SyncWithProfileOverride applies a client's profile hint. Contact names can
+// replace the name later, and it doesn't replace one set by EditProfile.
 func (puppet *Puppet) SyncWithProfileOverride(override ProfileOverride) {
-	if len(override.Displayname) > 0 {
-		puppet.UpdateNameDirect(override.Displayname)
+	if len(override.Displayname) > 0 && !puppet.NameOverridden {
+		updated, err := puppet.UpdateNameDirect(override.Displayname)
+		if err != nil {
+			puppet.log.Warnln(err)
+		} else if updated {
+			puppet.Update()
+		}
 	}
 	if len(override.PhotoURL) > 0 {
 		puppet.syncAvatarWithRawURL(override.PhotoURL)
 	}
+}
+
+// EditProfile applies an explicit profile edit. The name is kept until
+// ResetProfile.
+func (puppet *Puppet) EditProfile(override ProfileOverride) error {
+	if len(override.Displayname) > 0 {
+		if _, err := puppet.UpdateNameDirect(override.Displayname); err != nil {
+			return err
+		}
+		puppet.NameOverridden = true
+		// Save before the avatar download starts: it changes the avatar fields
+		// in the background.
+		puppet.Update()
+	}
+	if len(override.PhotoURL) > 0 {
+		puppet.syncAvatarWithRawURL(override.PhotoURL)
+	}
+	return nil
+}
+
+// ResetProfile goes back to the contact's name and avatar, or to the handle if
+// there's no contact name. If the name can't be set, the edited one is kept.
+func (puppet *Puppet) ResetProfile() error {
+	contact := puppet.fetchContact()
+	if _, err := puppet.UpdateNameDirect(contact.Name()); err != nil {
+		return err
+	}
+	puppet.NameOverridden = false
+	puppet.Update()
+	puppet.SyncWithContact(contact)
+	return nil
 }
 
 func (puppet *Puppet) UpdateContactInfo() bool {

@@ -374,13 +374,16 @@ func TestProfileUpdateAfterStopSkipsPortals(t *testing.T) {
 	puppet := seedPuppet(br, "+15552224444", "", id.ContentURI{})
 	seedPortal(t, br, "iMessage;-;+15552224444", room)
 	entered, release := hs.gate(func(r hsRequest) bool { return on("profile", "displayname")(r) && isPut(r) })
-	done := make(chan bool)
-	go func() { done <- puppet.UpdateNameDirect("Carol") }()
+	done := make(chan error)
+	go func() {
+		_, err := puppet.UpdateNameDirect("Carol")
+		done <- err
+	}()
 	<-entered
 	br.Stop()
 	release()
-	if !<-done {
-		t.Fatal("expected the profile itself to be updated")
+	if err := <-done; err != nil {
+		t.Fatalf("expected the profile itself to be updated: %v", err)
 	}
 	br.background.Wait() // a job started after the drain would run here
 	if n := hs.count(on("state", "m.room.name")); n != 0 {
@@ -396,8 +399,8 @@ func TestStopWaitsForStartedPortalUpdate(t *testing.T) {
 	puppet := seedPuppet(br, "+15552225555", "", id.ContentURI{})
 	seedPortal(t, br, "iMessage;-;+15552225555", room)
 	entered, release := hs.gate(func(r hsRequest) bool { return on("state", "m.room.name")(r) && isPut(r) })
-	if !puppet.UpdateNameDirect("Dana") {
-		t.Fatal("expected the profile to be updated")
+	if _, err := puppet.UpdateNameDirect("Dana"); err != nil {
+		t.Fatalf("expected the profile to be updated: %v", err)
 	}
 	<-entered
 	stopped := make(chan struct{})
