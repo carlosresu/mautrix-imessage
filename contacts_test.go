@@ -452,6 +452,7 @@ func TestStopCancelsAvatarUpload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			br, _, hs := newTestBridge(t)
+			br.AS.DefaultHTTPRetries = 4 // as in production
 			puppet := seedPuppet(br, "+15552227777", "", id.ContentURI{})
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "image/png")

@@ -233,6 +233,16 @@ func (puppet *Puppet) UpdateAvatarFromMXC(ctx context.Context, mxc id.ContentURI
 	return true
 }
 
+// avatarMaxAttempts turns off retries for a cancellable context: mautrix sleeps
+// between attempts without checking the context, which would hold up Stop. 0
+// keeps the client's default.
+func avatarMaxAttempts(ctx context.Context) int {
+	if ctx.Done() != nil {
+		return 1
+	}
+	return 0
+}
+
 // uploadAvatar is intent.UploadBytesWithName, and setAvatarURL is
 // intent.SetAvatarURL, with a context so Stop can cancel them: this mautrix
 // version's methods take none.
@@ -245,6 +255,7 @@ func uploadAvatar(ctx context.Context, intent *appservice.IntentAPI, data []byte
 		RequestBytes: data,
 		ResponseJSON: &resp,
 		Context:      ctx,
+		MaxAttempts:  avatarMaxAttempts(ctx),
 	})
 	return &resp, err
 }
@@ -257,7 +268,13 @@ func setAvatarURL(ctx context.Context, intent *appservice.IntentAPI, mxc id.Cont
 	var current struct {
 		AvatarURL id.ContentURI `json:"avatar_url"`
 	}
-	_, err := intent.MakeFullRequest(mautrix.FullRequest{Method: http.MethodGet, URL: urlPath, ResponseJSON: &current, Context: ctx})
+	_, err := intent.MakeFullRequest(mautrix.FullRequest{
+		Method:       http.MethodGet,
+		URL:          urlPath,
+		ResponseJSON: &current,
+		Context:      ctx,
+		MaxAttempts:  avatarMaxAttempts(ctx),
+	})
 	if err != nil {
 		return fmt.Errorf("failed to check current avatar URL: %w", err)
 	} else if current.AvatarURL == mxc {
@@ -268,6 +285,7 @@ func setAvatarURL(ctx context.Context, intent *appservice.IntentAPI, mxc id.Cont
 		URL:         urlPath,
 		RequestJSON: map[string]string{"avatar_url": mxc.String()},
 		Context:     ctx,
+		MaxAttempts: avatarMaxAttempts(ctx),
 	})
 	return err
 }
