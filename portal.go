@@ -214,7 +214,10 @@ func (portal *Portal) reIDLocked(newGUID string, paused bool) reIDOutcome {
 		return reIDFailed
 	}
 	delete(br.portalsByGUID, oldGUID)
+	retry := portal.getTapbackRetry()
+	portal.setTapbackRetry(nil)
 	portal.GUID = newGUID
+	portal.setTapbackRetry(retry)
 	portal.Identifier = imessage.ParseIdentifier(newGUID)
 	portal.zlog, portal.log = portalLoggers(br, newGUID)
 	br.portalsByGUID[newGUID] = portal
@@ -3131,6 +3134,7 @@ func (portal *Portal) Delete() {
 
 func (portal *Portal) unlockedDelete() {
 	portal.Portal.Delete()
+	portal.setTapbackRetry(nil)
 	portal.unlockedRemoveFromCacheAndStop()
 }
 

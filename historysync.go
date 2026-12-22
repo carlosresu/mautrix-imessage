@@ -59,6 +59,8 @@ func (portal *Portal) forwardBackfill() {
 
 	var messages []imessage.Message
 	var err error
+	retry := portal.getTapbackRetry()
+	var start time.Time // without retries, set for catch-up
 	lastMessage := portal.bridge.DB.Message.GetLastInChat(portal.GUID)
 	if lastMessage == nil && portal.BackfillStartTS == 0 {
 		if portal.bridge.Config.Bridge.Backfill.InitialLimit <= 0 {
@@ -68,8 +70,15 @@ func (portal *Portal) forwardBackfill() {
 		portal.log.Debugfln("Fetching up to %d messages for initial backfill", portal.bridge.Config.Bridge.Backfill.InitialLimit)
 		messages, err = portal.bridge.IM.GetMessagesWithLimit(portal.GUID, portal.bridge.Config.Bridge.Backfill.InitialLimit)
 	} else if lastMessage != nil {
+		start = lastMessage.Time().Add(1 * time.Millisecond)
+		since := start
+		if earliest, ok := retry.since(); ok && earliest.Before(start) {
+			since = earliest
+			portal.log.Debugfln("Going back to %s to retry tapbacks that weren't bridged", since.String())
+		}
 		portal.log.Debugfln("Fetching messages since %s for catchup backfill", lastMessage.Time().String())
-		messages, err = portal.bridge.IM.GetMessagesSinceDate(portal.GUID, lastMessage.Time().Add(1*time.Millisecond))
+		messages, err = portal.bridge.IM.GetMessagesSinceDate(portal.GUID, since)
+		messages = dropTextsBefore(messages, start)
 	} else if portal.BackfillStartTS != 0 {
 		startTime := time.UnixMilli(portal.BackfillStartTS)
 		portal.log.Debugfln("Fetching messages since %s for catchup backfill after portal recovery", startTime.String())
@@ -80,11 +89,109 @@ func (portal *Portal) forwardBackfill() {
 		return
 	}
 	texts, tapbacks := portal.selectBackfill(messages)
+	// Before the normal start, only the tapbacks that failed are wanted. Any
+	// other that isn't stored was redacted.
+	tapbacks = slices.DeleteFunc(tapbacks, func(tapback *imessage.Tapback) bool {
+		return tapback.Time.Before(start) && retry[tapback.GUID] == nil
+	})
 	if len(texts) == 0 && len(tapbacks) == 0 {
 		portal.log.Debugln("Nothing to backfill")
+		if len(retry) > 0 {
+			portal.saveTapbackRetry(nil)
+		}
 		return
 	}
-	portal.sendBackfill(texts, tapbacks)
+	portal.sendBackfill(texts, tapbacks, retry)
+}
+
+// dropTextsBefore removes the texts that a fetch widened to retry tapbacks
+// got from before the normal start. One that isn't stored was redacted, or its
+// batch failed before newer messages arrived; those can't be told apart.
+func dropTextsBefore(messages []imessage.Message, start time.Time) []imessage.Message {
+	return slices.DeleteFunc(messages, func(msg imessage.Message) bool {
+		text, ok := msg.(*imessage.Text)
+		if !ok || !text.Time.Before(start) {
+			return false
+		}
+		imessage.RemoveTempFiles(text)
+		return true
+	})
+}
+
+// maxTapbackRetryAttempts is how many times sending or saving a backfilled
+// tapback may fail before it's given up on.
+const maxTapbackRetryAttempts = 5
+
+// tapbackRetry has the backfilled tapbacks that aren't confirmed bridged yet,
+// by GUID. Catch-up normally starts after the last stored message, which can be
+// newer than they are, so it goes back to the earliest of them (#46).
+type tapbackRetry map[string]*tapbackRetryEntry
+
+type tapbackRetryEntry struct {
+	Time     int64 `json:"time"`     // Unix ms
+	Attempts int   `json:"attempts"` // failed attempts to send or save it
+}
+
+// since returns the time of the earliest tapback, if there is any.
+func (retry tapbackRetry) since() (earliest time.Time, ok bool) {
+	for _, entry := range retry {
+		if at := time.UnixMilli(entry.Time); !ok || at.Before(earliest) {
+			earliest, ok = at, true
+		}
+	}
+	return earliest, ok
+}
+
+func (portal *Portal) getTapbackRetry() tapbackRetry {
+	raw := portal.bridge.DB.KV.Get(database.KVBackfillTapbackRetryPrefix + portal.GUID)
+	if raw == "" {
+		return nil
+	}
+	var retry tapbackRetry
+	if err := json.Unmarshal([]byte(raw), &retry); err != nil {
+		portal.log.Warnfln("Ignoring malformed tapback retry marker %q: %v", raw, err)
+		return nil
+	}
+	return retry
+}
+
+// setTapbackRetry stores the tapbacks to retry, or deletes the row if there
+// are none. The caller holds br.portalsLock.
+func (portal *Portal) setTapbackRetry(retry tapbackRetry) {
+	key := database.KVBackfillTapbackRetryPrefix + portal.GUID
+	if len(retry) == 0 {
+		portal.bridge.DB.KV.Delete(key)
+		return
+	}
+	encoded, err := json.Marshal(retry)
+	if err != nil {
+		portal.log.Errorln("Failed to encode tapback retry marker:", err)
+		return
+	}
+	portal.bridge.DB.KV.Set(key, string(encoded))
+}
+
+// saveTapbackRetry is setTapbackRetry for a backfill. It does nothing if the
+// portal was deleted meanwhile, which already removed the row.
+func (portal *Portal) saveTapbackRetry(retry tapbackRetry) {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	if !portal.stopped.Load() {
+		portal.setTapbackRetry(retry)
+	}
+}
+
+// add returns the entries for tapbacks, keeping the attempts of known ones.
+func (retry tapbackRetry) add(tapbacks []*imessage.Tapback) tapbackRetry {
+	armed := make(tapbackRetry, len(tapbacks))
+	for _, tapback := range tapbacks {
+		entry := &tapbackRetryEntry{Time: tapback.Time.UnixMilli()}
+		if known := retry[tapback.GUID]; known != nil {
+			entry.Attempts = known.Attempts
+		}
+		armed[tapback.GUID] = entry
+	}
+	return armed
 }
 
 // resolvedTapbackKey is tapbackKey with the target part the tapback lands on
@@ -161,8 +268,9 @@ func (portal *Portal) selectBackfill(messages []imessage.Message) (texts []*imes
 				tapbacks = append(tapbacks, msg)
 			}
 		case *imessage.Text:
-			if portal.bridge.DB.Message.GetByGUID(msg.ChatGUID, msg.GUID, 0) != nil ||
-				portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, 0) != nil {
+			// Any part counts: the first one may have been redacted.
+			if portal.bridge.DB.Message.GetLastByGUID(msg.ChatGUID, msg.GUID) != nil ||
+				portal.bridge.DB.Message.GetLastByGUID(portal.GUID, msg.GUID) != nil {
 				portal.log.Debugfln("Skipping duplicate message %s in forward backfill batch", msg.GUID)
 				imessage.RemoveTempFiles(msg)
 				continue
@@ -513,12 +621,19 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Tapback) ([]*event.Ev
 	return events, metas, metaIndexes, isRead, nil
 }
 
-func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.Tapback) {
+// sendBackfill bridges a batch. retry has the tapbacks that failed before.
+func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.Tapback, retry tapbackRetry) {
 	defer func() {
 		for _, msg := range texts {
 			imessage.RemoveTempFiles(msg)
 		}
 	}()
+
+	// Saving the texts moves the next catch-up's start time past the tapbacks.
+	armed := retry.add(tapbacks)
+	if len(armed) > 0 || len(retry) > 0 {
+		portal.saveTapbackRetry(armed)
+	}
 
 	events, metas, metaIndexes, isRead, err := portal.convertBackfill(texts)
 	if err != nil {
@@ -531,7 +646,11 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 		if sendErr != nil {
 			return
 		}
-		portal.addBackfillToDB(metas, eventIDs)
+		if err = portal.addBackfillToDB(metas, eventIDs); err != nil {
+			// The tapbacks may target these texts, so leave them for the retry.
+			portal.log.Errorln("Failed to save backfilled messages:", err)
+			return
+		}
 	}
 
 	//We have to process tapbacks after all other messages because we need texts in the DB in order to target them
@@ -541,38 +660,89 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 		return
 	}
 	portal.log.Debugfln("Converted %d tapbacks into %d events to backfill", len(tapbacks), len(events))
-	if len(events) > 0 {
-		// Redact replaced reactions only once the new ones are confirmed sent.
-		eventIDs, sendErr := portal.sendBackfillToMatrixServer(isRead, events, metas, metaIndexes)
-		if sendErr != nil {
-			return
+	failed := make(tapbackRetry)
+	for _, batch := range portal.splitTapbackBatches(metas, retry) {
+		// An old reaction mustn't mark newer messages read.
+		markRead := isRead && batch.end == len(metas) && retry[metas[batch.end-1].GUID] == nil
+		err = portal.sendTapbackBatch(events[batch.start:batch.end], metas[batch.start:batch.end], metaIndexes, markRead)
+		if err == nil {
+			continue
 		}
-		for _, meta := range metas {
-			if meta.TapbackTarget == nil {
-				continue
+		for _, meta := range metas[batch.start:batch.end] {
+			entry := armed[meta.GUID]
+			entry.Attempts++
+			if entry.Attempts < maxTapbackRetryAttempts {
+				failed[meta.GUID] = entry
+				portal.log.Warnfln("Will retry tapback %s in the next catch-up: %v", meta.GUID, err)
+			} else {
+				portal.log.Errorfln("Giving up on tapback %s after %d attempts: %v", meta.GUID, entry.Attempts, err)
 			}
-			key := tapbackBatchKey{
-				targetGUID: meta.TapbackTarget.GUID,
-				targetPart: meta.TapbackTarget.Part,
-				senderGUID: meta.Sender.String(),
-			}
-			var prevMXID id.EventID
-			if meta.ExistingTapback != nil {
-				prevMXID = meta.ExistingTapback.MXID
-			}
-			portal.redactReplacedTapbacks(key, meta.Intent, meta.SenderText(), prevMXID)
 		}
-		portal.addBackfillToDB(metas, eventIDs)
+	}
+	if len(armed) > 0 {
+		portal.saveTapbackRetry(failed)
 	}
 
 	portal.log.Infofln("Finished backfill of %d messages and %d tapbacks", len(texts), len(tapbacks))
 }
 
-func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.EventID) {
+type tapbackBatch struct{ start, end int }
+
+// splitTapbackBatches splits converted tapbacks into runs to send together.
+// Retried ones go alone, so one that is always rejected doesn't take others
+// down with it, and so do all of them without batch sending, where every one is
+// a separate request anyway.
+func (portal *Portal) splitTapbackBatches(metas []messageWithIndex, retry tapbackRetry) (batches []tapbackBatch) {
+	canBatch := portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending)
+	extendable := false
+	for i, meta := range metas {
+		together := canBatch && retry[meta.GUID] == nil
+		if together && extendable {
+			batches[len(batches)-1].end = i + 1
+		} else {
+			batches = append(batches, tapbackBatch{i, i + 1})
+		}
+		extendable = together
+	}
+	return batches
+}
+
+// sendTapbackBatch sends and saves converted tapbacks.
+func (portal *Portal) sendTapbackBatch(events []*event.Event, metas []messageWithIndex, metaIndexes map[messageIndex]int, markRead bool) error {
+	eventIDs, err := portal.sendBackfillToMatrixServer(markRead, events, metas, metaIndexes)
+	if len(metas) == 1 && errors.Is(err, mautrix.RespError{ErrCode: "M_DUPLICATE_ANNOTATION"}) {
+		// Sent before, but the response or the row was lost.
+		portal.log.Warnfln("Tapback %s is already in the room", metas[0].GUID)
+		return nil
+	} else if err != nil {
+		return err
+	}
+	// Redact replaced reactions only once the new ones are confirmed sent.
+	for _, meta := range metas {
+		if meta.TapbackTarget == nil {
+			continue
+		}
+		key := tapbackBatchKey{
+			targetGUID: meta.TapbackTarget.GUID,
+			targetPart: meta.TapbackTarget.Part,
+			senderGUID: meta.Sender.String(),
+		}
+		var prevMXID id.EventID
+		if meta.ExistingTapback != nil {
+			prevMXID = meta.ExistingTapback.MXID
+		}
+		portal.redactReplacedTapbacks(key, meta.Intent, meta.SenderText(), prevMXID)
+	}
+	return portal.addBackfillToDB(metas, eventIDs)
+}
+
+// addBackfillToDB saves a sent batch. It returns an error if the transaction
+// failed or a tapback couldn't be saved; the rest of the batch is still saved
+// in that case.
+func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.EventID) error {
 	txn, err := portal.bridge.DB.Begin()
 	if err != nil {
-		portal.log.Errorln("Failed to start transaction to save batch messages:", err)
-		return
+		return fmt.Errorf("failed to start transaction: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -581,11 +751,10 @@ func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.Ev
 		}
 	}()
 	portal.log.Debugfln("Inserting %d event IDs to database to finish backfill", len(eventIDs))
-	portal.finishBackfill(txn, eventIDs, metas)
+	saveErr := portal.finishBackfill(txn, eventIDs, metas)
 	portal.Update(txn)
 	if err = txn.Commit(); err != nil {
-		portal.log.Errorln("Failed to commit transaction to save batch messages:", err)
-		return
+		return errors.Join(saveErr, fmt.Errorf("failed to commit transaction: %w", err))
 	}
 	committed = true
 	for _, meta := range metas {
@@ -593,6 +762,7 @@ func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.Ev
 			portal.setLastBridgedEdit(meta.GUID, meta.EditedAt)
 		}
 	}
+	return saveErr
 }
 
 // sendBackfillToMatrixServer sends a backfill batch and returns one event ID
@@ -653,7 +823,8 @@ func (portal *Portal) sendBackfillToMatrixServer(isRead bool, events []*event.Ev
 	return eventIDs, nil
 }
 
-func (portal *Portal) finishBackfill(txn dbutil.Transaction, eventIDs []id.EventID, metas []messageWithIndex) {
+func (portal *Portal) finishBackfill(txn dbutil.Transaction, eventIDs []id.EventID, metas []messageWithIndex) error {
+	var errs []error
 	for i, info := range metas {
 		if info.Tapback != nil {
 			if info.ExistingTapback != nil {
@@ -662,7 +833,7 @@ func (portal *Portal) finishBackfill(txn dbutil.Transaction, eventIDs []id.Event
 				existing.Type = info.Tapback.Type
 				existing.Emoji = info.Tapback.CustomEmoji
 				existing.MXID = eventIDs[i]
-				existing.UpdateExec(txn)
+				errs = append(errs, existing.UpdateExec(txn))
 			} else {
 				dbTapback := portal.bridge.DB.Tapback.New()
 				dbTapback.PortalGUID = portal.GUID
@@ -674,7 +845,7 @@ func (portal *Portal) finishBackfill(txn dbutil.Transaction, eventIDs []id.Event
 				dbTapback.Type = info.Tapback.Type
 				dbTapback.Emoji = info.Tapback.CustomEmoji
 				dbTapback.MXID = eventIDs[i]
-				dbTapback.Insert(txn)
+				errs = append(errs, dbTapback.InsertExec(txn))
 			}
 		} else {
 			dbMessage := portal.bridge.DB.Message.New()
@@ -687,6 +858,7 @@ func (portal *Portal) finishBackfill(txn dbutil.Transaction, eventIDs []id.Event
 			dbMessage.Insert(txn)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func decodePendingTapbackRedactions(raw string) ([]pendingTapbackRedaction, bool) {
