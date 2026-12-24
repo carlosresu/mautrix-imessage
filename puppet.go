@@ -185,16 +185,20 @@ func (puppet *Puppet) UpdateNameDirect(name string) (bool, error) {
 		name = puppet.ID
 	}
 	newName := puppet.bridge.Config.Bridge.FormatDisplayname(name)
-	if puppet.Displayname != newName {
-		err := puppet.Intent.SetDisplayName(newName)
-		if err != nil {
-			return false, fmt.Errorf("failed to set display name: %w", err)
-		}
-		puppet.Displayname = newName
-		puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(newName) })
-		return true, nil
+	if puppet.Displayname == newName {
+		return false, nil
 	}
-	return false, nil
+	err := puppet.setFormattedName(newName)
+	return err == nil, err
+}
+
+func (puppet *Puppet) setFormattedName(name string) error {
+	if err := puppet.Intent.SetDisplayName(name); err != nil {
+		return fmt.Errorf("failed to set display name: %w", err)
+	}
+	puppet.Displayname = name
+	puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(name) })
+	return nil
 }
 
 func (puppet *Puppet) UpdateAvatar(contact *imessage.Contact) bool {
@@ -379,17 +383,29 @@ func (puppet *Puppet) SyncWithProfileOverride(override ProfileOverride) {
 	}
 }
 
+func (puppet *Puppet) saveProfileName(name string, overridden bool) error {
+	// After a failed save and restart, the stored name can be stale. Let
+	// the intent check Matrix and skip the PUT if the name already matches.
+	if err := puppet.setFormattedName(puppet.bridge.Config.Bridge.FormatDisplayname(name)); err != nil {
+		return err
+	}
+	// Keep the name Matrix accepted in memory. Always retry the write even
+	// when the name is unchanged after a previous database failure.
+	puppet.NameOverridden = overridden
+	if err := puppet.UpdateWithError(); err != nil {
+		return fmt.Errorf("failed to save ghost name: %w", err)
+	}
+	return nil
+}
+
 // EditProfile applies an explicit profile edit. The name is kept until
 // ResetProfile.
 func (puppet *Puppet) EditProfile(override ProfileOverride) error {
 	if len(override.Displayname) > 0 {
-		if _, err := puppet.UpdateNameDirect(override.Displayname); err != nil {
+		// Save before the avatar download starts changing fields in the background.
+		if err := puppet.saveProfileName(override.Displayname, true); err != nil {
 			return err
 		}
-		puppet.NameOverridden = true
-		// Save before the avatar download starts: it changes the avatar fields
-		// in the background.
-		puppet.Update()
 	}
 	if len(override.PhotoURL) > 0 {
 		puppet.syncAvatarWithRawURL(override.PhotoURL)
@@ -398,14 +414,16 @@ func (puppet *Puppet) EditProfile(override ProfileOverride) error {
 }
 
 // ResetProfile goes back to the contact's name and avatar, or to the handle if
-// there's no contact name. If the name can't be set, the edited one is kept.
+// there's no contact name. If Matrix rejects the change, the edited name is kept.
 func (puppet *Puppet) ResetProfile() error {
 	contact := puppet.fetchContact()
-	if _, err := puppet.UpdateNameDirect(contact.Name()); err != nil {
+	name := puppet.ID
+	if contact.HasName() {
+		name = contact.Name()
+	}
+	if err := puppet.saveProfileName(name, false); err != nil {
 		return err
 	}
-	puppet.NameOverridden = false
-	puppet.Update()
 	puppet.SyncWithContact(contact)
 	return nil
 }

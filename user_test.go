@@ -491,6 +491,82 @@ func TestEditGhostName(t *testing.T) {
 		mustEdit(t, br, EditGhostRequest{Reset: true})
 		expect(t, br, "Alice", false)
 	})
+	t.Run("reset unnamed contact uses the ghost handle", func(t *testing.T) {
+		t.Parallel()
+		br, im, _ := setup(t, "Alice")
+		im.setContact(handle, &imessage.Contact{Phones: []string{handle}, Emails: []string{"other@example.com"}})
+		mustEdit(t, br, named("Custom"))
+		mustEdit(t, br, EditGhostRequest{Reset: true})
+		expect(t, br, handle, false)
+	})
+	custom, reset := named("Custom"), EditGhostRequest{Reset: true}
+	for _, tc := range []struct {
+		name        string
+		first, next EditGhostRequest
+		restart     bool
+	}{
+		{"retry edit", custom, custom, false},
+		{"retry reset", reset, reset, false},
+		{"restart then retry edit", custom, custom, true},
+		{"restart then retry reset", reset, reset, true},
+		{"restart then undo edit", custom, reset, true},
+		{"restart then undo reset", reset, custom, true},
+	} {
+		t.Run("failed name save/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			br, im, hs := setup(t, "Alice")
+			im.setContact(handle, alice)
+			guid := "iMessage;-;" + handle
+			br.GetPortalByGUID(guid)
+			before, accepted := "Alice", "Custom"
+			if tc.first.Reset {
+				mustEdit(t, br, custom)
+				br.background.Wait()
+				before, accepted = "Custom", "Alice"
+			}
+			checkProfile := func(want string) {
+				t.Helper()
+				br.background.Wait()
+				profile, err := br.GetPuppetByLocalID(handle).Intent.Client.GetOwnDisplayName()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if profile.DisplayName != want {
+					t.Errorf("Matrix name = %q, want %q", profile.DisplayName, want)
+				}
+				if got := br.GetPortalByGUID(guid).Name; got != want {
+					t.Errorf("DM name = %q, want %q", got, want)
+				}
+			}
+			if _, err := br.DB.Exec(`CREATE TRIGGER block_name BEFORE UPDATE ON puppet BEGIN SELECT RAISE(ABORT, 'write failed'); END`); err != nil {
+				t.Fatal(err)
+			}
+			puts := hs.count(putName, succeeded)
+			if err := edit(t, br, tc.first); err == nil || !strings.Contains(err.Error(), "write failed") {
+				t.Fatalf("expected name save error, got %v", err)
+			}
+			checkProfile(accepted)
+			if stored := br.DB.Puppet.Get(handle); stored.Displayname != before || stored.NameOverridden != tc.first.Reset {
+				t.Fatalf("unexpected stored name after failed save: %q (%t)", stored.Displayname, stored.NameOverridden)
+			}
+			if _, err := br.DB.Exec("DROP TRIGGER block_name"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.restart {
+				br = restartBridge(t, br, hs)
+			}
+			mustEdit(t, br, tc.next)
+			want, wantPuts := accepted, 1
+			if tc.next.Reset != tc.first.Reset {
+				want, wantPuts = before, 2
+			}
+			expect(t, br, want, !tc.next.Reset)
+			checkProfile(want)
+			if got := hs.count(putName, succeeded) - puts; got != wantPuts {
+				t.Errorf("Matrix name updates = %d, want %d", got, wantPuts)
+			}
+		})
+	}
 	t.Run("failed reset keeps the edited name", func(t *testing.T) {
 		t.Parallel()
 		br, im, hs := setup(t, "Alice")
