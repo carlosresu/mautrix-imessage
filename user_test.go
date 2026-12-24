@@ -527,7 +527,7 @@ func TestEditGhostName(t *testing.T) {
 			checkProfile := func(want string) {
 				t.Helper()
 				br.background.Wait()
-				profile, err := br.GetPuppetByLocalID(handle).Intent.Client.GetOwnDisplayName()
+				profile, err := br.GetPuppetByLocalID(handle).Intent.GetOwnDisplayName()
 				if err != nil {
 					t.Fatal(err)
 				}
