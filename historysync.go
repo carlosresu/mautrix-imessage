@@ -54,6 +54,12 @@ func (portal *Portal) unlockBackfill() {
 }
 
 func (portal *Portal) forwardBackfill() {
+	portal.forwardBackfillFrom(portal.bridge.DB.Message.GetLastInChat(portal.GUID))
+}
+
+// On handover recovery, use the cursor from before draining live events.
+// selectBackfill skips messages already sent while draining.
+func (portal *Portal) forwardBackfillFrom(lastMessage *database.Message) {
 	defer func() {
 		if err := recover(); err != nil {
 			portal.log.Errorfln("Panic while backfilling: %v\n%s", err, string(debug.Stack()))
@@ -64,7 +70,6 @@ func (portal *Portal) forwardBackfill() {
 	var err error
 	retry := portal.getTapbackRetry()
 	var start time.Time // without retries, set for catch-up
-	lastMessage := portal.bridge.DB.Message.GetLastInChat(portal.GUID)
 	if lastMessage == nil && portal.BackfillStartTS == 0 {
 		if portal.bridge.Config.Bridge.Backfill.InitialLimit <= 0 {
 			portal.log.Debugfln("Not backfilling: initial limit is 0")

@@ -58,14 +58,15 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 			puppet.log.Warnln("Failed to ensure registered during contact profile sync:", err)
 		}
 		nameUpdated, avatarUpdated := puppet.syncWithContact(contact)
+		name, avatar, hash := puppet.profileSnapshot()
 		// Reconcile DM room metadata even when the puppet itself didn't change.
-		if !nameUpdated && puppet.Displayname != "" {
-			puppet.updatePortalNameValue(puppet.Displayname)
+		if !nameUpdated && name != "" {
+			puppet.updatePortalNameValue(name)
 		}
-		if !avatarUpdated && !puppet.AvatarURL.IsEmpty() {
-			puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
+		if !avatarUpdated && !avatar.IsEmpty() {
+			puppet.updatePortalAvatarValue(avatar, hash)
 		}
-		if puppet.Displayname != "" || !puppet.AvatarURL.IsEmpty() {
+		if name != "" || !avatar.IsEmpty() {
 			matched[puppet.MXID] = puppet
 		}
 	}
@@ -108,8 +109,9 @@ func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet, membe
 // would EnsureJoined first) so a member who left since the joined-members
 // snapshot is never re-joined, and keeps unknown fields intact.
 func (br *IMBridge) syncGroupMemberProfile(roomID id.RoomID, puppet *Puppet, currentName, currentAvatar string) {
-	wantName, wantAvatar := puppet.Displayname, puppet.AvatarURL.String()
-	if puppet.AvatarURL.IsEmpty() {
+	wantName, profileAvatar, _ := puppet.profileSnapshot()
+	wantAvatar := profileAvatar.String()
+	if profileAvatar.IsEmpty() {
 		wantAvatar = ""
 	}
 	if (wantName == "" || wantName == currentName) && (wantAvatar == "" || wantAvatar == currentAvatar) {

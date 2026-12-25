@@ -463,6 +463,9 @@ func (br *IMBridge) NewPortal(dbPortal *database.Portal) *Portal {
 		}
 		portal.serviceLoaded = true
 	}
+	if portal.MXID != "" && portal.IsPrivateChat() && imessage.StripSMSFilterSuffix(portal.Identifier.LocalID) != portal.Identifier.LocalID {
+		portal.handover = make(chan chan bool)
+	}
 	go portal.handleMessageLoop()
 	return portal
 }
@@ -501,6 +504,7 @@ type Portal struct {
 	stopOnce       sync.Once
 	loopDone       chan struct{}
 
+	handover       chan chan bool
 	roomCreateLock sync.Mutex
 	// reIDLock serializes reID calls. Take it before any other portal lock.
 	reIDLock         sync.Mutex
@@ -1003,12 +1007,48 @@ func (portal *Portal) HandleiMessageReadReceipt(rr *imessage.ReadReceipt) {
 }
 
 func (portal *Portal) handleMessageLoop() {
+	var pending []imessage.Event
+	var retry <-chan time.Time
+	// The loop owns handover and retry state. Keep accepting events during
+	// backoff so one failed room can't fill its channel and stall the router.
+	waiting := portal.handover != nil
+	delay := 250 * time.Millisecond
+	catchUp := false
+	// Once the plain ghost can send, only metadata repair and the old
+	// ghost's departure need retrying. Neither should gate live events.
+	var old *appservice.IntentAPI
+	tryHandover := func() {
+		var err error
+		if waiting {
+			old, err = portal.prepareFilteredRoom()
+			if portal.stopped.Load() {
+				return
+			}
+			if err == nil {
+				waiting = false
+				delay = 250 * time.Millisecond
+			}
+		}
+		if err == nil && old != nil {
+			err = portal.finishFilteredRoom(old)
+			if err == nil {
+				old = nil
+			}
+		}
+		if err != nil {
+			portal.log.Warnln("Failed to hand over room, retrying:", err)
+			retry = time.After(delay)
+			delay = min(2*delay, time.Minute)
+		} else {
+			retry = nil
+		}
+	}
 	defer func() {
 		// Wait for any in-flight enqueue callers to finish after portal.stop closed,
 		// then drain all accepted messages while holding sendMu.Lock so no new send
 		// can slip in after the drain.
 		portal.sendMu.Lock()
-		var drained []imessage.Event
+		drained := pending
 		for {
 			select {
 			case evt := <-portal.Events:
@@ -1049,26 +1089,57 @@ func (portal *Portal) handleMessageLoop() {
 			return
 		default:
 		}
+		// Drain in arrival order before accepting more or parking for backfill.
+		// A partial history response could otherwise send B ahead of queued A.
+		if !waiting && (len(pending) > 0 || catchUp) {
+			var cursor *database.Message
+			if catchUp {
+				cursor = portal.bridge.DB.Message.GetLastInChat(portal.GUID)
+			}
+			for len(pending) > 0 && !portal.stopped.Load() {
+				portal.handleRemoteEvent(pending[0])
+				pending = pending[1:]
+			}
+			if portal.stopped.Load() {
+				return // The deferred drain owns the remaining events.
+			}
+			pending = nil
+			if catchUp {
+				portal.forwardBackfillFrom(cursor)
+			}
+			catchUp = false
+			continue
+		}
 		var start time.Time
 		var thing string
 		select {
 		case <-portal.stop:
 			return
-		case evt := <-portal.Events:
-			start = time.Now()
-			switch evt := evt.(type) {
-			case imessage.MessageEvent:
-				thing = "iMessage"
-				portal.HandleiMessage(evt.Message)
-			case *imessage.ReadReceipt:
-				thing = "read receipt"
-				portal.HandleiMessageReadReceipt(evt)
-			case *imessage.SendMessageStatus:
-				thing = "message status"
-				portal.HandleiMessageSendMessageStatus(evt)
-			case *imessage.TypingNotification, *imessage.ChatInfo:
-				thing = "unexpected event"
+		case result := <-portal.handover:
+			tryHandover()
+			// StartupSync handles backfill if this attempt succeeded.
+			catchUp = waiting && portal.bridge.Config.Bridge.Backfill.Enable
+			result <- !waiting
+			continue
+		case <-retry:
+			select {
+			case <-portal.bridge.stop:
+				portal.stopLoop()
+				return
+			default:
 			}
+			tryHandover()
+			continue
+		case evt := <-portal.Events:
+			if waiting {
+				pending = append(pending, evt)
+				if retry == nil {
+					tryHandover()
+				}
+				continue
+			}
+			start = time.Now()
+			thing = portal.handleRemoteEvent(evt)
 		case resume := <-portal.loopPause:
 			thing = "loop pause"
 			start = time.Now()
@@ -1094,6 +1165,22 @@ func (portal *Portal) handleMessageLoop() {
 			}
 		}
 		portal.log.Debugfln("Handled %s in %s (queued: %d/%d)", thing, time.Since(start), len(portal.Events), len(portal.MatrixMessages))
+	}
+}
+
+func (portal *Portal) handleRemoteEvent(evt imessage.Event) string {
+	switch evt := evt.(type) {
+	case imessage.MessageEvent:
+		portal.HandleiMessage(evt.Message)
+		return "iMessage"
+	case *imessage.ReadReceipt:
+		portal.HandleiMessageReadReceipt(evt)
+		return "read receipt"
+	case *imessage.SendMessageStatus:
+		portal.HandleiMessageSendMessageStatus(evt)
+		return "message status"
+	default:
+		return "unexpected event"
 	}
 }
 
@@ -1438,9 +1525,7 @@ func (portal *Portal) preCreateDMSync(profileOverride *ProfileOverride) {
 	if profileOverride != nil {
 		puppet.SyncWithProfileOverride(*profileOverride)
 	}
-	portal.Name = puppet.Displayname
-	portal.AvatarURL = puppet.AvatarURL
-	portal.AvatarHash = puppet.AvatarHash
+	portal.Name, portal.AvatarURL, portal.AvatarHash = puppet.profileSnapshot()
 }
 
 func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride) error {
@@ -2456,10 +2541,11 @@ func (portal *Portal) setMembership(inviter *appservice.IntentAPI, puppet *Puppe
 			portal.log.Warnfln("Failed to ensure %s is invited to %s: %v", puppet.MXID, portal.MXID, err)
 		}
 	}
+	name, avatar, _ := puppet.profileSnapshot()
 	resp, err := puppet.Intent.SendMassagedStateEvent(portal.MXID, event.StateMember, puppet.MXID.String(), &event.MemberEventContent{
 		Membership:  membership,
-		AvatarURL:   puppet.AvatarURL.CUString(),
-		Displayname: puppet.Displayname,
+		AvatarURL:   avatar.CUString(),
+		Displayname: name,
 	}, ts)
 	if err != nil {
 		puppet.log.Warnfln("Failed to set membership to %s in %s: %v", membership, portal.MXID, err)
@@ -2833,7 +2919,7 @@ func (portal *Portal) getIntentForMessage(msg *imessage.MessageHeader) *appservi
 			localID = portal.Identifier.LocalID
 		}
 		puppet := portal.bridge.GetPuppetByLocalID(localID)
-		if len(puppet.Displayname) == 0 {
+		if len(puppet.GetDisplayname()) == 0 {
 			portal.log.Debugfln("Displayname of %s is empty, syncing before handling %s", puppet.ID, msg.GUID)
 			puppet.Sync()
 		}
@@ -3195,42 +3281,93 @@ func (portal *Portal) filteredGhost() *appservice.IntentAPI {
 	return portal.bridge.AS.Intent(portal.bridge.FormatPuppetMXID(rawID))
 }
 
-// handOverFilteredRoom moves the room of an SMS filter category from its
-// suffixed ghost to the sender's plain ghost (#66). The suffixed ghost only
-// leaves once the plain one is joined with power level 100, so after an error
-// it can be tried again. It does nothing to a room that was already moved.
-func (portal *Portal) handOverFilteredRoom() error {
+// Run startup's attempt on the same loop as live messages and retries.
+func (portal *Portal) handOverFilteredRoom() bool {
+	if portal.handover == nil {
+		return true
+	}
+	result := make(chan bool, 1)
+	select {
+	case portal.handover <- result:
+		return <-result
+	case <-portal.loopDone:
+		return false
+	}
+}
+
+// prepareFilteredRoom gates delivery on joining, getting power and checking
+// for a real user. Return the old ghost only if handover still needs finishing.
+func (portal *Portal) prepareFilteredRoom() (*appservice.IntentAPI, error) {
 	old := portal.filteredGhost()
 	if old == nil || portal.MXID == "" {
-		return nil
+		return nil, nil
 	}
 	puppet := portal.GetDMPuppet()
 	if err := portal.joinPlainGhost(puppet.Intent, old); err != nil {
-		return err
+		return nil, err
 	}
 	if err := portal.empowerPlainGhost(puppet.Intent, old); err != nil {
-		return err
+		return nil, err
 	}
-	// The room still has the suffix in its name, and Sync only updates rooms
-	// when the ghost itself changes.
-	puppet.Sync()
-	puppet.updatePortalNameValue(puppet.Displayname)
-	puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
-
 	members, err := puppet.Intent.JoinedMembers(portal.MXID)
 	if err != nil {
-		return fmt.Errorf("failed to get joined members: %w", err)
+		return nil, fmt.Errorf("failed to get joined members: %w", err)
 	}
 	if _, ok := members.Joined[puppet.MXID]; !ok {
-		return fmt.Errorf("%s isn't in the room after joining", puppet.MXID)
+		return nil, fmt.Errorf("%s isn't in the room after joining", puppet.MXID)
+	}
+	if portal.cleanupIfNoUsers(members.Joined) {
+		return nil, nil
 	}
 	if _, ok := members.Joined[old.UserID]; !ok {
-		return nil
+		return nil, nil
 	}
-	if _, err = old.LeaveRoom(portal.MXID); err != nil {
+	return old, nil
+}
+
+func (portal *Portal) finishFilteredRoom(old *appservice.IntentAPI) error {
+	puppet := portal.GetDMPuppet()
+	if err := portal.syncHandoverProfile(puppet); err != nil {
+		return err
+	}
+	if _, err := old.LeaveRoom(portal.MXID); err != nil {
 		return fmt.Errorf("failed to leave as %s: %w", old.UserID, err)
 	}
 	portal.log.Infofln("Moved room from %s to %s", old.UserID, puppet.MXID)
+	return nil
+}
+
+// Keep the old ghost joined as a retry marker until room metadata and the
+// creator in both bridge events have been published successfully.
+func (portal *Portal) syncHandoverProfile(puppet *Puppet) error {
+	contact, err := portal.bridge.IM.GetContactInfo(puppet.ID)
+	if err != nil && !errors.Is(err, imessage.ErrContactNotFound) {
+		return fmt.Errorf("failed to get contact: %w", err)
+	}
+	puppet.SyncWithContact(contact)
+	name, avatar, hash := puppet.profileSnapshot()
+	if name == "" || (contact != nil && len(contact.Avatar) > 0 && (hash == nil || avatar.IsEmpty())) {
+		return errors.New("plain ghost profile sync incomplete")
+	}
+	portal.roomCreateLock.Lock()
+	defer portal.roomCreateLock.Unlock()
+	if portal.shouldSetDMRoomMetadata() {
+		if portal.Name != name {
+			if _, err = puppet.Intent.SetRoomName(portal.MXID, name); err != nil {
+				return fmt.Errorf("failed to set room name: %w", err)
+			}
+		}
+		if portal.AvatarURL != avatar {
+			if _, err = puppet.Intent.SetRoomAvatar(portal.MXID, avatar); err != nil {
+				return fmt.Errorf("failed to set room avatar: %w", err)
+			}
+		}
+	}
+	portal.Name, portal.AvatarURL, portal.AvatarHash = name, avatar, hash
+	portal.Update(nil)
+	if !portal.updateBridgeInfo() {
+		return errors.New("failed to publish handover bridge info")
+	}
 	return nil
 }
 
@@ -3293,15 +3430,22 @@ func (portal *Portal) CleanupIfEmpty(deleteIfForbidden bool) (deleted bool, join
 		return false, nil
 	}
 
-	for userID := range members.Joined {
+	if portal.cleanupIfNoUsers(members.Joined) {
+		return true, nil
+	}
+	return false, members.Joined
+}
+
+func (portal *Portal) cleanupIfNoUsers(joined map[id.UserID]mautrix.JoinedMember) bool {
+	for userID := range joined {
 		if _, isPuppet := portal.bridge.ParsePuppetMXID(userID); !isPuppet && userID != portal.bridge.Bot.UserID {
-			return false, members.Joined
+			return false
 		}
 	}
 	portal.log.Infoln("Room seems to be empty, cleaning up...")
 	portal.Delete()
 	portal.Cleanup(false)
-	return true, nil
+	return true
 }
 
 func (portal *Portal) Cleanup(puppetsOnly bool) {
@@ -3323,7 +3467,7 @@ func (portal *Portal) Cleanup(puppetsOnly bool) {
 		}
 		// Still in the room if it was never handed over.
 		if old := portal.filteredGhost(); old != nil {
-			if _, err = old.LeaveRoom(portal.MXID); err != nil {
+			if _, err := old.LeaveRoom(portal.MXID); err != nil {
 				portal.log.Debugln("Failed to leave private chat portal with suffixed ghost:", err)
 			}
 		}

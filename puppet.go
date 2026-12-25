@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gabriel-vasile/mimetype"
@@ -46,8 +47,8 @@ func (br *IMBridge) ParsePuppetMXID(mxid id.UserID) (string, bool) {
 	}
 
 	localID := match[1]
-	if number, err := strconv.Atoi(localID); err == nil {
-		return fmt.Sprintf("+%d", number), true
+	if _, err := strconv.Atoi(localID); err == nil {
+		return "+" + localID, true
 	}
 	localpart, err := id.DecodeUserLocalpart(localID)
 	if err != nil {
@@ -137,6 +138,11 @@ func (br *IMBridge) NewPuppet(dbPuppet *database.Puppet) *Puppet {
 type Puppet struct {
 	*database.Puppet
 
+	// Serialize profile changes through the Matrix request and database save.
+	// Room creation can hold roomCreateLock while syncing, so never take a
+	// portal lock while holding profileMu.
+	profileMu sync.Mutex
+
 	bridge *IMBridge
 	log    log.Logger
 
@@ -147,11 +153,21 @@ type Puppet struct {
 var _ bridge.Ghost = (*Puppet)(nil)
 var _ bridge.GhostWithProfile = (*Puppet)(nil)
 
+func (puppet *Puppet) profileSnapshot() (string, id.ContentURI, *[32]byte) {
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
+	return puppet.Displayname, puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash)
+}
+
 func (puppet *Puppet) GetDisplayname() string {
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
 	return puppet.Displayname
 }
 
 func (puppet *Puppet) GetAvatarURL() id.ContentURI {
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
 	return puppet.AvatarURL
 }
 
@@ -171,7 +187,7 @@ func (puppet *Puppet) GetMXID() id.UserID {
 	return puppet.MXID
 }
 
-func (puppet *Puppet) UpdateName(contact *imessage.Contact) bool {
+func (puppet *Puppet) updateNameLocked(contact *imessage.Contact) bool {
 	if puppet.NameOverridden {
 		// Never replace custom names with contact list names
 		return false
@@ -179,7 +195,7 @@ func (puppet *Puppet) UpdateName(contact *imessage.Contact) bool {
 		// Don't update displayname if there's no contact list name available
 		return false
 	}
-	updated, err := puppet.UpdateNameDirect(contact.Name())
+	updated, err := puppet.updateNameDirectLocked(contact.Name())
 	if err != nil {
 		puppet.log.Warnln(err)
 	}
@@ -189,6 +205,12 @@ func (puppet *Puppet) UpdateName(contact *imessage.Contact) bool {
 // UpdateNameDirect sets the ghost's name, or its handle if name is empty, and
 // returns whether it changed. The caller saves the puppet.
 func (puppet *Puppet) UpdateNameDirect(name string) (bool, error) {
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
+	return puppet.updateNameDirectLocked(name)
+}
+
+func (puppet *Puppet) updateNameDirectLocked(name string) (bool, error) {
 	if len(name) == 0 {
 		// TODO format if phone numbers
 		name = puppet.ID
@@ -197,11 +219,11 @@ func (puppet *Puppet) UpdateNameDirect(name string) (bool, error) {
 	if puppet.Displayname == newName {
 		return false, nil
 	}
-	err := puppet.setFormattedName(newName)
+	err := puppet.setFormattedNameLocked(newName)
 	return err == nil, err
 }
 
-func (puppet *Puppet) setFormattedName(name string) error {
+func (puppet *Puppet) setFormattedNameLocked(name string) error {
 	if err := puppet.Intent.SetDisplayName(name); err != nil {
 		return fmt.Errorf("failed to set display name: %w", err)
 	}
@@ -210,14 +232,14 @@ func (puppet *Puppet) setFormattedName(name string) error {
 	return nil
 }
 
-func (puppet *Puppet) UpdateAvatar(contact *imessage.Contact) bool {
+func (puppet *Puppet) updateAvatarLocked(contact *imessage.Contact) bool {
 	if contact == nil {
 		return false
 	}
-	return puppet.UpdateAvatarFromBytes(context.Background(), contact.Avatar)
+	return puppet.updateAvatarFromBytesLocked(context.Background(), contact.Avatar)
 }
 
-func (puppet *Puppet) UpdateAvatarFromBytes(ctx context.Context, avatar []byte) bool {
+func (puppet *Puppet) updateAvatarFromBytesLocked(ctx context.Context, avatar []byte) bool {
 	if len(avatar) == 0 {
 		return false
 	}
@@ -231,12 +253,12 @@ func (puppet *Puppet) UpdateAvatarFromBytes(ctx context.Context, avatar []byte) 
 			puppet.log.Warnln("Failed to upload avatar:", err)
 			return false
 		}
-		return puppet.UpdateAvatarFromMXC(ctx, resp.ContentURI)
+		return puppet.updateAvatarFromMXCLocked(ctx, resp.ContentURI)
 	}
 	return false
 }
 
-func (puppet *Puppet) UpdateAvatarFromMXC(ctx context.Context, mxc id.ContentURI) bool {
+func (puppet *Puppet) updateAvatarFromMXCLocked(ctx context.Context, mxc id.ContentURI) bool {
 	err := setAvatarURL(ctx, puppet.Intent, mxc)
 	if err != nil {
 		puppet.AvatarHash = nil
@@ -427,23 +449,28 @@ func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 		puppet.log.Warnfln("Failed to read override avatar from %s: %v", url, err)
 		return
 	}
-	puppet.UpdateAvatarFromBytes(ctx, body)
+
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
+	puppet.updateAvatarFromBytesLocked(ctx, body)
 }
 
-func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
+func (puppet *Puppet) syncAvatarWithRawURLLocked(rawURL string) {
 	mxc, err := id.ParseContentURI(rawURL)
 	if err != nil {
 		puppet.bridge.goBackground(func() { puppet.backgroundAvatarUpdate(rawURL) })
 		return
 	}
-	puppet.UpdateAvatarFromMXC(context.Background(), mxc)
+	puppet.updateAvatarFromMXCLocked(context.Background(), mxc)
 }
 
 // SyncWithProfileOverride applies a client's profile hint. Contact names can
 // replace the name later, and it doesn't replace one set by EditProfile.
 func (puppet *Puppet) SyncWithProfileOverride(override ProfileOverride) {
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
 	if len(override.Displayname) > 0 && !puppet.NameOverridden {
-		updated, err := puppet.UpdateNameDirect(override.Displayname)
+		updated, err := puppet.updateNameDirectLocked(override.Displayname)
 		if err != nil {
 			puppet.log.Warnln(err)
 		} else if updated {
@@ -451,14 +478,14 @@ func (puppet *Puppet) SyncWithProfileOverride(override ProfileOverride) {
 		}
 	}
 	if len(override.PhotoURL) > 0 {
-		puppet.syncAvatarWithRawURL(override.PhotoURL)
+		puppet.syncAvatarWithRawURLLocked(override.PhotoURL)
 	}
 }
 
-func (puppet *Puppet) saveProfileName(name string, overridden bool) error {
+func (puppet *Puppet) saveProfileNameLocked(name string, overridden bool) error {
 	// After a failed save and restart, the stored name can be stale. Let
 	// the intent check Matrix and skip the PUT if the name already matches.
-	if err := puppet.setFormattedName(puppet.bridge.Config.Bridge.FormatDisplayname(name)); err != nil {
+	if err := puppet.setFormattedNameLocked(puppet.bridge.Config.Bridge.FormatDisplayname(name)); err != nil {
 		return err
 	}
 	// Keep the name Matrix accepted in memory. Always retry the write even
@@ -473,14 +500,16 @@ func (puppet *Puppet) saveProfileName(name string, overridden bool) error {
 // EditProfile applies an explicit profile edit. The name is kept until
 // ResetProfile.
 func (puppet *Puppet) EditProfile(override ProfileOverride) error {
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
 	if len(override.Displayname) > 0 {
 		// Save before the avatar download starts changing fields in the background.
-		if err := puppet.saveProfileName(override.Displayname, true); err != nil {
+		if err := puppet.saveProfileNameLocked(override.Displayname, true); err != nil {
 			return err
 		}
 	}
 	if len(override.PhotoURL) > 0 {
-		puppet.syncAvatarWithRawURL(override.PhotoURL)
+		puppet.syncAvatarWithRawURLLocked(override.PhotoURL)
 	}
 	return nil
 }
@@ -493,14 +522,17 @@ func (puppet *Puppet) ResetProfile() error {
 	if contact.HasName() {
 		name = contact.Name()
 	}
-	if err := puppet.saveProfileName(name, false); err != nil {
+
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
+	if err := puppet.saveProfileNameLocked(name, false); err != nil {
 		return err
 	}
-	puppet.SyncWithContact(contact)
+	puppet.syncWithContactLocked(contact)
 	return nil
 }
 
-func (puppet *Puppet) UpdateContactInfo() bool {
+func (puppet *Puppet) updateContactInfoLocked() bool {
 	if puppet.bridge.Config.Homeserver.Software != bridgeconfig.SoftwareHungry {
 		return false
 	}
@@ -531,9 +563,15 @@ func (puppet *Puppet) SyncWithContact(contact *imessage.Contact) {
 }
 
 func (puppet *Puppet) syncWithContact(contact *imessage.Contact) (nameUpdated, avatarUpdated bool) {
-	nameUpdated = puppet.UpdateName(contact)
-	avatarUpdated = puppet.UpdateAvatar(contact)
-	contactInfoUpdated := puppet.UpdateContactInfo()
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
+	return puppet.syncWithContactLocked(contact)
+}
+
+func (puppet *Puppet) syncWithContactLocked(contact *imessage.Contact) (nameUpdated, avatarUpdated bool) {
+	nameUpdated = puppet.updateNameLocked(contact)
+	avatarUpdated = puppet.updateAvatarLocked(contact)
+	contactInfoUpdated := puppet.updateContactInfoLocked()
 	if nameUpdated || avatarUpdated || contactInfoUpdated {
 		puppet.Update()
 	}

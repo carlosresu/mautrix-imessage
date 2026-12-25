@@ -323,14 +323,9 @@ func (br *IMBridge) Start() {
 	go br.pendingTapbackRedactionSweepLoop()
 }
 
-// startEvents hands existing SMS filter rooms over, then starts handling
-// iMessage events. A plain ghost that isn't in its room yet can't bridge them.
+// Existing filtered rooms gate their own events so a failed handover cannot
+// hold up the connector or unrelated rooms.
 func (br *IMBridge) startEvents() {
-	for _, portal := range br.GetAllPortals() {
-		if err := portal.handOverFilteredRoom(); err != nil {
-			portal.log.Errorln("Failed to move room to the sender's plain ghost, will retry in startup sync:", err)
-		}
-	}
 	go br.IMHandler.Start()
 }
 
@@ -343,13 +338,14 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 	bridgeInfoUpdated := true
 	alreadySynced := make(map[string]bool)
 	for _, portal := range br.GetAllPortals() {
-		handoverErr := portal.handOverFilteredRoom()
-		if handoverErr != nil {
-			portal.log.Errorln("Failed to move room to the sender's plain ghost, will retry on next start:", handoverErr)
+		if !portal.handOverFilteredRoom() {
+			// A forbidden response here doesn't mean the room is gone. Don't
+			// advance its history cursor while live messages are waiting.
+			alreadySynced[portal.GUID] = true
+			bridgeInfoUpdated = false
+			continue
 		}
-		// Until the plain ghost is in the room, M_FORBIDDEN doesn't mean the
-		// room is gone.
-		deleted, joined := portal.CleanupIfEmpty(handoverErr == nil)
+		deleted, joined := portal.CleanupIfEmpty(true)
 		if deleted || portal.MXID == "" {
 			continue
 		}
