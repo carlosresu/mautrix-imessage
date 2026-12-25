@@ -215,7 +215,10 @@ func (portal *Portal) reIDLocked(newGUID string, paused bool) reIDOutcome {
 		return reIDFailed
 	}
 	delete(br.portalsByGUID, oldGUID)
+	retry := portal.getTapbackRetry()
+	portal.setTapbackRetry(nil)
 	portal.GUID = newGUID
+	portal.setTapbackRetry(retry)
 	portal.Identifier = imessage.ParseIdentifier(newGUID)
 	portal.zlog, portal.log = portalLoggers(br, newGUID)
 	br.portalsByGUID[newGUID] = portal
@@ -923,8 +926,11 @@ func (portal *Portal) sync(backfill bool, members joinedMembersSnapshot) {
 
 	if backfill && portal.bridge.Config.Bridge.Backfill.Enable {
 		portal.lockBackfill()
-		portal.forwardBackfill()
-		portal.unlockBackfill()
+		defer portal.unlockBackfill()
+		// The loop may have exited while we waited for it to park.
+		if !portal.stopped.Load() {
+			portal.forwardBackfill()
+		}
 	}
 }
 
@@ -1490,7 +1496,9 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	doBackfill := portal.bridge.Config.Bridge.Backfill.Enable && portal.bridge.Config.Bridge.Backfill.InitialLimit > 0
 	if doBackfill {
 		portal.log.Debugln("Locking backfill (create)")
-		portal.lockBackfill()
+		// We still hold roomCreateLock. Don't wait for an in-flight event
+		// while creating the room.
+		portal.pauseLoop(false)
 	}
 	portal.MXID = resp.RoomID
 	portal.log.Debugln("Storing created room ID", portal.MXID, "in database")
@@ -1541,7 +1549,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 			portal.log.Debugln("Starting initial backfill")
 			portal.forwardBackfill()
 			portal.log.Debugln("Unlocking backfill (create)")
-			portal.unlockBackfill()
+			portal.resumeLoop()
 		}()
 	}
 	portal.log.Debugln("Finished creating Matrix room")
@@ -3016,6 +3024,12 @@ func (portal *Portal) handleIMGroupChange(msg *imessage.MessageHeader, apply fun
 }
 
 func (portal *Portal) HandleiMessageTapback(msg *imessage.Tapback) {
+	portal.handleiMessageTapback(msg, nil)
+}
+
+// Backfill passes its working retry map so its next checkpoint cannot
+// restore a pending write cancelled by a removal.
+func (portal *Portal) handleiMessageTapback(msg *imessage.Tapback, retry tapbackRetry) {
 	portal.log.Debugln("Starting handling of iMessage tapback", msg.GUID, "to", msg.Target.GUID)
 	target := portal.getTargetMessage(msg.Target)
 	if target == nil {
@@ -3034,15 +3048,18 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Tapback) {
 		senderGUID: senderGUID,
 	}
 	existing := portal.bridge.DB.Tapback.GetByGUID(portal.GUID, target.GUID, target.Part, senderGUID)
+	if retry == nil {
+		retry = portal.getTapbackRetry()
+	}
 	if msg.Remove {
-		if existing == nil {
-			portal.redactReplacedTapbacks(key, intent, msg.SenderText())
-			return
+		if portal.retireTapback(key, intent, msg, existing, retry) {
+			portal.saveTapbackRetry(retry)
 		}
-		portal.redactReplacedTapbacks(key, intent, msg.SenderText(), existing.MXID)
-		existing.Delete()
+		if existing != nil {
+			existing.Delete()
+		}
 		return
-	} else if existing != nil && existing.Type == msg.Type && existing.Emoji == msg.CustomEmoji {
+	} else if retry.isDuplicate(key, msg, existing) {
 		portal.redactReplacedTapbacks(key, intent, msg.SenderText())
 		portal.log.Debugfln("Ignoring tapback from %s to %s: type is same", msg.SenderText(), target.GUID)
 		return
@@ -3054,11 +3071,6 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Tapback) {
 			Type:    event.RelAnnotation,
 			Key:     msg.Emoji(),
 		},
-	}
-
-	var prevMXID id.EventID
-	if existing != nil {
-		prevMXID = existing.MXID
 	}
 
 	var resp *mautrix.RespSendEvent
@@ -3073,7 +3085,13 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Tapback) {
 		return
 	}
 
-	portal.redactReplacedTapbacks(key, intent, msg.SenderText(), prevMXID)
+	if resp == nil || resp.EventID == "" {
+		portal.log.Errorfln("Missing event ID for tapback %s", msg.GUID)
+		return
+	}
+	if portal.retireTapback(key, intent, msg, existing, retry) {
+		portal.saveTapbackRetry(retry)
+	}
 
 	if existing == nil {
 		tapback := portal.bridge.DB.Tapback.New()
@@ -3149,6 +3167,7 @@ func (portal *Portal) Delete() {
 
 func (portal *Portal) unlockedDelete() {
 	portal.Portal.Delete()
+	portal.setTapbackRetry(nil)
 	portal.unlockedRemoveFromCacheAndStop()
 }
 
