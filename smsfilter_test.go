@@ -175,21 +175,20 @@ func TestStartupHandsOverFilteredRoom(t *testing.T) {
 	}
 }
 
-// The connector's events only start after existing rooms were handed over: the
-// plain ghost couldn't bridge a message into a room it isn't in.
-func TestFilteredRoomHandedOverBeforeEvents(t *testing.T) {
+// Live delivery can precede startup's first handover attempt.
+func TestFilteredRoomBeforeStartup(t *testing.T) {
 	t.Parallel()
 	r := newFilteredRoom(t)
 	r.im.Emit(imessage.MessageEvent{Message: &imessage.Text{
 		MessageHeader:  imessage.MessageHeader{GUID: "code", ChatGUID: r.portal.GUID, Sender: imessage.Identifier{LocalID: filteredCode, Service: "SMS"}, Time: time.Now()},
 		MessageContent: imessage.MessageContent{Body: "Your code is 1234"},
 	}})
-	r.br.startEvents()
+	go r.br.IMHandler.Start()
 	waitUntil(t, func() bool { return len(r.hs.events(room, "m.room.message")) == 1 }, "the message to be bridged")
-	if sender := r.hs.events(room, "m.room.message")[0].Sender; sender != r.ghost {
-		t.Errorf("expected the plain ghost to send it, got %s", sender)
+	if sender := r.hs.events(room, "m.room.message")[0].Sender; sender != r.old {
+		t.Errorf("expected the joined ghost to send it, got %s", sender)
 	}
-	r.br.background.Wait()
+	r.startup()
 	r.expectHandedOver(t, shortCode)
 }
 
@@ -292,35 +291,68 @@ func filteredTestMessage(p *Portal, guid string, at time.Time) *imessage.Text {
 	}
 }
 
-func TestFilteredRoomQueuesMessagesDuringHandover(t *testing.T) {
-	t.Parallel()
-	r := newFilteredRoom(t)
-	r.br.Config.Bridge.Backfill.Enable = true
-	seedMessage(r.br, r.portal, "old", 0, "$old")
-	now := time.Now()
-	a, b := filteredTestMessage(r.portal, "A", now.Add(-time.Second)), filteredTestMessage(r.portal, "B", now)
-	restore := r.hs.fail(func(req hsRequest) bool { return req.Room == room && on("invite")(req) }, http.StatusForbidden, "M_FORBIDDEN")
-	r.br.startEvents()
-	r.im.Emit(imessage.MessageEvent{Message: a})
-	waitUntil(t, func() bool { return r.hs.count(on("invite")) >= 2 }, "both invites to fail")
-	r.startup()        // Startup also failed, so the loop must retry catch-up.
-	r.im.setHistory(b) // Partial history must not put B ahead of A.
-	other := seedPortal(t, r.br, "SMS;-;45678", "!other:example.com")
-	r.im.Emit(imessage.MessageEvent{Message: b})
-	r.im.Emit(imessage.MessageEvent{Message: filteredTestMessage(other, "other", now)})
-	waitUntil(t, func() bool { return r.br.DB.Message.GetLastByGUID(other.GUID, "other") != nil }, "unrelated room to progress")
-	if len(r.hs.events(room, "m.room.message")) != 0 {
-		t.Fatal("sent messages before joining")
-	}
-	restore()
-	waitUntil(t, func() bool { return r.br.DB.Message.GetLastByGUID(r.portal.GUID, "B") != nil }, "automatic retry without another live event")
-	waitUntil(t, func() bool { return r.im.callCount("GetMessagesSinceDate") > 0 }, "deferred startup backfill")
-	r.im.setHistory(a, b)
-	r.startup()
-	r.startup()
-	events := r.hs.events(room, "m.room.message")
-	if len(events) != 2 || events[0].JSON()["body"] != "A" || events[1].JSON()["body"] != "B" {
-		t.Fatalf("expected A then B exactly once, got %v", events)
+func TestFilteredRoomFallsBackUntilSync(t *testing.T) {
+	for name, fail := range map[string]func(hsRequest) bool{"invite": on("invite"), "power": putPowerLevels} {
+		for _, history := range []bool{false, true} {
+			mode := "live"
+			if history {
+				mode = "history"
+			}
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				r := newFilteredRoom(t)
+				r.br.Config.Bridge.Backfill.Enable = history
+				restore := r.hs.fail(fail, http.StatusForbidden, "M_FORBIDDEN")
+				seedMessage(r.br, r.portal, "old", 0, "$old")
+				now := time.Now()
+				older := filteredTestMessage(r.portal, "offline", now.Add(-time.Second*2))
+				a, b := filteredTestMessage(r.portal, "A", now.Add(-time.Second)), filteredTestMessage(r.portal, "B", now)
+				b.Sender.LocalID = shortCode
+				r.im.setHistory(older)
+				if history {
+					r.startup()
+				}
+				go r.br.IMHandler.Start()
+				r.im.Emit(imessage.MessageEvent{Message: a})
+				waitUntil(t, func() bool { return r.br.DB.Message.GetLastByGUID(r.portal.GUID, "A") != nil }, "A from the original ghost")
+				if !history {
+					r.startup()
+				}
+				r.im.Emit(imessage.MessageEvent{Message: b})
+				waitUntil(t, func() bool { return r.br.DB.Message.GetLastByGUID(r.portal.GUID, "B") != nil }, "B from the original ghost")
+				if r.portal.MainIntent().UserID != r.old || r.portal.roomFeaturesIntent().UserID != r.old {
+					t.Fatal("inconsistent fallback sender")
+				}
+				r.im.setHistory(older, a, b)
+				restore()
+				r.br.periodicSyncOnce()
+				r.br.background.Wait()
+				r.expectHandedOver(t, shortCode)
+				r.startup()
+				r.im.Emit(imessage.MessageEvent{Message: filteredTestMessage(r.portal, "C", now.Add(time.Second))})
+				waitUntil(t, func() bool { return r.br.DB.Message.GetLastByGUID(r.portal.GUID, "C") != nil }, "C from the plain ghost")
+				want := []string{"A", "B", "C"}
+				if history {
+					want = append([]string{"offline"}, want...)
+				}
+				got := r.hs.events(room, "m.room.message")
+				if len(got) != len(want) {
+					t.Fatalf("expected %v, got %d events", want, len(got))
+				}
+				for i, body := range want {
+					sender := r.old
+					if body == "C" {
+						sender = r.ghost
+					}
+					if got[i].Sender != sender || got[i].JSON()["body"] != body {
+						t.Errorf("event %d: got %s from %s, expected %s from %s", i, got[i].JSON()["body"], got[i].Sender, body, sender)
+					}
+				}
+				if r.hs.count(func(req hsRequest) bool { return req.Actor == r.old && req.Route == "join" }) != 0 {
+					t.Fatal("rejoined the legacy ghost")
+				}
+			})
+		}
 	}
 }
 
@@ -338,8 +370,14 @@ func TestFilteredRoomRepublishesCreator(t *testing.T) {
 	if r.membership(r.old) != "join" {
 		t.Fatal("lost retry marker after bridge info failure")
 	}
+	go r.br.IMHandler.Start()
+	r.im.Emit(imessage.MessageEvent{Message: filteredTestMessage(r.portal, "live", time.Now())})
+	waitUntil(t, func() bool { return r.br.DB.Message.GetLastByGUID(r.portal.GUID, "live") != nil }, "plain ghost during metadata failure")
+	if got := r.hs.events(room, "m.room.message"); len(got) != 1 || got[0].Sender != r.ghost {
+		t.Fatal("metadata failure blocked plain sender")
+	}
 	restore()
-	r.startup()
+	r.br.periodicSyncOnce()
 	for _, typ := range []string{"m.bridge", "uk.half-shot.bridge"} {
 		if got := r.hs.state(room, typ, key)["creator"]; got != string(r.ghost) {
 			t.Errorf("%s creator = %v", typ, got)
@@ -385,56 +423,200 @@ func TestFilteredRoomAvatarHandover(t *testing.T) {
 	}
 }
 
-func TestFilteredRoomDeliversDuringMetadataRetry(t *testing.T) {
+func TestFilteredRoomCleanupOnFailedHandover(t *testing.T) {
 	t.Parallel()
 	r := newFilteredRoom(t)
-	r.br.DB.KV.Set(database.KVBridgeInfoVersion, database.ExpectedBridgeInfoVersion)
-	key := r.portal.getBridgeInfoStateKey()
-	r.hs.setState(room, "m.bridge", key, map[string]any{"creator": string(r.old)})
-	restore := r.hs.fail(func(req hsRequest) bool { return on("state", "m.bridge")(req) && isPut(req) }, http.StatusForbidden, "M_FORBIDDEN")
+	setJoined(r.hs, room, testUser, map[string]any{"membership": "leave"})
+	r.hs.fail(on("invite"), http.StatusForbidden, "M_FORBIDDEN")
 	r.startup()
-	writes := r.hs.count(on("state", "m.bridge"), isPut)
-	r.br.startEvents()
-	for _, guid := range []string{"A", "B"} {
-		r.im.Emit(imessage.MessageEvent{Message: filteredTestMessage(r.portal, guid, time.Now())})
-	}
-	waitUntil(t, func() bool {
-		return r.hs.count(on("state", "m.bridge"), isPut) > writes && r.br.DB.Message.GetLastByGUID(r.portal.GUID, "B") != nil
-	}, "delivery while bridge info is still failing")
-	if r.membership(r.old) != "join" || r.hs.state(room, "m.bridge", key)["creator"] != string(r.old) {
-		t.Fatal("expected the old ghost to stay until metadata repair")
-	}
-	restore()
-	waitUntil(t, func() bool { return r.membership(r.old) == "leave" }, "automatic metadata repair")
-	if got := r.hs.state(room, "m.bridge", key)["creator"]; got != string(r.ghost) {
-		t.Fatalf("creator after retry = %v", got)
-	}
-	events := r.hs.events(room, "m.room.message")
-	if len(events) != 2 || events[0].JSON()["body"] != "A" || events[1].JSON()["body"] != "B" {
-		t.Fatalf("expected A then B exactly once, got %v", events)
+	if r.br.DB.Portal.GetByMXID(room) != nil || r.membership(r.old) != "leave" {
+		t.Fatal("abandoned room survived failed handover")
 	}
 }
 
-func TestFilteredRoomRetryCleansUpBeforeDelivery(t *testing.T) {
+func TestFilteredRoomHandoverOnlyUpdatesItsRoom(t *testing.T) {
 	t.Parallel()
 	r := newFilteredRoom(t)
-	r.br.Config.Bridge.Backfill.Enable = true
-	seedMessage(r.br, r.portal, "old", 0, "$old")
+	other := seedPortal(t, r.br, "SMS;-;"+shortCode+"(smsfp)", "!other:example.com")
+	r.im.setContact(shortCode, &imessage.Contact{FirstName: "Bank", Avatar: minimalPNG})
+	if _, ok := r.portal.syncFilteredRoom(true); !ok {
+		t.Fatal("failed migration")
+	}
+	r.br.background.Wait()
+	if other.Name != "" || !other.AvatarURL.IsEmpty() {
+		t.Fatal("migration changed another room")
+	}
+	r.expectHandedOver(t, "Bank")
+}
+
+func TestFilteredPortalCandidates(t *testing.T) {
+	t.Parallel()
+	br, _, _ := newTestBridge(t)
+	const handle = "a%_[]*'@example.com"
+	want := seedPortal(t, br, "SMS;-;"+handle+"(smsft)(smsfp)", room)
+	if !want.reID("any;-;" + handle + "(smsft)(smsfp)") {
+		t.Fatal("failed to migrate portal")
+	}
+	if br.GetPortalByGUIDIfExists("SMS;-;"+handle+"(smsft)(smsfp)") != want {
+		t.Fatal("lost SMS alias")
+	}
+	seedPortal(t, br, "SMS;-;"+handle+"(smsft)extra", "!invalid:example.com")
+	seedPortal(t, br, "SMS;-;axz[]*'@example.com(smsft)", "!other:example.com")
+	seedPortal(t, br, "SMS;+;"+handle+"(smsft)", "!group:example.com")
+	second := seedPortal(t, br, "RCS;-;"+handle+"(smsft_fi)", "!rcs:example.com")
+	if got := br.filteredPortals(handle); len(got) != 2 || !slices.Contains(got, want) || !slices.Contains(got, second) {
+		t.Fatalf("expected only the two filtered DMs, got %v", got)
+	}
+}
+
+func TestFilteredRoomRestartMembership(t *testing.T) {
+	t.Parallel()
+	r := newFilteredRoom(t)
+	r.startup()
+	r.br = restartBridge(t, r.br, r.hs, withPortalMetaAlways)
+	r.br.StateStore.SetMembership(room, r.ghost, "leave")
+	r.br.StateStore.SetMembership(room, hsBot, "leave")
+	n := r.hs.count()
+	r.startup()
+	reads := 0
+	for _, req := range r.hs.log()[n:] {
+		switch req.Route {
+		case "join", "invite", "leave":
+			t.Errorf("redundant %s for %s", req.Route, req.Actor)
+		case "joined_members":
+			reads++
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("expected one fresh membership check, got %d", reads)
+	}
+	r.br = restartBridge(t, r.br, r.hs, withPortalMetaAlways)
+	r.br.StateStore.SetMembership(room, r.ghost, "join")
+	setJoined(r.hs, room, r.ghost, map[string]any{"membership": "leave"})
+	r.startup()
+	if r.membership(r.ghost) != "join" || r.br.DB.Portal.GetByMXID(room) == nil {
+		t.Fatal("stale cached join prevented recovery")
+	}
+}
+
+func TestFilteredRoomSwitchBetweenSends(t *testing.T) {
+	t.Parallel()
+	r := newFilteredRoom(t)
 	restore := r.hs.fail(on("invite"), http.StatusForbidden, "M_FORBIDDEN")
 	r.startup()
-	msg := filteredTestMessage(r.portal, "queued", time.Now())
-	r.im.setHistory(msg)
-	if ok, _ := r.portal.enqueue(imessage.MessageEvent{Message: msg}, time.Second); !ok {
-		t.Fatal("failed to enqueue live message")
-	}
-	waitUntil(t, func() bool { return len(r.portal.Events) == 0 }, "loop to accept the queued message")
-	setJoined(r.hs, room, testUser, map[string]any{"membership": "leave"})
 	restore()
-	waitClosed(t, r.portal.loopDone, "automatic cleanup of the empty room")
-	if r.br.DB.Portal.GetByMXID(room) != nil || r.membership(r.old) != "leave" || r.membership(r.ghost) != "leave" {
-		t.Fatal("expected the abandoned room to be removed and both ghosts to leave")
+	entered, release := r.hs.gate(on("send", "m.room.message"))
+	defer release()
+	go r.br.IMHandler.Start()
+	r.im.Emit(imessage.MessageEvent{Message: filteredTestMessage(r.portal, "A", time.Now())})
+	waitClosed(t, entered, "old sender to start delivery")
+	done := make(chan struct{})
+	go func() { defer close(done); r.portal.Sync(false) }()
+	waitUntil(t, func() bool {
+		if r.portal.backfillLock.TryLock() {
+			r.portal.backfillLock.Unlock()
+			return false
+		}
+		return true
+	}, "sync to wait for the in-flight send")
+	if r.membership(r.old) != "join" {
+		t.Fatal("retired a sender in use")
 	}
-	if len(r.hs.events(room, "m.room.message")) != 0 || r.im.callCount("GetMessagesSinceDate") != 0 {
-		t.Fatal("delivered or backfilled into the abandoned room")
+	release()
+	waitClosed(t, done, "sender switch")
+	r.im.Emit(imessage.MessageEvent{Message: filteredTestMessage(r.portal, "B", time.Now())})
+	waitUntil(t, func() bool { return r.br.DB.Message.GetLastByGUID(r.portal.GUID, "B") != nil }, "delivery after switch")
+	got := r.hs.events(room, "m.room.message")
+	if len(got) != 2 || got[0].Sender != r.old || got[1].Sender != r.ghost {
+		t.Fatal("sender switch lost or reordered deliveries")
+	}
+}
+
+func TestFilteredRoomNoConfirmedSender(t *testing.T) {
+	t.Parallel()
+	r := newFilteredRoom(t)
+	setJoined(r.hs, room, r.old, map[string]any{"membership": "leave"})
+	r.hs.fail(on("invite"), http.StatusForbidden, "M_FORBIDDEN")
+	r.startup()
+	if r.br.DB.Portal.GetByMXID(room) == nil || r.membership(r.old) != "leave" {
+		t.Fatal("a forbidden membership read deleted the portal or revived its old ghost")
+	}
+}
+
+func TestFilteredRoomSyncReinvitesUser(t *testing.T) {
+	for _, mode := range []string{"manual", "periodic"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			r := newFilteredRoom(t)
+			r.startup()
+			seedMessage(r.br, r.portal, "prior", 0, "$prior")
+			setJoined(r.hs, room, testUser, map[string]any{"membership": "leave"})
+			r.br.StateStore.SetMembership(room, testUser, "leave")
+			reads := r.hs.count(on("joined_members"))
+			if mode == "manual" {
+				r.portal.sync(false, joinedMembersSnapshot{})
+			} else {
+				r.br.periodicSyncOnce()
+			}
+			if r.br.DB.Portal.GetByMXID(room) == nil || r.br.DB.Message.GetLastByGUID(r.portal.GUID, "prior") == nil {
+				t.Fatal("sync deleted the portal or its messages")
+			}
+			if r.membership(testUser) != "invite" {
+				t.Fatal("sync did not re-invite the user")
+			}
+			if r.hs.count(on("joined_members")) != reads {
+				t.Fatal("sync rechecked membership for a completed migration")
+			}
+		})
+	}
+}
+
+func TestFilteredRoomStopWaitsForPeriodicRepair(t *testing.T) {
+	t.Parallel()
+	r := newFilteredRoom(t)
+	bridgeWrite := func(req hsRequest) bool { return on("state", "m.bridge")(req) && isPut(req) }
+	restore := r.hs.fail(bridgeWrite, http.StatusForbidden, "M_FORBIDDEN")
+	r.startup()
+	restore()
+	entered, release := r.hs.gate(bridgeWrite)
+	defer release()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.br.periodicSyncOnce()
+	}()
+	waitClosed(t, entered, "periodic bridge info repair")
+	r.checkStopWaitsForRepair(t, release)
+	waitClosed(t, done, "periodic sync to return")
+}
+
+func TestFilteredRoomStopWaitsForStartupRepair(t *testing.T) {
+	t.Parallel()
+	r := newFilteredRoom(t)
+	r.br.wsOnConnectWait.Add(1)
+	entered, release := r.hs.gate(func(req hsRequest) bool { return on("state", "m.bridge")(req) && isPut(req) })
+	defer release()
+	r.br.Start()
+	waitClosed(t, entered, "startup bridge info repair")
+	r.checkStopWaitsForRepair(t, release)
+}
+
+func (r *filteredRoom) checkStopWaitsForRepair(t *testing.T, release func()) {
+	t.Helper()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		r.br.Stop()
+	}()
+	waitClosed(t, r.br.stop, "shutdown to start")
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned during bridge info repair")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	waitClosed(t, stopped, "shutdown to drain repair")
+	if err := r.br.DB.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

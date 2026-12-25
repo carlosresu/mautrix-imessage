@@ -142,6 +142,8 @@ type Puppet struct {
 	// Room creation can hold roomCreateLock while syncing, so never take a
 	// portal lock while holding profileMu.
 	profileMu sync.Mutex
+	// Only used under profileMu. A migration reconciles its own room.
+	localProfileOnly bool
 
 	bridge *IMBridge
 	log    log.Logger
@@ -228,7 +230,9 @@ func (puppet *Puppet) setFormattedNameLocked(name string) error {
 		return fmt.Errorf("failed to set display name: %w", err)
 	}
 	puppet.Displayname = name
-	puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(name) })
+	if !puppet.localProfileOnly {
+		puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(name) })
+	}
 	return nil
 }
 
@@ -267,7 +271,9 @@ func (puppet *Puppet) updateAvatarFromMXCLocked(ctx context.Context, mxc id.Cont
 	}
 	puppet.AvatarURL = mxc
 	avatarHash := copyAvatarHash(puppet.AvatarHash)
-	puppet.bridge.goBackground(func() { puppet.updatePortalAvatarValue(mxc, avatarHash) })
+	if !puppet.localProfileOnly {
+		puppet.bridge.goBackground(func() { puppet.updatePortalAvatarValue(mxc, avatarHash) })
+	}
 	return true
 }
 
@@ -336,18 +342,21 @@ func copyAvatarHash(hash *[32]byte) *[32]byte {
 	return &copied
 }
 
-func applyMeta(portal *Portal, meta func(portal *Portal)) {
+func applyMeta(portal *Portal, meta func(portal *Portal) bool) {
 	if portal == nil {
 		return
 	}
 	portal.roomCreateLock.Lock()
 	defer portal.roomCreateLock.Unlock()
-	meta(portal)
+	if meta(portal) {
+		portal.Update(nil)
+		portal.UpdateBridgeInfo()
+	}
 }
 
-func (puppet *Puppet) updatePortalMeta(meta func(portal *Portal)) {
+func (puppet *Puppet) updatePortalMeta(meta func(portal *Portal) bool) {
 	seen := make(map[*Portal]bool)
-	for _, service := range []string{"iMessage", "SMS", "RCS", "any"} {
+	for _, service := range imessage.DMServices {
 		chatID := imessage.Identifier{Service: service, LocalID: puppet.ID}.String()
 		portal := puppet.bridge.GetPortalByGUIDIfExists(chatID)
 		if portal == nil || seen[portal] {
@@ -368,43 +377,45 @@ func (puppet *Puppet) updatePortalAvatarValue(avatarURL id.ContentURI, avatarHas
 	if avatarURL.IsEmpty() {
 		return
 	}
-	puppet.updatePortalMeta(func(portal *Portal) {
-		if portal.AvatarURL == avatarURL {
-			return
+	puppet.updatePortalMeta(func(portal *Portal) bool { return applyAvatar(portal, avatarURL, avatarHash) })
+}
+
+func applyAvatar(portal *Portal, avatarURL id.ContentURI, avatarHash *[32]byte) bool {
+	if portal.AvatarURL == avatarURL {
+		return false
+	}
+	if len(portal.MXID) > 0 && portal.shouldSetDMRoomMetadata() {
+		_, err := portal.MainIntent().SetRoomAvatar(portal.MXID, avatarURL)
+		if err != nil {
+			portal.log.Warnln("Failed to set avatar:", err)
+			return false
 		}
-		if len(portal.MXID) > 0 && portal.shouldSetDMRoomMetadata() {
-			_, err := portal.MainIntent().SetRoomAvatar(portal.MXID, avatarURL)
-			if err != nil {
-				portal.log.Warnln("Failed to set avatar:", err)
-				return
-			}
-		}
-		portal.AvatarURL = avatarURL
-		portal.AvatarHash = copyAvatarHash(avatarHash)
-		portal.Update(nil)
-		portal.UpdateBridgeInfo()
-	})
+	}
+	portal.AvatarURL = avatarURL
+	portal.AvatarHash = copyAvatarHash(avatarHash)
+	return true
 }
 
 func (puppet *Puppet) updatePortalNameValue(displayname string) {
 	if displayname == "" {
 		return
 	}
-	puppet.updatePortalMeta(func(portal *Portal) {
-		if portal.Name == displayname {
-			return
+	puppet.updatePortalMeta(func(portal *Portal) bool { return applyName(portal, displayname) })
+}
+
+func applyName(portal *Portal, displayname string) bool {
+	if portal.Name == displayname {
+		return false
+	}
+	if len(portal.MXID) > 0 && portal.shouldSetDMRoomMetadata() {
+		_, err := portal.MainIntent().SetRoomName(portal.MXID, displayname)
+		if err != nil {
+			portal.log.Warnln("Failed to set name:", err)
+			return false
 		}
-		if len(portal.MXID) > 0 && portal.shouldSetDMRoomMetadata() {
-			_, err := portal.MainIntent().SetRoomName(portal.MXID, displayname)
-			if err != nil {
-				portal.log.Warnln("Failed to set name:", err)
-				return
-			}
-		}
-		portal.Name = displayname
-		portal.Update(nil)
-		portal.UpdateBridgeInfo()
-	})
+	}
+	portal.Name = displayname
+	return true
 }
 
 func (puppet *Puppet) Sync() {
@@ -566,6 +577,14 @@ func (puppet *Puppet) syncWithContact(contact *imessage.Contact) (nameUpdated, a
 	puppet.profileMu.Lock()
 	defer puppet.profileMu.Unlock()
 	return puppet.syncWithContactLocked(contact)
+}
+
+func (puppet *Puppet) syncForHandover(contact *imessage.Contact) {
+	puppet.profileMu.Lock()
+	defer puppet.profileMu.Unlock()
+	puppet.localProfileOnly = true
+	defer func() { puppet.localProfileOnly = false }()
+	puppet.syncWithContactLocked(contact)
 }
 
 func (puppet *Puppet) syncWithContactLocked(contact *imessage.Contact) (nameUpdated, avatarUpdated bool) {

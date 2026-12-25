@@ -114,14 +114,22 @@ var smsFilterSuffix = regexp.MustCompile(`(?:\(sms[a-z_]*\))+$`)
 // Messages adds for its SMS filter categories, such as "(smsft)" or
 // "(smsft_fi)". Each category is a chat of its own, but the sender is the same.
 func StripSMSFilterSuffix(localID string) string {
+	if !strings.HasSuffix(localID, ")") {
+		return localID
+	}
 	return smsFilterSuffix.ReplaceAllString(localID, "")
 }
 
+// DMServices lists the service prefixes used to look up direct chats.
+var DMServices = [...]string{"iMessage", "SMS", "RCS", "any"}
+
 func IsResolvedChatGUID(s string) bool {
-	return strings.HasPrefix(s, "iMessage;-;") ||
-		strings.HasPrefix(s, "SMS;-;") ||
-		strings.HasPrefix(s, "RCS;-;") ||
-		strings.HasPrefix(s, "any;-;")
+	for _, service := range DMServices {
+		if strings.HasPrefix(s, service+";-;") {
+			return true
+		}
+	}
+	return false
 }
 
 func (id Identifier) String() string {

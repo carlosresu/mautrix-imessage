@@ -60,11 +60,13 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 		nameUpdated, avatarUpdated := puppet.syncWithContact(contact)
 		name, avatar, hash := puppet.profileSnapshot()
 		// Reconcile DM room metadata even when the puppet itself didn't change.
-		if !nameUpdated && name != "" {
-			puppet.updatePortalNameValue(name)
-		}
-		if !avatarUpdated && !avatar.IsEmpty() {
-			puppet.updatePortalAvatarValue(avatar, hash)
+		doName, doAvatar := !nameUpdated && name != "", !avatarUpdated && !avatar.IsEmpty()
+		if doName || doAvatar {
+			puppet.updatePortalMeta(func(p *Portal) bool {
+				nameChanged := doName && applyName(p, name)
+				avatarChanged := doAvatar && applyAvatar(p, avatar, hash)
+				return nameChanged || avatarChanged
+			})
 		}
 		if name != "" || !avatar.IsEmpty() {
 			matched[puppet.MXID] = puppet

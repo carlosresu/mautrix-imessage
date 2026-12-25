@@ -10,6 +10,7 @@ func TestStripSMSFilterSuffix(t *testing.T) {
 		"+15551234567(smsfp)": "+15551234567",
 		"+15551234567":        "+15551234567",
 		"bank(smsft)@x.com":   "bank(smsft)@x.com",
+		"01234(smsft":         "01234(smsft",
 		"22395(other)":        "22395(other)",
 		"":                    "",
 	} {
