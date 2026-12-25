@@ -620,3 +620,76 @@ func (r *filteredRoom) checkStopWaitsForRepair(t *testing.T, release func()) {
 		t.Fatal(err)
 	}
 }
+
+func TestFilteredRoomTransientMembershipFailure(t *testing.T) {
+	for _, phase := range []string{"initial", "startup", "confirmed"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			r := newFilteredRoom(t)
+			if phase == "confirmed" && r.portal.MainIntent().UserID != r.old {
+				t.Fatal("expected the joined legacy sender")
+			}
+			restore := r.hs.fail(func(req hsRequest) bool {
+				return req.Route == "joined_members" && req.Actor == r.old
+			}, http.StatusInternalServerError, "M_UNKNOWN")
+			if phase == "initial" {
+				r.portal.MainIntent()
+			} else {
+				// Keep the plain ghost out and the bot invited during startup.
+				allow := r.hs.fail(func(req hsRequest) bool {
+					return req.Route == "invite" || req.Route == "join"
+				}, http.StatusForbidden, "M_FORBIDDEN")
+				r.startup()
+				allow()
+				if phase == "confirmed" && r.portal.MainIntent().UserID != r.old {
+					t.Fatal("transient error displaced a confirmed sender")
+				}
+			}
+			restore()
+			if got := r.portal.MainIntent().UserID; got != r.old {
+				t.Fatalf("sender after recovery = %s, want %s", got, r.old)
+			}
+			go r.br.IMHandler.Start()
+			r.im.Emit(imessage.MessageEvent{Message: filteredTestMessage(r.portal, "live", time.Now())})
+			waitUntil(t, func() bool { return r.br.DB.Message.GetLastByGUID(r.portal.GUID, "live") != nil }, "delivery before next sync")
+			if got := r.hs.events(room, "m.room.message"); len(got) != 1 || got[0].Sender != r.old {
+				t.Fatal("expected one live message from the joined legacy sender")
+			}
+		})
+	}
+}
+
+func TestFilteredRoomInvitedBot(t *testing.T) {
+	for _, phase := range []string{"complete", "needs power", "bot join fails"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			r := newFilteredRoom(t)
+			setJoined(r.hs, room, r.ghost, map[string]any{"membership": "join"})
+			if phase == "complete" {
+				setJoined(r.hs, room, r.old, map[string]any{"membership": "leave"})
+				r.hs.setState(room, "m.room.power_levels", "", map[string]any{
+					"users": map[string]any{string(r.ghost): 100, string(hsBot): 100},
+				})
+			}
+			botJoin := func(req hsRequest) bool { return req.Route == "join" && req.Actor == hsBot }
+			if phase == "bot join fails" {
+				r.hs.fail(botJoin, http.StatusForbidden, "M_FORBIDDEN")
+			}
+			r.startup()
+			if phase == "complete" {
+				if r.hs.count(botJoin) != 0 || r.membership(hsBot) != "invite" {
+					t.Fatal("startup pulled the invited bot into an empowered DM")
+				}
+				return
+			}
+			r.expectHandedOver(t, shortCode)
+			want := hsBot
+			if phase == "bot join fails" {
+				want = r.old
+			}
+			if writes := r.hs.log(putPowerLevels, succeeded); len(writes) != 1 || writes[0].Actor != want {
+				t.Fatalf("expected power repair by %s, got %+v", want, writes)
+			}
+		})
+	}
+}

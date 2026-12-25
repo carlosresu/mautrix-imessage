@@ -3226,6 +3226,10 @@ func (portal *Portal) initialFilteredSender() *appservice.IntentAPI {
 	sender := plain
 	if old := portal.filteredGhost(); old != nil {
 		members, err := old.JoinedMembers(portal.MXID)
+		if err != nil && !errors.Is(err, mautrix.MForbidden) {
+			// Leave the choice uncached so the next event retries membership.
+			return plain
+		}
 		if err == nil && portal.useLegacySender(members, old, plain) {
 			sender = old
 		}
@@ -3284,7 +3288,7 @@ func (portal *Portal) migrateFilteredRoom(old *appservice.IntentAPI, startup boo
 	ghost := portal.GetDMPuppet().Intent
 	members, err := portal.joinFilteredRoom(ghost, old)
 	if err == nil {
-		err = portal.empowerPlainGhost(ghost, old)
+		err = portal.empowerPlainGhost(ghost, old, hasJoined(members, portal.bridge.Bot.UserID))
 	}
 	if err != nil {
 		portal.log.Warnln("Failed to migrate filtered room, will retry on sync:", err)
@@ -3293,7 +3297,9 @@ func (portal *Portal) migrateFilteredRoom(old *appservice.IntentAPI, startup boo
 			members, readErr = old.JoinedMembers(portal.MXID)
 			if readErr != nil {
 				portal.log.Warnln("Could not verify old ghost membership:", readErr)
-				f.sender.Store(ghost)
+				if errors.Is(readErr, mautrix.MForbidden) {
+					f.sender.Store(ghost)
+				}
 				return nil
 			}
 		}
@@ -3341,10 +3347,6 @@ func (portal *Portal) joinFilteredRoom(ghost, old *appservice.IntentAPI) (*mautr
 		}
 		if !hasJoined(members, ghost.UserID) {
 			return nil, fmt.Errorf("%s isn't in the room after joining", ghost.UserID)
-		}
-	} else if !hasJoined(members, portal.bridge.Bot.UserID) {
-		if err = portal.bridge.Bot.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true}); err != nil {
-			portal.log.Warnln("Failed to join as bot:", err)
 		}
 	}
 	return members, nil
@@ -3419,12 +3421,18 @@ func (portal *Portal) joinPlainGhost(ghost, old *appservice.IntentAPI) error {
 // empowerPlainGhost gives ghost power level 100, as the bot or else as old. It
 // uses the raw clients: the intents would trust cached power levels, and join
 // old again if it already left.
-func (portal *Portal) empowerPlainGhost(ghost, old *appservice.IntentAPI) error {
+func (portal *Portal) empowerPlainGhost(ghost, old *appservice.IntentAPI, botJoined bool) error {
 	var levels event.PowerLevelsEventContent
 	if err := ghost.Client.StateEvent(portal.MXID, event.StatePowerLevels, "", &levels); err != nil {
 		return fmt.Errorf("failed to get power levels: %w", err)
 	}
-	if levels.GetUserLevel(ghost.UserID) >= 100 {
+	empowered := levels.GetUserLevel(ghost.UserID) >= 100
+	if !botJoined && (portal.Encrypted || !empowered) {
+		if err := portal.bridge.Bot.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true}); err != nil {
+			portal.log.Warnln("Failed to join as bot:", err)
+		}
+	}
+	if empowered {
 		return nil
 	}
 	levels.SetUserLevel(ghost.UserID, 100)
